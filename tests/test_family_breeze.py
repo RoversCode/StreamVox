@@ -514,6 +514,7 @@ def _build_fake_breeze_bundle(
     root: Path,
     *,
     with_split_heads: bool = False,
+    packed_v2: bool = False,
     hidden_size: int = 8,
     depth_hidden: int = 4,
     vocab_size: int = 10,
@@ -541,18 +542,10 @@ def _build_fake_breeze_bundle(
         json.dumps({"sample_rate": 24000, "samples_per_frame": 4, "num_codebooks": 16, "state_specs": state_specs}),
         encoding="utf-8",
     )
-    (ckpt / "export-report.json").write_text(
-        json.dumps({"tiny": False, "generation": {"validated": True, "precision": "q8_0"}, "files": {}}),
-        encoding="utf-8",
-    )
     (ckpt / "backbone.gguf").write_bytes(b"GGUF-BACKBONE")
     (ckpt / "depth.gguf").write_bytes(b"GGUF-DEPTH")
-    (ckpt / "text_encoder.onnx").write_bytes(b"ONNX-TEXT")
     (ckpt / "audio_encoder.onnx").write_bytes(b"ONNX-AUDIO-ENC")
     (ckpt / "decoder_step.onnx").write_bytes(b"ONNX-DECODER-STEP")
-    # 离线大文件应由 ModelBundle v2 自动跳过。
-    (ckpt / "decoder.onnx").write_bytes(b"OFFLINE-UNUSED")
-    (ckpt / "q8-validation.json").write_bytes(b"{}")
 
     # 写入真实可被 _extract_onnx_single_f32_span 零拷贝解析的轻量 ONNX 文件！
     dc_weight = np.eye(hidden_size, depth_hidden, dtype="<f4")
@@ -564,17 +557,51 @@ def _build_fake_breeze_bundle(
         ckpt / "config.json",
         ckpt / "tokenizer.json",
         ckpt / "codec_metadata.json",
-        ckpt / "export-report.json",
         ckpt / "backbone.gguf",
         ckpt / "depth.gguf",
-        ckpt / "text_encoder.onnx",
         ckpt / "audio_encoder.onnx",
         ckpt / "decoder_step.onnx",
         ckpt / "depth_conditioner.onnx",
         ckpt / "audio_embedding.onnx",
-        ckpt / "decoder.onnx",
-        ckpt / "q8-validation.json",
     ]
+    if packed_v2:
+        # 模拟 tools/convert_assets/pack_breeze_weights.py 产物：无 export-report.json 与 4GB text_encoder.onnx。
+        table = np.arange(128 * hidden_size, dtype="<f4").reshape(128, hidden_size)
+        embed_bin = ckpt / "text_encoder_embed.bin"
+        embed_bin.write_bytes(table.tobytes())
+        trunk_onnx = ckpt / "text_encoder_trunk.onnx"
+        trunk_onnx.write_bytes(b"ONNX-TEXT-TRUNK")
+        lookup_json = ckpt / "text_encoder_lookup.json"
+        lookup_json.write_text(
+            json.dumps({
+                "version": 1,
+                "lookup_input_name": "hidden_states",
+                "embedding": {
+                    "location": "text_encoder_embed.bin",
+                    "dtype": "float32",
+                    "shape": [128, hidden_size],
+                    "offset": 0,
+                    "length": int(table.nbytes),
+                },
+            }),
+            encoding="utf-8",
+        )
+        assets.extend([embed_bin, trunk_onnx, lookup_json])
+    else:
+        (ckpt / "export-report.json").write_text(
+            json.dumps({"tiny": False, "generation": {"validated": True, "precision": "q8_0"}, "files": {}}),
+            encoding="utf-8",
+        )
+        (ckpt / "text_encoder.onnx").write_bytes(b"ONNX-TEXT")
+        # 离线大文件应由 ModelBundle v2 自动跳过。
+        (ckpt / "decoder.onnx").write_bytes(b"OFFLINE-UNUSED")
+        (ckpt / "q8-validation.json").write_bytes(b"{}")
+        assets.extend([
+            ckpt / "export-report.json",
+            ckpt / "text_encoder.onnx",
+            ckpt / "decoder.onnx",
+            ckpt / "q8-validation.json",
+        ])
     if with_split_heads:
         split_gguf = ckpt / "depth_split_heads.gguf"
         split_st = ckpt / "depth_split_heads.safetensors"
@@ -1026,3 +1053,207 @@ def test_breeze_family_param_validation_and_create_voice(tmp_path: Path) -> None
             audio_path=[str(tmp_path / "a.wav")],
             prompt_text=["hi"],
         )
+
+
+# ---------------------------------------------------------------------------
+# 8. pack_breeze_weights 打包目录（无 export-report.json / 无 text_encoder.onnx）与并发保护回归
+# ---------------------------------------------------------------------------
+
+
+def test_breeze_packed_v2_bundle_cpu_split_text_and_no_export_report(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """校验 pack_breeze_weights 跳过 export-report.json 与 text_encoder.onnx 后 CPU 正常启动与合成。"""
+    bundle_dir = _build_fake_breeze_bundle(tmp_path / "packed_v2", packed_v2=True)
+    assert not (bundle_dir / "ckpt" / "export-report.json").exists()
+    assert not (bundle_dir / "ckpt" / "text_encoder.onnx").exists()
+
+    close_log: list[str] = []
+    seen_text_cfg: list[Any] = []
+
+    class _StubTrunkRunner:
+        def __init__(self, model_path: Path, config: Any) -> None:
+            seen_text_cfg.append((model_path.name, config))
+            self.providers = ("CPUExecutionProvider",)
+
+        def run(self, feeds: dict[str, object], *, keep_outputs_on_device: bool = False) -> dict[str, object]:
+            del keep_outputs_on_device
+            return {"embeddings": np.asarray(feeds["hidden_states"], dtype=np.float32)}
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr("streamvox.families.breeze.text.OrtGraphRunner", _StubTrunkRunner)
+    monkeypatch.setattr(
+        "streamvox.families.breeze.runtime.select_llama_backend",
+        lambda **_: LlamaBackendResolution("cpu", None, (), "test"),
+    )
+    monkeypatch.setattr(
+        "streamvox.families.breeze.runtime.select_onnx_backend",
+        lambda **_: OnnxBackendResolution("cpu", None, "test"),
+    )
+    monkeypatch.setattr(
+        "streamvox.families.breeze.runtime.Tokenizer.from_file",
+        staticmethod(lambda _p: _FakeTokenizer()),
+    )
+    monkeypatch.setattr(
+        "streamvox.families.breeze.runtime.BreezeStreamingVocoder",
+        lambda *_a, **_kw: _FakeVocoder(close_log),
+    )
+    monkeypatch.setattr(
+        "streamvox.families.breeze.runtime.LlamaModel",
+        lambda path, *, backend, device_id=0: _FakeLlamaModel(path, backend=backend, device_id=device_id, close_log=close_log),
+    )
+    monkeypatch.setattr(
+        "streamvox.families.breeze.runtime.GgufAdapterPool",
+        lambda model: _FakeAdapterPool(model, close_log),
+    )
+
+    plan = build_execution_plan("cpu", families=("llama", "onnx"), precision=PrecisionPolicy.LOSSLESS)
+    family = BreezeTTS2GGUFFamily()
+    runtime = family.load_runtime(
+        RuntimeRequest(model_dir=bundle_dir, execution_plan=plan, verify_model_sha256=True, fast_verify=False)
+    )
+    assert isinstance(runtime._text_encoder, HybridTextEncoder)
+    assert runtime._text_encoder.backend == "cpu"
+    assert runtime._text_encoder.uses_bf16 is False
+    assert seen_text_cfg and seen_text_cfg[0][0] == "text_encoder_trunk.onnx"
+    assert seen_text_cfg[0][1].backend == "cpu"
+
+    chunks = list(
+        family.synthesize(
+            runtime,
+            text="打包产物 CPU 合成测试",
+            voice=family.create_default_voice(runtime),
+            max_new_tokens=4,
+            chunk_frames=1,
+            do_sample=False,
+        )
+    )
+    assert len(chunks) == 2
+    runtime.shutdown()
+
+
+def test_breeze_active_stream_nonblocking_guard_and_prefill_error_recovery(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """验证流式请求期间并发重入/热切/驱逐/关闭均立即抛错不死锁，且后缀 Prefill 报错不卡死前缀缓存。"""
+    bundle_dir = _build_fake_breeze_bundle(tmp_path / "guard_bundle")
+    close_log: list[str] = []
+    created_models: list[_FakeLlamaModel] = []
+
+    monkeypatch.setattr(
+        "streamvox.families.breeze.runtime.select_llama_backend",
+        lambda **_: LlamaBackendResolution("cpu", None, (), "test"),
+    )
+    monkeypatch.setattr(
+        "streamvox.families.breeze.runtime.select_onnx_backend",
+        lambda **_: OnnxBackendResolution("cpu", None, "test"),
+    )
+    monkeypatch.setattr(
+        "streamvox.families.breeze.runtime.Tokenizer.from_file",
+        staticmethod(lambda _p: _FakeTokenizer()),
+    )
+    monkeypatch.setattr(
+        "streamvox.families.breeze.runtime.CpuTextEncoder",
+        lambda *_a, **_kw: _FakeTextEncoder(hidden_size=8),
+    )
+    monkeypatch.setattr(
+        "streamvox.families.breeze.runtime.BreezeStreamingVocoder",
+        lambda *_a, **_kw: _FakeVocoder(close_log),
+    )
+
+    def _make_model(path: Path, *, backend: str, device_id: int = 0) -> _FakeLlamaModel:
+        model = _FakeLlamaModel(path, backend=backend, device_id=device_id, close_log=close_log)
+        created_models.append(model)
+        return model
+
+    monkeypatch.setattr("streamvox.families.breeze.runtime.LlamaModel", _make_model)
+    monkeypatch.setattr(
+        "streamvox.families.breeze.runtime.GgufAdapterPool",
+        lambda model: _FakeAdapterPool(model, close_log),
+    )
+
+    plan = build_execution_plan("cpu", families=("llama", "onnx"), precision=PrecisionPolicy.LOSSLESS)
+    family = BreezeTTS2GGUFFamily()
+    runtime = family.load_runtime(
+        RuntimeRequest(model_dir=bundle_dir, execution_plan=plan, verify_model_sha256=True, fast_verify=False)
+    )
+    backbone_ctx = created_models[0].contexts[-1]
+
+    lora_a = tmp_path / "alice_bb.lora.gguf"
+    lora_b = tmp_path / "bob_bb.lora.gguf"
+    lora_a.write_bytes(b"LORA-ALICE")
+    lora_b.write_bytes(b"LORA-BOB")
+    mount_a = (MountedAdapter("alice:backbone", "backbone", "gguf_lora", lora_a, hashlib.sha256(b"LORA-ALICE").hexdigest(), 0.7),)
+    mount_b = (MountedAdapter("bob:backbone", "backbone", "gguf_lora", lora_b, hashlib.sha256(b"LORA-BOB").hexdigest(), 0.9),)
+    voice = VoiceProfile(
+        voice_id="alice",
+        model=BREEZE_TTS_2_GGUF_SPEC.model_name,
+        kind="prompt",
+        sample_rate=24000,
+        prompt_arrays={"audio_codes": np.full((3, 16), 2, dtype=np.int64)},
+        prompt_meta={"prompt_text": "参考转录"},
+        trigger_slot="[S0]",
+    )
+
+    # 1. 启动流式生成器 A 并拉取首块（持锁暂停），同线程所有并发/切换/关闭调用必须立即抛 RuntimeError 不死锁！
+    gen_a = family.synthesize(
+        runtime,
+        text="活动流测试",
+        voice=voice,
+        adapters=mount_a,
+        max_new_tokens=5,
+        chunk_frames=1,
+        do_sample=False,
+    )
+    chunk_0 = next(gen_a)
+    assert chunk_0.size == 4
+    assert backbone_ctx.active_adapters == (("alice:backbone", 0.7),)
+
+    with pytest.raises(RuntimeError, match="禁止并发"):
+        next(family.synthesize(runtime, text="重入", voice=voice, adapters=mount_b, max_new_tokens=2, do_sample=False))
+    with pytest.raises(RuntimeError, match="禁止并发"):
+        runtime.mount_adapters(mount_b)
+    with pytest.raises(RuntimeError, match="禁止并发"):
+        runtime.evict_adapter("alice")
+    with pytest.raises(RuntimeError, match="禁止并发"):
+        runtime.prepare_reference(voice)
+    with pytest.raises(RuntimeError, match="仍有活动合成请求"):
+        runtime.shutdown()
+
+    # 确认 A 的适配器与运行态毫发无损，可顺利吐完剩余块。
+    assert runtime._closed is False
+    assert backbone_ctx.active_adapters == (("alice:backbone", 0.7),)
+    rest = list(gen_a)
+    assert len(rest) == 1
+    assert backbone_ctx.active_adapters == (("alice:backbone", 0.7),)
+
+    # 流结束后 mount_adapters 与 evict_adapter 恢复正常。
+    runtime.mount_adapters(mount_b)
+    assert backbone_ctx.active_adapters == (("bob:backbone", 0.9),)
+    runtime.evict_adapter("bob")
+    assert backbone_ctx.active_adapters == ()
+
+    # 2. 模拟后缀 prefill 在 prepare_for_request 成功后抛错，PrefixKVCache 必须释放 _in_request 不永久卡死！
+    assert runtime._backbone_stage is not None
+    orig_prefill = runtime._backbone_stage.prefill_embeddings
+    fail_once = {"armed": True}
+
+    def _flaky_prefill(*args: Any, **kwargs: Any) -> Any:
+        if fail_once["armed"] and kwargs.get("extract_logits"):
+            fail_once["armed"] = False
+            raise RuntimeError("模拟后缀 KV 溢出")
+        return orig_prefill(*args, **kwargs)
+
+    monkeypatch.setattr(runtime._backbone_stage, "prefill_embeddings", _flaky_prefill)
+    with pytest.raises(RuntimeError, match="模拟后缀 KV 溢出"):
+        list(family.synthesize(runtime, text="触发后缀失败", voice=voice, max_new_tokens=3, do_sample=False))
+
+    # 下一请求必须正常执行而非报“上一请求尚未完成 KV 前缀收尾”。
+    backbone_ctx.step_counter = 0
+    recovered = list(family.synthesize(runtime, text="恢复后正常合成", voice=voice, max_new_tokens=3, do_sample=False))
+    assert len(recovered) >= 1
+    runtime.shutdown()

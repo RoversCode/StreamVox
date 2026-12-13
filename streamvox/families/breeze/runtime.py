@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import contextmanager
 import hashlib
 import json
 import mmap
@@ -52,7 +53,6 @@ _REQUIRED_CORE_ASSETS: frozenset[str] = frozenset({
     "config.json",
     "tokenizer.json",
     "codec_metadata.json",
-    "export-report.json",
     "backbone.gguf",
     "depth_conditioner.onnx",
     "audio_embedding.onnx",
@@ -306,10 +306,12 @@ class BreezeRuntime:
         self._reference_cache = ReferencePrefixCache()
         self._voice_adapter_keys: dict[str, set[tuple[str, AdapterKey]]] = {}
         self._active_voice_owners: set[str] = set()
+        self._active_soft_voice_owners: set[str] = set()
         self._active_soft_fingerprint: str = "base"
         self._active_backbone_soft_prefix: np.ndarray | None = None
         self._active_text_soft_overrides: dict[int, np.ndarray] = {}
         self._audio_encoder_providers: tuple[str, ...] = ()
+        self._has_full_cpu_text_asset: bool = False
 
         bundle = validate_local_bundle(
             model_dir,
@@ -322,8 +324,11 @@ class BreezeRuntime:
 
         self.config = json.loads((self.ckpt / "config.json").read_text(encoding="utf-8"))
         self.codec_metadata = json.loads((self.ckpt / "codec_metadata.json").read_text(encoding="utf-8"))
-        report = json.loads((self.ckpt / "export-report.json").read_text(encoding="utf-8"))
-        self._validate_export_report(bundle, report)
+        report_path = self.ckpt / "export-report.json"
+        report: Mapping[str, object] = {}
+        if report_path.is_file():
+            report = json.loads(report_path.read_text(encoding="utf-8"))
+            self._validate_export_report(bundle, report)
 
         self.hidden_size = int(self.config["hidden_size"])
         self.num_codebooks = int(self.config["num_codebooks"])
@@ -460,6 +465,7 @@ class BreezeRuntime:
     ) -> Literal["cpu", "cuda"]:
         """结合快速文本资产可用性与显式偏好解析文本主干后端。"""
         declared = {path.resolve() for path in bundle.asset_paths}
+        self._has_full_cpu_text_asset = (self.ckpt / "text_encoder.onnx").resolve() in declared
         fast_available = all(
             (self.ckpt / name).resolve() in declared for name in ("text_encoder_trunk.onnx", "text_encoder_lookup.json")
         )
@@ -471,6 +477,10 @@ class BreezeRuntime:
         if requested == "auto" and self.onnx_backend == "cuda" and fast_available:
             self._verify_lookup_table_declared(declared)
             return "cuda"
+        if not self._has_full_cpu_text_asset:
+            if not fast_available:
+                raise ModelBundleError("Breeze CPU 文本编码缺少 text_encoder.onnx 与快速拆分资产。")
+            self._verify_lookup_table_declared(declared)
         return "cpu"
 
     def _verify_lookup_table_declared(self, declared: set[Path]) -> None:
@@ -541,12 +551,21 @@ class BreezeRuntime:
             if self.text_encoder_backend == "cuda":
                 return HybridTextEncoder(
                     self.ckpt,
+                    backend="cuda",
                     device_id=self.onnx_device_id,
                     precision=self.precision,
                     use_tf32=self.precision_config.use_tf32,
                     variant_map=self._text_variant_map,
                 )
-            return CpuTextEncoder(self.ckpt, intra_op_threads=self._thread_plan.n_threads)
+            if self._has_full_cpu_text_asset:
+                return CpuTextEncoder(self.ckpt, intra_op_threads=self._thread_plan.n_threads)
+            # pack_breeze_weights 打包目录跳过 4GB 重复 text_encoder.onnx，CPU 下直接走拆分主干 + memmap。
+            return HybridTextEncoder(
+                self.ckpt,
+                backend="cpu",
+                precision=self.precision,
+                intra_op_threads=self._thread_plan.n_threads,
+            )
 
         def _load_vocoder_pipeline() -> tuple[BreezeStreamingVocoder, UnifiedStreamingPipeline]:
             vocoder = BreezeStreamingVocoder(
@@ -803,7 +822,7 @@ class BreezeRuntime:
         Returns:
             形状为 ``[T_ref, 16]`` 的 ``int64`` 音频码本数组。
         """
-        with self._lock:
+        with self._exclusive_guard("encode_reference"):
             self._ensure_open()
             if self._audio_encoder_runner is None:
                 # audio_encoder.onnx 包含 1D 卷积，严格使用原始 FP32 图避开 ORT CUDA BF16 Conv 限制。
@@ -831,7 +850,7 @@ class BreezeRuntime:
             voice: 包含 ``audio_codes`` 与 ``prompt_text`` 的 ``VoiceProfile``。
             adapters: 可选额外挂载的 LoRA 适配器。
         """
-        with self._lock:
+        with self._exclusive_guard("prepare_reference"):
             self._ensure_open()
             assert self._backbone_stage is not None
             assert self._tokenizer is not None and self._text_encoder is not None
@@ -931,13 +950,13 @@ class BreezeRuntime:
 
     def mount_adapters(self, mounts: Sequence[MountedAdapter]) -> None:
         """热切换当前运行时的多 Stage LoRA 与轻量软嵌入适配器，底座零重载。"""
-        with self._lock:
+        with self._exclusive_guard("mount_adapters"):
             self._ensure_open()
             self._mount_adapters_locked(mounts, speaker_slot=BREEZE_TTS_2_GGUF_SPEC.default_speaker_slot)
 
     def preload_adapters(self, mounts: Sequence[MountedAdapter]) -> None:
         """将音色绑定的 GGUF LoRA 预载入 LRU 句柄池，消除首次热切磁盘与显存拷贝抖动。"""
-        with self._lock:
+        with self._exclusive_guard("preload_adapters"):
             self._ensure_open()
             for mount in mounts:
                 if mount.format != "gguf_lora" or round(mount.scale, 4) == 0.0:
@@ -951,18 +970,23 @@ class BreezeRuntime:
                 self._voice_adapter_keys.setdefault(voice_owner, set()).add((mount.stage_id, key))
 
     def evict_adapter(self, voice_id: str) -> None:
-        """从运行时适配器池中驱逐指定音色关联的全部 GGUF LoRA 句柄。"""
-        with self._lock:
+        """从运行时适配器池中驱逐指定音色关联的全部 GGUF LoRA 句柄与活动软嵌入状态。"""
+        with self._exclusive_guard("evict_adapter"):
             self._ensure_open()
             assert self._backbone_stage is not None and self._depth_stage is not None
             tracked = self._voice_adapter_keys.pop(voice_id, set())
-            if not tracked:
-                return
             # 仅当目标音色当前正处于挂载状态时才卸载上下文，避免驱逐闲置音色触发额外图重捕。
             if voice_id in self._active_voice_owners:
                 self._backbone_stage.unmount_adapters()
                 self._depth_stage.unmount_adapters()
                 self._active_voice_owners.clear()
+            if voice_id in self._active_soft_voice_owners:
+                self._apply_soft_embeddings_locked(
+                    (),
+                    soft_fp="base",
+                    speaker_slot=BREEZE_TTS_2_GGUF_SPEC.default_speaker_slot,
+                )
+                self._active_soft_voice_owners.clear()
             for stage_id, key in tracked:
                 pool = self._pool_for_stage(stage_id)
                 if pool is not None:
@@ -1034,7 +1058,7 @@ class BreezeRuntime:
         effective_mounts = self._merge_mounts(voice.adapters, adapters)
 
         t_req_start = time.perf_counter()
-        with self._lock:
+        with self._exclusive_guard("synthesize"):
             self._ensure_open()
             assert self._backbone_stage is not None
             assert self._depth_stage is not None
@@ -1344,6 +1368,7 @@ class BreezeRuntime:
         self._active_voice_owners = active_owners
 
         soft_mounts = tuple(m for m in mounts if m.format == "soft_embedding" and round(m.scale, 4) != 0.0)
+        self._active_soft_voice_owners = {m.adapter_id.split(":", 1)[0] for m in soft_mounts}
         raw_soft_fp = compute_adapter_fingerprint(soft_mounts)
         soft_fp = "base" if raw_soft_fp == "base" else f"{raw_soft_fp}:{speaker_slot}"
         if soft_fp == self._active_soft_fingerprint:
@@ -1401,6 +1426,16 @@ class BreezeRuntime:
         )
         self._active_soft_fingerprint = soft_fp
 
+    @contextmanager
+    def _exclusive_guard(self, operation: str) -> Iterator[None]:
+        """非阻塞获取运行时独占锁，防止活动流式请求期间同线程死锁或并发状态竞态。"""
+        if not self._lock.acquire(blocking=False):
+            raise RuntimeError(f"Breeze 正在执行活动请求，禁止并发执行 {operation}。")
+        try:
+            yield
+        finally:
+            self._lock.release()
+
     def _ensure_open(self) -> None:
         """拒绝对已关闭运行时发起推理或状态操作。"""
         if self._closed:
@@ -1416,6 +1451,8 @@ class BreezeRuntime:
             self._closed = True
             self._reference_cache.clear()
             self._voice_adapter_keys.clear()
+            self._active_voice_owners.clear()
+            self._active_soft_voice_owners.clear()
             self._active_backbone_soft_prefix = None
             self._active_text_soft_overrides.clear()
             self._active_soft_fingerprint = "base"

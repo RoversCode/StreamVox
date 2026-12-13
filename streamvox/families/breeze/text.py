@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import math
 from pathlib import Path, PureWindowsPath
-from typing import Mapping
+from typing import Literal, Mapping
 
 import numpy as np
 
@@ -65,20 +65,24 @@ def _load_lookup_metadata(ckpt: Path) -> tuple[str, Path, int, int, tuple[int, i
 
 
 class HybridTextEncoder:
-    """通过零复制 memmap 直接查表，并在 CUDA 上执行文本主干（支持自动选择 CUDA BF16 变体）。
+    """通过零复制 memmap 直接查表，并在 CUDA 或 CPU 上执行拆分文本主干（支持 CUDA BF16 变体）。
 
     业务意图：
     1. 彻底移除旧版 ``text_encoder_lookup.onnx`` 的 CPU ORT 会话调度税，用 ``np.memmap`` 索引
        实现与 ONNX ``Gather(axis=0)`` 逐位一致的零拷贝查表；
-    2. 在 ``PrecisionPolicy.NATIVE_BF16`` 下经由 ``OrtSessionFactory.select_variant_path`` 自动启用
-       ``text_encoder_trunk.cuda_bf16.onnx``（缺失时平滑回落 FP32 主干）；
-    3. 冻结 2.6 GiB 文本主干的同时，允许在查表输出处按 token ID 替换轻量自定义说话人软嵌入锚点。
+    2. 在 ``backend="cuda"`` 且 ``PrecisionPolicy.NATIVE_BF16`` 下经由
+       ``OrtSessionFactory.select_variant_path`` 自动启用 ``text_encoder_trunk.cuda_bf16.onnx``；
+    3. 支持 ``backend="cpu"``，使跳过 4GB 重复 ``text_encoder.onnx`` 的 ``pack_breeze_weights``
+       打包资产在纯 CPU 机器上无损运行；
+    4. 冻结文本主干的同时，允许在查表输出处按 token ID 替换轻量自定义说话人软嵌入锚点。
 
     Args:
         ckpt_path: 包含 ``text_encoder_trunk.onnx`` 与 ``text_encoder_lookup.json`` 的检查点目录。
-        device_id: 目标 CUDA 设备编号。
+        backend: 文本主干执行后端（``cuda`` 或 ``cpu``）。
+        device_id: 目标 CUDA 设备编号（仅 ``backend="cuda"`` 有效）。
         precision: 运行期精度门禁策略。
         use_tf32: CUDA EP 是否启用 TF32。
+        intra_op_threads: CPU 模式下 ORT 算子内线程数，0 表示默认。
         variant_map: 可选变体路径映射（如 ``{"cuda_bf16": Path(...)}``）。
     """
 
@@ -86,13 +90,17 @@ class HybridTextEncoder:
         self,
         ckpt_path: str | Path,
         *,
+        backend: Literal["cuda", "cpu"] = "cuda",
         device_id: int = 0,
         precision: PrecisionPolicy = PrecisionPolicy.LOSSLESS,
         use_tf32: bool = False,
+        intra_op_threads: int = 0,
         variant_map: dict[str, Path] | None = None,
     ) -> None:
-        self.backend = "cuda"
-        self.device_id = int(device_id)
+        if backend not in {"cuda", "cpu"}:
+            raise ValueError("HybridTextEncoder 仅支持 cuda 或 cpu 后端。")
+        self.backend = backend
+        self.device_id = int(device_id) if backend == "cuda" else 0
         self._runner: OrtGraphRunner | None = None
         self._table: np.memmap | None = None
         self._lookup_input_name: str = ""
@@ -111,22 +119,22 @@ class HybridTextEncoder:
 
         self.variant_path = OrtSessionFactory.select_variant_path(
             base_trunk,
-            backend="cuda",
+            backend=backend,
             precision=precision,
             variant_map=variant_map,
         )
-        self.uses_bf16 = self.variant_path.name.endswith(".cuda_bf16.onnx")
+        self.uses_bf16 = backend == "cuda" and self.variant_path.name.endswith(".cuda_bf16.onnx")
 
         try:
             self._table = np.memmap(table_path, dtype="<f4", mode="r", offset=offset, shape=shape, order="C")
             config = OrtSessionConfig(
-                backend="cuda",
+                backend=backend,
                 device_id=self.device_id,
-                intra_op_threads=1,
+                intra_op_threads=1 if backend == "cuda" else int(intra_op_threads),
                 inter_op_threads=1,
                 allow_spinning=False,
                 enable_mem_pattern=False,
-                use_tf32=use_tf32,
+                use_tf32=use_tf32 if backend == "cuda" else False,
             )
             self._runner = OrtGraphRunner(self.variant_path, config)
         except BaseException:
@@ -158,7 +166,7 @@ class HybridTextEncoder:
         self._soft_token_overrides = validated
 
     def run(self, feeds: dict[str, object]) -> dict[str, np.ndarray]:
-        """通过 memmap 直接查表后在 CUDA 文本主干计算上下文编码。
+        """通过 memmap 直接查表后在 CUDA 或 CPU 拆分文本主干计算上下文编码。
 
         Args:
             feeds: 包含 ``input_ids`` 与 ``attention_mask`` 的输入字典。
