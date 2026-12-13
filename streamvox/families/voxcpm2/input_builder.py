@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import hashlib
 import math
+import threading
 from typing import Any, Callable
 
 import numpy as np
@@ -96,6 +97,7 @@ class HybridInputBuilder:
         latent_dim: 潜变量通道维（默认 64）。
         chunk_size: 编码器每帧波形步长（默认 640）。
         sample_rate: AudioVAE 编码器输入采样率（默认 16000 Hz）。
+        compute_lock: 可选与运行时共享的 ONNX 计算锁，串行化对 CUDA Graph 会话的并发调用。
     """
 
     def __init__(
@@ -111,8 +113,10 @@ class HybridInputBuilder:
         latent_dim: int,
         chunk_size: int,
         sample_rate: int,
+        compute_lock: Any | None = None,
     ) -> None:
         self.audio_encoder_runner = audio_encoder_runner
+        self._compute_lock = compute_lock if compute_lock is not None else threading.RLock()
         self.locenc_runner = locenc_runner
         self.tokenizer = tokenizer
         self.audio_start_token = int(audio_start_token)
@@ -293,7 +297,8 @@ class HybridInputBuilder:
             waveform_1d = np.pad(waveform_1d, pad_width=pad_width, mode="constant")
 
         waveform = np.ascontiguousarray(waveform_1d[None, None, :], dtype=np.float32)
-        audio_feat = _run_graph_single_output(self.audio_encoder_runner, "waveform", waveform)
+        with self._compute_lock:
+            audio_feat = _run_graph_single_output(self.audio_encoder_runner, "waveform", waveform)
         return np.ascontiguousarray(audio_feat.squeeze(0), dtype=np.float32)
 
     def encode_audio_feat(self, audio_feat: np.ndarray) -> np.ndarray:
@@ -311,7 +316,8 @@ class HybridInputBuilder:
         feat = np.asarray(audio_feat, dtype=np.float32)
         if feat.ndim != 3 or feat.shape[0] == 0:
             raise ValueError("audio_feat must have shape [patch_count, patch_size, latent_dim] with patch_count > 0")
-        hidden = _run_graph_single_output(self.locenc_runner, "patches", feat[None, ...]).squeeze(0)
+        with self._compute_lock:
+            hidden = _run_graph_single_output(self.locenc_runner, "patches", feat[None, ...]).squeeze(0)
         return np.ascontiguousarray(hidden, dtype=np.float32)
 
     def prepare_prompt_source_features(

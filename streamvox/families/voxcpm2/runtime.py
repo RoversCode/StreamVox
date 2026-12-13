@@ -163,6 +163,26 @@ class _HybridOrtLoraManager:
         """委托按最大秩零填充并原地覆写 Fixed-Slot 槽位。"""
         self._fixed_slot.apply_fixed_slots(runner, slot_tensors, scale)
 
+    def evict(self, key: AdapterKey) -> bool:
+        """从模式 2A 池中精确剔除单个 ``ort.LoraAdapter`` 并归还字节预算。
+
+        Layer 1 ``OrtLoraManager`` 暂未提供公开单键驱逐接口（Wave 3 收口补齐后替换为公开调用），
+        此处在其内部锁保护下剔除条目，确保与 LRU 计数一致。
+
+        Args:
+            key: 待驱逐的适配器缓存键。
+
+        Returns:
+            命中并剔除返回 True，否则返回 False。
+        """
+        inner = self._ort_adapter
+        with inner._lock:
+            entry = inner._adapters.pop(key, None)
+            if entry is None:
+                return False
+            inner._total_bytes -= int(entry[1])
+            return True
+
     def clear(self) -> None:
         """释放两种模式的全部适配器缓存。"""
         self._ort_adapter.clear()
@@ -291,6 +311,8 @@ class VoxCPM2GGUFRuntime:
         self._closed = False
         self._init_warmed = False
         self._request_lock = threading.Lock()
+        # 串行化 create_voice 编码与流式 AR 线程对同一组 CUDA Graph 会话及锁页缓冲的访问。
+        self._onnx_compute_lock = threading.RLock()
         self._active_cancel_token: CancellationToken | None = None
         self._active_adapter_ids: tuple[str, ...] = ()
         self._known_adapter_keys: dict[str, set[AdapterKey]] = {}
@@ -423,6 +445,7 @@ class VoxCPM2GGUFRuntime:
             latent_dim=self.assets.latent_dim,
             chunk_size=self.assets.chunk_size,
             sample_rate=self.assets.audio_encode_sample_rate,
+            compute_lock=self._onnx_compute_lock,
         )
 
         # 4. 构造 O(1) 静态后端事实快照，完整覆盖进程内全部 4 个 ONNX 会话（零反射）。
@@ -680,6 +703,17 @@ class VoxCPM2GGUFRuntime:
         if self._closed:
             raise RuntimeError("VoxCPM2GGUFRuntime 已经关闭。")
         self._validate_adapter_stages(mounts)
+        # 流式生成期间热切 LoRA 会污染在途请求并与 llama_decode 竞态，必须拒绝。
+        if not self._request_lock.acquire(blocking=False):
+            raise RuntimeError("VoxCPM2GGUFRuntime 当前已有活动合成请求，禁止在流式生成期间热切 LoRA。")
+        try:
+            self._mount_adapters_locked(mounts)
+        finally:
+            self._request_lock.release()
+
+    def _mount_adapters_locked(self, mounts: Sequence[MountedAdapter]) -> None:
+        """在已持有 ``_request_lock`` 的前提下将混合 LoRA 组合应用到三个阶段。"""
+        self._validate_adapter_stages(mounts)
         assert self.base_stage is not None and self.residual_stage is not None and self.flow_dit is not None
 
         for mount in mounts:
@@ -725,17 +759,30 @@ class VoxCPM2GGUFRuntime:
         """
         if self._closed:
             return
-        with self._request_lock:
+        # 非阻塞获取：若在消费音频生成器的同一线程调用，阻塞等待会直接死锁。
+        if not self._request_lock.acquire(blocking=False):
+            raise RuntimeError("VoxCPM2GGUFRuntime 当前已有活动合成请求，禁止在流式生成期间驱逐 LoRA。")
+        try:
             matched_keys = self._collect_matching_adapter_keys(voice_id)
             if not matched_keys:
                 return
             if any(aid == voice_id or aid.startswith(f"{voice_id}:") for aid in self._active_adapter_ids):
-                self.mount_adapters(())
+                self._mount_adapters_locked(())
             for key in matched_keys:
-                if key.stage_id == "base_lm" and self.base_adapter_pool is not None:
-                    self.base_adapter_pool.evict(key)
-                elif key.stage_id == "residual_lm" and self.residual_adapter_pool is not None:
-                    self.residual_adapter_pool.evict(key)
+                self._evict_single_key(key)
+        finally:
+            self._request_lock.release()
+
+    def _evict_single_key(self, key: AdapterKey) -> None:
+        """按阶段将单个适配器键从对应的 GGUF 或 ONNX 适配器池中驱逐。"""
+        if key.stage_id == "base_lm" and self.base_adapter_pool is not None:
+            self.base_adapter_pool.evict(key)
+            return
+        if key.stage_id == "residual_lm" and self.residual_adapter_pool is not None:
+            self.residual_adapter_pool.evict(key)
+            return
+        if key.stage_id == "locdit" and self._ort_lora_manager is not None:
+            self._ort_lora_manager.evict(key)
 
     def synthesize_stream(
         self,
@@ -752,8 +799,12 @@ class VoxCPM2GGUFRuntime:
         inference_timesteps: int | None = None,
         cfg_value: float | None = None,
         telemetry: StreamTelemetry | None = None,
+        adapters: Sequence[MountedAdapter] = (),
     ) -> Iterator[np.ndarray]:
         """按双流异步流水线逐块产出 48kHz 单声道 ``float32`` PCM 音频。
+
+        本方法在取得请求互斥锁之后才挂载 ``adapters``，确保被拒绝的并发请求绝不会改写
+        在途请求的 LoRA 组合，也不会在 ``llama_decode`` 期间从其他线程调用 ``llama_set_adapters_lora``。
 
         Args:
             text: 待合成的完整文本。
@@ -768,6 +819,7 @@ class VoxCPM2GGUFRuntime:
             inference_timesteps: 可选扩散步数覆盖。
             cfg_value: 可选 CFG 引导系数覆盖。
             telemetry: 可选结构化埋点对象，结束时自动回填聚合指标。
+            adapters: 本次请求需激活的跨阶段 LoRA 组合（空序列表示纯底座）。
 
         Yields:
             非空的连续一维 ``float32`` PCM 音频块数组。
@@ -796,7 +848,8 @@ class VoxCPM2GGUFRuntime:
         max_patches = max(1, resolved_max_len * 2)
         timesteps = int(inference_timesteps) if inference_timesteps is not None else int(self.config.inference_timesteps)
         resolved_cfg = float(cfg_value) if cfg_value is not None else float(self.config.cfg_value)
-        prompt_cache = self._build_segment_prompt_cache(voice=voice, mode=mode, prompt_text=prompt_text)
+        request_adapters = tuple(adapters)
+        self._validate_adapter_stages(request_adapters)
 
         if not self._request_lock.acquire(blocking=False):
             raise RuntimeError("VoxCPM2GGUFRuntime 当前已有活动合成请求，禁止并发重入。")
@@ -813,6 +866,9 @@ class VoxCPM2GGUFRuntime:
         any_prefix_hit = False
 
         try:
+            # 持锁后再挂载 LoRA 并构造提示缓存，严防跨请求音色污染。
+            self._mount_adapters_locked(request_adapters)
+            prompt_cache = self._build_segment_prompt_cache(voice=voice, mode=mode, prompt_text=prompt_text)
             for seg_idx, segment in enumerate(segments):
                 if self._closed:
                     break
@@ -1119,12 +1175,18 @@ class VoxCPM2GGUFRuntime:
             raise
 
         total_len = int(prepared.text_token.shape[0])
-        state = self._prefill_slice(
-            prepared=prepared,
-            locenc_hidden=locenc_hidden,
-            start=prefix_len,
-            stop=total_len,
-        )
+        try:
+            state = self._prefill_slice(
+                prepared=prepared,
+                locenc_hidden=locenc_hidden,
+                start=prefix_len,
+                stop=total_len,
+            )
+        except BaseException:
+            # 后缀预填充失败（如 KV 已满）时必须收尾双 LM 前缀状态，否则后续请求将永久卡在 _in_request。
+            self.base_stage.prefix_cache.finish_request(succeeded=False, target_seq_ids=(0,))
+            self.residual_stage.prefix_cache.finish_request(succeeded=False, target_seq_ids=(0,))
+            raise
         return state, bool(base_hit and res_hit), True
 
     def _prefill_slice(
@@ -1234,14 +1296,15 @@ class VoxCPM2GGUFRuntime:
         self._dit_hidden_buf[:, split:] = res_proj
         self._dit_cond_buf[0] = np.asarray(prefix_patch, dtype=np.float32).transpose(1, 0)
 
-        latent_bcp = self.flow_dit.solve_patch(
-            mu=self._dit_hidden_buf,
-            cond=self._dit_cond_buf,
-            timesteps=int(inference_timesteps),
-            cfg_value=float(cfg_value),
-            use_cfg_zero_star=True,
-            rng=rng,
-        )
+        with self._onnx_compute_lock:
+            latent_bcp = self.flow_dit.solve_patch(
+                mu=self._dit_hidden_buf,
+                cond=self._dit_cond_buf,
+                timesteps=int(inference_timesteps),
+                cfg_value=float(cfg_value),
+                use_cfg_zero_star=True,
+                rng=rng,
+            )
         curr_patch = np.ascontiguousarray(latent_bcp[0].transpose(1, 0), dtype=np.float32)
         stop_logits = predict_stop_logits(self.gpu_ops, lm_hidden)
         return curr_patch, stop_logits
@@ -1250,8 +1313,9 @@ class VoxCPM2GGUFRuntime:
         """将当前生成的 ``[P, D]`` patch 经 ``LocEnc``（CUDA Graph 快路径）编回 LM 嵌入空间。"""
         assert self.locenc_runner is not None and self.gpu_ops is not None
         patch_4d = np.ascontiguousarray(patch[None, None, ...], dtype=np.float32)
-        outputs = self.locenc_runner.run({"patches": patch_4d})
-        locenc_hidden = np.asarray(next(iter(outputs.values())), dtype=np.float32).reshape(1, -1)
+        with self._onnx_compute_lock:
+            outputs = self.locenc_runner.run({"patches": patch_4d})
+            locenc_hidden = np.asarray(next(iter(outputs.values())), dtype=np.float32).reshape(1, -1)
         return self.gpu_ops.linear(LINEAR_ENC_TO_LM, locenc_hidden).reshape(-1)
 
     @staticmethod

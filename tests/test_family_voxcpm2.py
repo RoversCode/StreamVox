@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import ast
 import json
+import threading
+import time
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -480,7 +482,8 @@ def _build_synthetic_runtime(
     rt.assets = manifest
     rt._closed = False
     rt._init_warmed = True
-    rt._request_lock = __import__("threading").Lock()
+    rt._request_lock = threading.Lock()
+    rt._onnx_compute_lock = threading.RLock()
     rt._active_cancel_token = None
     rt._active_adapter_ids = ()
     rt._known_adapter_keys = {}
@@ -517,6 +520,7 @@ def _build_synthetic_runtime(
         latent_dim=latent_dim,
         chunk_size=chunk_size,
         sample_rate=16000,
+        compute_lock=rt._onnx_compute_lock,
     )
     rt.vocoder = vocoder
     rt.pipeline = UnifiedStreamingPipeline(vocoder, max_inflight_chunks=2, thread_name_prefix="test-voxcpm2")
@@ -1221,6 +1225,160 @@ def test_ort_adapter_mode_multi_segment_prefix_reuse_and_stage_validation(tmp_pa
 
         rt.mount_adapters(())
         assert rt.flow_dit.active_execution_mode == "base"
+
+        # 驱逐音色时必须同步从模式 2A 池中释放 ort.LoraAdapter 并归还字节预算。
+        ort_key = AdapterKey(stage_id="locdit", adapter_id="alice:locdit", sha256="4" * 64)
+        inner_pool = rt._ort_lora_manager._ort_adapter
+        inner_pool._adapters[ort_key] = (object(), 128)
+        inner_pool._total_bytes = 128
+        rt.evict_adapter("alice")
+        assert len(inner_pool) == 0
+        assert inner_pool.total_bytes == 0
+    finally:
+        rt.shutdown()
+
+
+def test_rejected_concurrent_request_never_mutates_inflight_lora(tmp_path: Path) -> None:
+    """回归 #65-1：A 流式输出期间被拒绝的 B 请求不得把 A 的上下文切到 B 的 LoRA。"""
+    rt, _events, refs = _build_synthetic_runtime(tmp_path, stop_after_patches=4)
+    family = VoxCPM2Family()
+    lora_a_path = tmp_path / "a.lora.gguf"
+    lora_b_path = tmp_path / "b.lora.gguf"
+    lora_a_path.write_bytes(b"lora-a")
+    lora_b_path.write_bytes(b"lora-b")
+    lora_a = MountedAdapter("speakerA:base_lm", "base_lm", "gguf_lora", lora_a_path, "a" * 64, 1.0)
+    lora_b = MountedAdapter("speakerB:base_lm", "base_lm", "gguf_lora", lora_b_path, "b" * 64, 1.0)
+    voice = VoiceProfile(
+        voice_id="dave",
+        model="voxcpm2-gguf",
+        kind="prompt",
+        sample_rate=48000,
+        prompt_arrays={
+            "reference_audio_feat": np.ones((2, 4, 8), dtype=np.float32) * 0.2,
+            "reference_locenc_hidden": np.ones((2, 6), dtype=np.float32) * 0.2,
+        },
+    )
+    expected_a = (("speakerA:base_lm", 1.0),)
+
+    try:
+        gen_a = family.synthesize(rt, text="音色A正在说话", voice=voice, adapters=(lora_a,), mode="ref", seed=1)
+        first = next(gen_a)
+        assert first.size > 0
+        assert refs["base_ctx"].active_adapters == expected_a
+
+        gen_b = family.synthesize(rt, text="音色B抢占", voice=voice, adapters=(lora_b,), mode="ref", seed=2)
+        with pytest.raises(RuntimeError, match="禁止并发重入"):
+            next(gen_b)
+        assert refs["base_ctx"].active_adapters == expected_a
+
+        with pytest.raises(RuntimeError, match="热切 LoRA"):
+            rt.mount_adapters((lora_b,))
+        with pytest.raises(RuntimeError, match="驱逐 LoRA"):
+            rt.evict_adapter("speakerA")
+        assert refs["base_ctx"].active_adapters == expected_a
+
+        rest = list(gen_a)
+        assert len(rest) == 3
+        assert all(call["adapters"] == expected_a for call in refs["base_ctx"].decode_calls)
+    finally:
+        rt.shutdown()
+
+
+def test_suffix_prefill_failure_releases_dual_prefix_cache(tmp_path: Path) -> None:
+    """回归 #65-2：后缀预填充失败时双 LM 前缀缓存必须收尾，后续 ref 请求可正常执行。"""
+    rt, _events, refs = _build_synthetic_runtime(tmp_path, stop_after_patches=1)
+    family = VoxCPM2Family()
+    voice = VoiceProfile(
+        voice_id="erin",
+        model="voxcpm2-gguf",
+        kind="prompt",
+        sample_rate=48000,
+        prompt_arrays={
+            "reference_audio_feat": np.ones((2, 4, 8), dtype=np.float32) * 0.2,
+            "reference_locenc_hidden": np.ones((2, 6), dtype=np.float32) * 0.2,
+        },
+    )
+    base_ctx = refs["base_ctx"]
+    original_decode = base_ctx.decode_embeddings
+    fail_state = {"armed": True}
+
+    def _flaky_decode(embeddings: np.ndarray, positions: np.ndarray, seq_ids: np.ndarray, **kwargs: Any) -> Any:
+        start_pos = int(np.asarray(positions).reshape(-1)[0])
+        if fail_state["armed"] and start_pos > 0:
+            fail_state["armed"] = False
+            raise RuntimeError("llama_decode 解码失败，返回状态码 1。")
+        return original_decode(embeddings, positions, seq_ids, **kwargs)
+
+    base_ctx.decode_embeddings = _flaky_decode  # type: ignore[method-assign]
+    try:
+        with pytest.raises(RuntimeError, match="解码失败"):
+            list(family.synthesize(rt, text="后缀失败", voice=voice, mode="ref", seed=1))
+        assert rt.base_stage is not None and rt.residual_stage is not None
+        assert rt.base_stage.prefix_cache._in_request is False
+        assert rt.residual_stage.prefix_cache._in_request is False
+
+        refs["stop_counter"]["calls"] = 0
+        chunks = list(family.synthesize(rt, text="恢复正常", voice=voice, mode="ref", seed=2))
+        assert len(chunks) == 1
+    finally:
+        rt.shutdown()
+
+
+def test_create_voice_onnx_calls_serialized_with_streaming(tmp_path: Path) -> None:
+    """回归 #65-3：create_voice 与流式 AR 线程对 LocEnc/LocDiT/AudioEncoder 的调用必须串行化。"""
+    rt, _events, _refs = _build_synthetic_runtime(tmp_path, stop_after_patches=8)
+    family = VoxCPM2Family()
+    tracker = {"active": 0, "max": 0}
+    tracker_lock = threading.Lock()
+
+    def _wrap(runner: Any) -> None:
+        original_fn = runner._fn
+
+        def _tracked(feeds: dict[str, Any], run_options: Any) -> Any:
+            with tracker_lock:
+                tracker["active"] += 1
+                tracker["max"] = max(tracker["max"], tracker["active"])
+            try:
+                time.sleep(0.002)
+                return original_fn(feeds, run_options)
+            finally:
+                with tracker_lock:
+                    tracker["active"] -= 1
+
+        runner._fn = _tracked
+
+    for runner in (rt.locenc_runner, rt.locdit_base_runner, rt.audio_encoder_runner):
+        _wrap(runner)
+
+    voice = VoiceProfile(
+        voice_id="frank",
+        model="voxcpm2-gguf",
+        kind="prompt",
+        sample_rate=48000,
+        prompt_arrays={
+            "reference_audio_feat": np.ones((2, 4, 8), dtype=np.float32) * 0.2,
+            "reference_locenc_hidden": np.ones((2, 6), dtype=np.float32) * 0.2,
+        },
+    )
+    errors: list[BaseException] = []
+
+    def _create_voices() -> None:
+        try:
+            wave = np.sin(np.linspace(0, 6.28, 320, dtype=np.float32))
+            for idx in range(4):
+                family.create_voice(rt, voice_id=f"bg{idx}", sample_rate=16000, audio_data=wave)
+        except BaseException as exc:
+            errors.append(exc)
+
+    try:
+        worker = threading.Thread(target=_create_voices)
+        worker.start()
+        chunks = list(family.synthesize(rt, text="并发编码串行化测试", voice=voice, mode="ref", seed=3))
+        worker.join(timeout=30)
+        assert not worker.is_alive()
+        assert not errors, errors
+        assert len(chunks) == 8
+        assert tracker["max"] == 1
     finally:
         rt.shutdown()
 

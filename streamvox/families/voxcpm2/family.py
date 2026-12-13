@@ -294,8 +294,8 @@ class VoxCPM2Family:
         )
         self._validate_mode_voice(mode=effective_mode, voice=voice, prompt_text=prompt_text_str)
 
+        # LoRA 由运行时在取得请求互斥锁后再挂载，防止被拒绝的并发请求改写在途请求的音色。
         effective_adapters = self._merge_adapters(voice.adapters, adapters)
-        runtime.mount_adapters(effective_adapters)
 
         yield from runtime.synthesize_stream(
             text=text,
@@ -310,6 +310,7 @@ class VoxCPM2Family:
             inference_timesteps=normalized_kwargs.get("inference_timesteps"),  # type: ignore[arg-type]
             cfg_value=normalized_kwargs.get("cfg_value"),  # type: ignore[arg-type]
             telemetry=telemetry,
+            adapters=effective_adapters,
         )
 
     @staticmethod
