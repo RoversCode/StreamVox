@@ -425,9 +425,9 @@ def split_gguf_heads(
 
         sliced_output_raw = slice_gguf_rows_raw(output_weight, selected_rows)
         full_embd_raw = slice_gguf_rows_raw(token_embd, slice(0, int(token_embd.shape[1])))
-        slim_path = out_dir / f"{stem}.audio_head.gguf"
-        ext_path = out_dir / f"{stem}.token_embd.safetensors"
-        map_path = out_dir / f"{stem}.subset_head_map.json"
+        slim_path = out_dir / f"{stem}_subset_head.gguf"
+        ext_path = out_dir / f"{stem}_subset_head_token_embd.safetensors"
+        map_path = out_dir / f"{stem}_subset_head_map.json"
         if slim_path.resolve() == src_path:
             raise ValueError("输出 GGUF 不得覆盖源文件。")
 
@@ -519,9 +519,9 @@ def split_gguf_heads(
             head_raw = slice_gguf_rows_raw(output_weight, slice(start, start + per_head))
             external_tensors[f"head_{idx}"] = _format_external_tensor(head_raw, output_weight.tensor_type, external_dtype)
 
-        slim_path = out_dir / f"{stem}.slim.gguf"
-        ext_path = out_dir / f"{stem}.split_heads.safetensors"
-        meta_path = out_dir / f"{stem}.split_heads.json"
+        slim_path = out_dir / f"{stem}_split_heads.gguf"
+        ext_path = out_dir / f"{stem}_split_heads.safetensors"
+        meta_path = out_dir / f"{stem}_split_heads.json"
         if slim_path.resolve() == src_path:
             raise ValueError("输出 GGUF 不得覆盖源文件。")
 

@@ -30,6 +30,7 @@ from tools.convert_assets.onnx_proto import (
     NodeProtoData,
     TensorProtoData,
     bf16_uint16_to_float32,
+    eliminate_redundant_casts,
     float32_to_bf16_uint16,
     load_onnx_model,
     make_value_info_bytes,
@@ -555,6 +556,9 @@ def test_split_gguf_heads_q8_raw_block_alignment_and_all_targets(tmp_path: Path)
         verify=True,
     )
     assert breeze_res["new_vocab_size"] == 1
+    assert Path(breeze_res["slim_gguf"]).name == "depth_split_heads.gguf"
+    assert Path(breeze_res["external_safetensors"]).name == "depth_split_heads.safetensors"
+    assert Path(breeze_res["meta_path"]).name == "depth_split_heads.json"
     assert breeze_res["verification"]["passed"] is True
     assert breeze_res["verification"]["cos_similarity"] > 0.9999
 
@@ -583,6 +587,9 @@ def test_split_gguf_heads_q8_raw_block_alignment_and_all_targets(tmp_path: Path)
         verify=True,
     )
     assert qwen_res["verification"]["passed"] is True
+    assert Path(qwen_res["slim_gguf"]).name == "qwen3_predictor_split_heads.gguf"
+    assert Path(qwen_res["external_safetensors"]).name == "qwen3_predictor_split_heads.safetensors"
+    assert Path(qwen_res["meta_path"]).name == "qwen3_predictor_split_heads.json"
     slim_r = gguf.GGUFReader(qwen_res["slim_gguf"])
     assert "tokenizer.ggml.tokens" not in slim_r.fields
     assert int(slim_r.fields["qwen3.vocab_size"].contents()) == 1
@@ -602,6 +609,9 @@ def test_split_gguf_heads_q8_raw_block_alignment_and_all_targets(tmp_path: Path)
         verify=True,
     )
     assert slow_res["new_vocab_size"] == 11
+    assert Path(slow_res["slim_gguf"]).name == "slow_hf_q8_0_subset_head.gguf"
+    assert Path(slow_res["external_safetensors"]).name == "slow_hf_q8_0_subset_head_token_embd.safetensors"
+    assert Path(slow_res["subset_head_map"]).name == "slow_hf_q8_0_subset_head_map.json"
     assert slow_res["verification"]["passed"] is True
     assert slow_res["verification"]["cos_similarity"] > 0.99999
 
@@ -644,6 +654,34 @@ def test_onnx_cuda_bf16_rmsnorm_fusion_and_whitelist_guards(tmp_path: Path, opse
         assert summary["external_data_path"] is not None
         assert Path(summary["external_data_path"]).is_file()
         assert inits["proj.weight"].data_location == DATA_LOCATION_EXTERNAL
+
+
+def test_eliminate_redundant_casts_transitive_chain() -> None:
+    """验证多跳连续 BF16<->FP32 冗余 Cast 链按传递闭包改线，绝不遗留悬空张量名。"""
+    w = TensorProtoData(name="w_bf16", dims=[4, 4], data_type=TENSOR_BFLOAT16)
+    w.set_inline_bytes(b"\x00" * 32, data_type=TENSOR_BFLOAT16, dims=[4, 4])
+    graph = GraphProtoData(
+        name="multi_hop_cast",
+        initializers=[w],
+        nodes=[
+            NodeProtoData(op_type="Cast", name="c0", inputs=["x"], outputs=["x_bf16"], attributes=[AttributeProtoData.make_int("to", TENSOR_BFLOAT16)]),
+            NodeProtoData(op_type="Cast", name="c1", inputs=["x_bf16"], outputs=["t1_fp32"], attributes=[AttributeProtoData.make_int("to", TENSOR_FLOAT)]),
+            NodeProtoData(op_type="Cast", name="c2", inputs=["t1_fp32"], outputs=["t2_bf16"], attributes=[AttributeProtoData.make_int("to", TENSOR_BFLOAT16)]),
+            NodeProtoData(op_type="Cast", name="c3", inputs=["t2_bf16"], outputs=["t3_fp32"], attributes=[AttributeProtoData.make_int("to", TENSOR_FLOAT)]),
+            NodeProtoData(op_type="Cast", name="c4", inputs=["t3_fp32"], outputs=["t4_bf16"], attributes=[AttributeProtoData.make_int("to", TENSOR_BFLOAT16)]),
+            NodeProtoData(op_type="MatMul", name="mm", inputs=["t4_bf16", "w_bf16"], outputs=["y"]),
+        ],
+        raw_inputs=[make_value_info_bytes("x", TENSOR_FLOAT, [1, 4], field_num=11)],
+        raw_outputs=[make_value_info_bytes("y", TENSOR_BFLOAT16, [1, 4], field_num=12)],
+    )
+    removed = eliminate_redundant_casts(graph)
+    assert removed == 4
+    produced = {"x", "w_bf16"} | {out for node in graph.nodes for out in node.outputs}
+    for node in graph.nodes:
+        for inp in node.inputs:
+            assert inp in produced, f"存在悬空张量引用：{inp}"
+    mm = next(n for n in graph.nodes if n.op_type == "MatMul")
+    assert mm.inputs == ["x_bf16", "w_bf16"]
 
 
 def test_pack_breeze_weights_290_files_and_manifest_v2(tmp_path: Path) -> None:
@@ -702,15 +740,19 @@ def test_pack_breeze_weights_290_files_and_manifest_v2(tmp_path: Path) -> None:
         src_ckpt / "text_encoder_trunk.onnx",
     )
 
-    # 3. 写入运行期文件与非运行期冗余文件。
+    # 3. 写入运行期文件、非运行期冗余文件、可选 CUDA 变体及瞬态校验票据。
     (src_ckpt / "backbone.gguf").write_bytes(b"GGUF_DUMMY_BACKBONE")
     (src_ckpt / "decoder_step.onnx").write_bytes(b"ONNX_STREAM_DECODER")
+    (src_ckpt / "decoder_step.cuda_bf16.onnx").write_bytes(b"ONNX_CUDA_BF16_DECODER")
     (src_ckpt / "decoder.onnx").write_bytes(b"OFFLINE_BATCH_DECODER")
     (src_ckpt / "q8-validation.json").write_text('{"ok": true}', encoding="utf-8")
     (src_root / "LICENSE").write_text("Apache-2.0", encoding="utf-8")
+    (src_root / "configuration.json").write_text('{"framework": "onnx"}', encoding="utf-8")
+    (src_root / ".streamvox_verified.json").write_text('{"manifest_sha256": "stale"}', encoding="utf-8")
+    (src_ckpt / "leftover.tmp").write_bytes(b"TEMP_JUNK")
     (src_root / "manifest.json").write_text(json.dumps({"model": "breeze-tts-2-gguf", "assets": []}), encoding="utf-8")
 
-    # 默认模式：跳过 decoder.onnx 与 q8-validation.json，合并全部 290 个外部张量并校验 SHA256。
+    # 默认模式：跳过 decoder.onnx 与 q8-validation.json，跳过校验票据/tmp，合并全部 290 个外部张量并校验 SHA256。
     dst_root = tmp_path / "breeze_packed"
     summary = pack_breeze_bundle(src_root, dst_root, verify=True)
     assert summary["total_packed_tensors"] == 290
@@ -719,6 +761,8 @@ def test_pack_breeze_weights_290_files_and_manifest_v2(tmp_path: Path) -> None:
     assert not (dst_root / "ckpt" / "text_encoder.weights").exists()
     assert not (dst_root / "ckpt" / "decoder.onnx").exists()
     assert not (dst_root / "ckpt" / "q8-validation.json").exists()
+    assert not (dst_root / ".streamvox_verified.json").exists()
+    assert not (dst_root / "ckpt" / "leftover.tmp").exists()
     assert set(summary["skipped_offline_assets"]) == {"ckpt/decoder.onnx", "ckpt/q8-validation.json"}
 
     packed_trunk = load_onnx_model(dst_root / "ckpt" / "text_encoder_trunk.onnx")
@@ -729,9 +773,15 @@ def test_pack_breeze_weights_290_files_and_manifest_v2(tmp_path: Path) -> None:
     manifest = json.loads((dst_root / "manifest.json").read_text(encoding="utf-8"))
     assert manifest["schema_version"] == 2
     by_path = {item["path"]: item for item in manifest["assets"]}
+    assert ".streamvox_verified.json" not in by_path
+    assert "ckpt/leftover.tmp" not in by_path
     assert by_path["ckpt/text_encoder_embed.bin"]["asset_role"] == "runtime_required"
     assert by_path["ckpt/text_encoder_trunk.data"]["asset_role"] == "runtime_required"
     assert by_path["LICENSE"]["asset_role"] == "license"
+    assert by_path["configuration.json"]["role"] == "offline_only"
+    assert by_path["configuration.json"]["asset_role"] == "offline_only"
+    assert by_path["ckpt/decoder_step.cuda_bf16.onnx"]["role"] == "optional_cuda"
+    assert by_path["ckpt/decoder_step.cuda_bf16.onnx"]["stage"] == "vocoder"
 
     # include_offline_assets=True 模式：保留文件并标记 offline_only。
     dst_full = tmp_path / "breeze_packed_full"

@@ -1189,10 +1189,19 @@ def eliminate_redundant_casts(graph: GraphProtoData) -> int:
     if not drop_ids:
         return 0
 
+    def _resolve_rewire(name: str) -> str:
+        """沿相邻消除链做带防环保护的传递解析，避免多跳 Cast 链遗留悬空张量名。"""
+        seen: set[str] = set()
+        cur = name
+        while cur in rewire and cur not in seen:
+            seen.add(cur)
+            cur = rewire[cur]
+        return cur
+
     for node in graph.nodes:
         if id(node) in drop_ids:
             continue
-        node.inputs = [rewire.get(inp, inp) for inp in node.inputs]
+        node.inputs = [_resolve_rewire(inp) for inp in node.inputs]
 
     # 若上游 Cast(BF16->FP32) 已无任何消费者且非图输出，一并清理。
     used_inputs = {inp for node in graph.nodes if id(node) not in drop_ids for inp in node.inputs} | graph_outputs

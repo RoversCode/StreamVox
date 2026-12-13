@@ -136,13 +136,18 @@ def verify_cuda_bf16_onnx(
             "请在 venv-cuda 中运行 onnx-cuda-bf16 --verify。"
         )
 
-    providers = ["CUDAExecutionProvider"]
+    # 显式关闭 TF32，确保参考会话跑在严格 FP32 基线上而非 ~1.3e-3 误差的 TF32。
+    providers: list[Any] = [("CUDAExecutionProvider", {"use_tf32": "0"})]
     orig_sess = ort.InferenceSession(str(Path(original_onnx)), providers=providers)
     bf16_sess = ort.InferenceSession(str(Path(bf16_onnx)), providers=providers)
-    if "CUDAExecutionProvider" not in orig_sess.get_providers() or "CUDAExecutionProvider" not in bf16_sess.get_providers():
+    orig_providers = orig_sess.get_providers()
+    bf16_providers = bf16_sess.get_providers()
+    if not orig_providers or orig_providers[0] != "CUDAExecutionProvider" or not bf16_providers or bf16_providers[0] != "CUDAExecutionProvider":
         raise RuntimeError(
-            f"ORT 未能激活 CUDAExecutionProvider（orig={orig_sess.get_providers()}, bf16={bf16_sess.get_providers()}）。"
+            f"ORT 首选执行后端非 CUDAExecutionProvider（orig={orig_providers}, bf16={bf16_providers}）。"
         )
+    orig_sess.disable_fallback()
+    bf16_sess.disable_fallback()
     feeds = _synthesize_ort_inputs(orig_sess)
 
     orig_outs = orig_sess.run(None, feeds)

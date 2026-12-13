@@ -51,6 +51,18 @@ _LICENSE_FILENAMES: frozenset[str] = frozenset(
     }
 )
 
+# 根目录非运行期仓库描述文件（与 ModelBundle v2 NON_RUNTIME_MANIFEST_ASSET_NAMES 对齐）。
+_NON_RUNTIME_METADATA_NAMES: frozenset[str] = frozenset({"configuration.json"})
+
+# 禁止迁入或写入 manifest.json 的瞬态校验票据与临时文件。
+_TRANSIENT_FILENAMES: frozenset[str] = frozenset({".streamvox_verified.json"})
+
+
+def _is_transient_relpath(rel_posix: str) -> bool:
+    """判断相对路径是否为校验票据或临时文件，避免污染输出包与 manifest.json。"""
+    name = Path(rel_posix).name
+    return name in _TRANSIENT_FILENAMES or name.endswith(".tmp")
+
 
 def _is_external_tensor(tensor: TensorProtoData) -> bool:
     """判断 ONNX initializer 是否采用外部权重存储。"""
@@ -121,10 +133,12 @@ def _classify_asset_role(rel_posix: str) -> tuple[str, str | None, str | None]:
     if rel_posix in OFFLINE_ONLY_RELPATHS:
         return "offline_only", None, None
     name = Path(rel_posix).name
+    if rel_posix in _NON_RUNTIME_METADATA_NAMES or name in _NON_RUNTIME_METADATA_NAMES:
+        return "offline_only", None, None
     if rel_posix in _LICENSE_FILENAMES or name in _LICENSE_FILENAMES:
         return "license", None, None
     if name.endswith(".cuda_bf16.onnx") or name.endswith(".cuda_bf16.data"):
-        return "optional_cuda", "text_encoder", "cuda_bf16"
+        return "optional_cuda", _infer_breeze_stage(name), "cuda_bf16"
     if rel_posix.startswith("ckpt/"):
         stage = _infer_breeze_stage(name)
         return "runtime_required", stage, "default"
@@ -392,7 +406,7 @@ def pack_breeze_bundle(
         if not src_file.is_file():
             continue
         rel = src_file.relative_to(src_root).as_posix()
-        if rel.startswith("ckpt/text_encoder.weights/") or rel in rewritten_relpaths:
+        if rel.startswith("ckpt/text_encoder.weights/") or rel in rewritten_relpaths or _is_transient_relpath(rel):
             continue
         if rel in OFFLINE_ONLY_RELPATHS and not include_offline_assets:
             skipped_offline.append(rel)
@@ -401,9 +415,11 @@ def pack_breeze_bundle(
 
     # 4. 并发计算输出包全部文件 SHA256 并写出 ModelBundle v2 manifest.json。
     all_output_files = sorted(
-        path.relative_to(dst_root).as_posix()
+        rel
         for path in dst_root.rglob("*")
-        if path.is_file() and path.relative_to(dst_root).as_posix() != "manifest.json"
+        if path.is_file()
+        for rel in (path.relative_to(dst_root).as_posix(),)
+        if rel != "manifest.json" and not _is_transient_relpath(rel)
     )
     precomputed = {"ckpt/text_encoder_embed.bin": embed_sha}
 
