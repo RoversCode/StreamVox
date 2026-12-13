@@ -1033,7 +1033,7 @@ def test_stateful_cuda_graph_runner_stateless_constant_inputs_and_dynamic_fallba
     class FakeBinding:
         def __init__(self, tag: str) -> None:
             self.tag = tag
-            self.cpu_inputs: dict[str, np.ndarray] = {}
+            self.cpu_input_shapes: dict[str, tuple[int, ...]] = {}
             self.ort_inputs: dict[str, object] = {}
             self.ort_outputs: dict[str, object] = {}
             self.sync_outputs_calls = 0
@@ -1045,7 +1045,8 @@ def test_stateful_cuda_graph_runner_stateless_constant_inputs_and_dynamic_fallba
             self.ort_outputs[name] = val
 
         def bind_cpu_input(self, name: str, arr: np.ndarray) -> None:
-            self.cpu_inputs[name] = arr
+            # 仅记录形状与弱引用（模拟 ORT C++ 层仅持裸指针），确保测试真实校验 kept_cpu_arrays 保活。
+            self.cpu_input_shapes[name] = tuple(arr.shape)
             dynamic_bound_refs.append(weakref.ref(arr))
 
         def bind_output(self, name: str, device: str, device_id: int) -> None:
@@ -1055,11 +1056,11 @@ def test_stateful_cuda_graph_runner_stateless_constant_inputs_and_dynamic_fallba
             self.sync_outputs_calls += 1
             gc.collect()
             if dynamic_bound_refs:
-                dynamic_alive_checks.append(dynamic_bound_refs[-1]() is not None)
+                dynamic_alive_checks.append(dynamic_bound_refs[0]() is not None)
 
         def copy_outputs_to_cpu(self) -> list[np.ndarray]:
-            arr = self.cpu_inputs["x"]
-            return [np.full((arr.shape[0], 4), 7.0, dtype=np.float32)]
+            rows = self.cpu_input_shapes["x"][0]
+            return [np.full((rows, 4), 7.0, dtype=np.float32)]
 
         def get_outputs(self) -> list[object]:
             return [SimpleNamespace(device="cuda", marker="gpu_out")]
@@ -1084,7 +1085,7 @@ def test_stateful_cuda_graph_runner_stateless_constant_inputs_and_dynamic_fallba
             run_calls.append((binding.tag, dict(opts.entries)))
             if opts.entries.get("gpu_graph_id") == "-1" and dynamic_bound_refs:
                 gc.collect()
-                dynamic_alive_checks.append(dynamic_bound_refs[-1]() is not None)
+                dynamic_alive_checks.append(dynamic_bound_refs[0]() is not None)
 
     stream.allocate_host = lambda shape, dtype: _make_fake_pinned(tuple(shape), np.dtype(dtype))  # type: ignore[attr-defined]
 
@@ -1175,7 +1176,36 @@ def test_stateful_cuda_graph_runner_stateless_constant_inputs_and_dynamic_fallba
     runner.step({"x": np.zeros((2, 4), dtype=np.float32), "t": np.ones((2,), dtype=np.float32)})
     assert run_calls[-1][1] == {"gpu_graph_id": "0", "disable_synchronize_execution_providers": "1"}
 
-    # 4. 动态同步失败同样置位 _failed 毒化保护。
+    # 4. 动态 run() 入队异常必须先排空流再释放临时连续数组，严防悬垂 DMA 读（回归 #90-1）。
+    fail_drain_alive: list[bool] = []
+    orig_run_with_iobinding = runner.session.run_with_iobinding  # type: ignore[attr-defined]
+    orig_sync = stream.synchronize
+    dynamic_bound_refs.clear()
+
+    def _failing_dynamic_run(binding: object, opts: object) -> None:
+        if getattr(opts, "entries", {}).get("gpu_graph_id") == "-1":
+            raise RuntimeError("dynamic run failed")
+        orig_run_with_iobinding(binding, opts)
+
+    def _checking_sync() -> None:
+        gc.collect()
+        if dynamic_bound_refs:
+            # dynamic_bound_refs[0] 对应非连续 x 转出的临时连续数组，唯一强引用即 kept_cpu_arrays。
+            fail_drain_alive.append(dynamic_bound_refs[0]() is not None)
+        orig_sync()
+
+    runner.session.run_with_iobinding = _failing_dynamic_run  # type: ignore[attr-defined]
+    stream.synchronize = _checking_sync  # type: ignore[method-assign]
+    with pytest.raises(RuntimeError, match="dynamic run failed"):
+        runner.run({"x": non_contig_x, "mu": np.ones((5, 8), dtype=np.float32), "t": np.ones((5,), dtype=np.float32)})
+    assert fail_drain_alive == [True]
+    gc.collect()
+    # 流排空完成并离开 run() 后，临时连续主机数组应及时释放。
+    assert dynamic_bound_refs[0]() is None
+    runner.session.run_with_iobinding = orig_run_with_iobinding  # type: ignore[attr-defined]
+    stream.synchronize = orig_sync  # type: ignore[method-assign]
+
+    # 5. 动态同步失败同样置位 _failed 毒化保护。
     stream.fail_on_sync = True
     with pytest.raises(RuntimeError, match="sync failed"):
         runner.run({"x": non_contig_x, "mu": np.ones((5, 8), dtype=np.float32), "t": np.ones((5,), dtype=np.float32)})
@@ -1183,6 +1213,34 @@ def test_stateful_cuda_graph_runner_stateless_constant_inputs_and_dynamic_fallba
     with pytest.raises(RuntimeError, match="禁止复用"):
         runner.step({"x": np.zeros((2, 4), dtype=np.float32), "t": np.ones((2,), dtype=np.float32)})
     runner.close()
+
+    # 6. warmup() 捕获异常排空流且同步失败置位 _failed 毒化保护（回归 #90-2）。
+    stream_w = _FakeCudaStream()
+    stream_w.allocate_host = lambda shape, dtype: _make_fake_pinned(tuple(shape), np.dtype(dtype))  # type: ignore[attr-defined]
+    with patch.object(OrtSessionFactory, "create", side_effect=_fake_create), patch.dict("sys.modules", {"onnxruntime": fake_ort_mod}):
+        w_runner = StatefulCudaGraphRunner(
+            Path("locdit.onnx"),
+            OrtSessionConfig(backend="cuda", device_id=0, disable_cpu_fallback=False),
+            stream=stream_w,  # type: ignore[arg-type]
+            input_specs={"x": ((2, 4), np.float32)},
+            output_specs={"velocity": ((2, 4), np.float32)},
+        )
+    w_runner.session.run_with_iobinding = Mock(side_effect=RuntimeError("capture failed"))  # type: ignore[attr-defined]
+    with pytest.raises(RuntimeError, match="capture failed"):
+        w_runner.warmup()
+    assert w_runner._thread_id is None
+    assert stream_w.sync_count == 1
+    assert w_runner._failed is False
+
+    w_runner.session.run_with_iobinding = Mock()  # type: ignore[attr-defined]
+    stream_w.fail_on_sync = True
+    with pytest.raises(RuntimeError, match="sync failed"):
+        w_runner.warmup()
+    assert w_runner._thread_id is None
+    assert w_runner._failed is True
+    with pytest.raises(RuntimeError, match="禁止复用"):
+        w_runner.warmup()
+    w_runner.close()
 
 
 def test_cuda_runtime_uses_llama_consumer_scope(tmp_path: Path) -> None:

@@ -373,11 +373,16 @@ class StatefulCudaGraphRunner:
             self.session.run_with_iobinding(self._binding_0, self._run_options_0)  # type: ignore[attr-defined]
             if self._binding_1 is not None:
                 self.session.run_with_iobinding(self._binding_1, self._run_options_1)  # type: ignore[attr-defined]
-            self._stream.synchronize()
+        except BaseException as error:
+            self._thread_id = None
+            self._drain_after_failure(error)
+            self._initialized = False
+            raise
+
+        try:
+            self._synchronize_or_poison()
         except BaseException:
             self._thread_id = None
-            self._initialized = False
-            self._constant_uploaded.clear()
             raise
 
         self._constant_uploaded.clear()
@@ -625,30 +630,31 @@ class StatefulCudaGraphRunner:
         )
 
         try:
-            for name, value in feeds.items():
-                if isinstance(value, np.ndarray):
-                    contiguous = np.ascontiguousarray(value)
-                    kept_cpu_arrays.append(contiguous)
-                    binding.bind_cpu_input(name, contiguous)
-                else:
-                    binding.bind_ortvalue_input(name, value)
-            for name in out_names:
-                binding.bind_output(name, output_device, output_device_id)
-            self.session.run_with_iobinding(binding, self._dynamic_run_options)  # type: ignore[attr-defined]
-        except BaseException as error:
-            kept_cpu_arrays.clear()
-            self._drain_after_failure(error)
-            raise
+            try:
+                for name, value in feeds.items():
+                    if isinstance(value, np.ndarray):
+                        contiguous = np.ascontiguousarray(value)
+                        kept_cpu_arrays.append(contiguous)
+                        binding.bind_cpu_input(name, contiguous)
+                    else:
+                        binding.bind_ortvalue_input(name, value)
+                for name in out_names:
+                    binding.bind_output(name, output_device, output_device_id)
+                self.session.run_with_iobinding(binding, self._dynamic_run_options)  # type: ignore[attr-defined]
+            except BaseException as error:
+                self._drain_after_failure(error)
+                raise
 
-        try:
-            self._stream.synchronize()
-            binding.synchronize_outputs()
-        except BaseException:
-            self._initialized = False
-            self._constant_uploaded.clear()
-            self._failed = True
-            raise
+            try:
+                self._stream.synchronize()
+                binding.synchronize_outputs()
+            except BaseException:
+                self._initialized = False
+                self._constant_uploaded.clear()
+                self._failed = True
+                raise
         finally:
+            # 无论正常结束还是故障排空，都必须在流同步之后再释放临时连续主机数组，避免悬垂 DMA 读。
             kept_cpu_arrays.clear()
 
         values = binding.get_outputs() if keep_outputs_on_device else binding.copy_outputs_to_cpu()
