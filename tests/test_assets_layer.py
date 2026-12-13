@@ -303,8 +303,29 @@ def test_voice_bundle_l1_l2_hybrid_compat_and_hot_cold_isolation(
         sha256=sha256_file(raw_lora_b),
         scale=0.8,
     )
-    # 适配器组合指纹与顺序无关、与 scale/sha256 强相关。
+    # 适配器组合指纹与顺序无关、与 scale/sha256 强相关，且自动忽略缩放为 0.0/-0.0 的无效挂载。
     assert compute_adapter_fingerprint(()) == "base"
+    zero_mount = MountedAdapter(
+        adapter_id=mount_b.adapter_id,
+        stage_id=mount_b.stage_id,
+        format=mount_b.format,
+        path=mount_b.path,
+        sha256=mount_b.sha256,
+        scale=0.0,
+    )
+    neg_zero_mount = MountedAdapter(
+        adapter_id=mount_b.adapter_id,
+        stage_id=mount_b.stage_id,
+        format=mount_b.format,
+        path=mount_b.path,
+        sha256=mount_b.sha256,
+        scale=-0.0,
+    )
+    assert compute_adapter_fingerprint([zero_mount]) == "base"
+    assert compute_adapter_fingerprint([neg_zero_mount]) == "base"
+    assert compute_adapter_fingerprint([mount_a, zero_mount]) == compute_adapter_fingerprint([mount_a])
+    assert compute_adapter_fingerprint([mount_a, neg_zero_mount]) == compute_adapter_fingerprint([mount_a])
+
     fp_ab = compute_adapter_fingerprint([mount_a, mount_b])
     fp_ba = compute_adapter_fingerprint([mount_b, mount_a])
     assert fp_ab == fp_ba

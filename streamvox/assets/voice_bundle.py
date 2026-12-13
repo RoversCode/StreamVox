@@ -54,18 +54,23 @@ class MountedAdapter:
 def compute_adapter_fingerprint(mounts: Sequence[MountedAdapter]) -> str:
     """确定性计算当前激活适配器组合指纹，用于 KV Cache 跨音色防污染隔离。
 
+    自动忽略四舍五入后缩放为 0 的无效挂载（含 `0.0` 与 `-0.0`），确保与运行时跳过零权重 LoRA 的行为完全一致。
+
     Args:
         mounts: 当前处于激活状态的适配器挂载序列。
 
     Returns:
-        无任何适配器时固定返回 `"base"`；否则返回排序归一化后的 64 位 SHA256。
+        无有效非零适配器时固定返回 `"base"`；否则返回排序归一化后的 64 位 SHA256。
     """
     if not mounts:
         return "base"
     canonical = sorted(
         (mount.stage_id, mount.sha256, f"{round(float(mount.scale), 4):.4f}")
         for mount in mounts
+        if round(float(mount.scale), 4) != 0.0
     )
+    if not canonical:
+        return "base"
     payload = json.dumps(canonical, separators=(",", ":"), ensure_ascii=True).encode("ascii")
     return hashlib.sha256(payload).hexdigest()
 
