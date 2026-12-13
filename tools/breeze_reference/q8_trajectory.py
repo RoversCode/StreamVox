@@ -10,8 +10,9 @@ from typing import Any
 
 import numpy as np
 
-from streamvox.models.breeze.llama import LlamaDecoder
-from streamvox.models.breeze.sampling import guided_logits
+from streamvox.stages.sampler import apply_cfg_guidance as guided_logits
+
+from .llama_replay import LlamaDecoder
 
 from .q8_validate import CODEBOOK_SIZE, NUM_CODEBOOKS, Q8_POLICY, _compare_output, _file_record
 

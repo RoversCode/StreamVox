@@ -9,10 +9,11 @@ from types import SimpleNamespace
 
 import pytest
 
-from streamvox import TTSEngine, download
-from streamvox.model_bundle import load_local_manifest, validate_local_bundle
-from streamvox.models import default_registry
-from streamvox.models.base import RuntimeInfo
+from streamvox import TTSEngine
+from streamvox.assets import download
+from streamvox.assets.model_bundle import load_local_manifest, validate_local_bundle
+from streamvox.backends.device import BackendStatus
+from streamvox.families import RuntimeInfo, default_registry
 
 
 MODEL = "breeze-tts-2-gguf"
@@ -96,9 +97,10 @@ def test_model_name_downloads_complete_breeze_bundle_and_reuses_cache(
         assert {path.relative_to(request.model_dir).as_posix() for path in result.asset_paths} == set(payloads)
         return SimpleNamespace(
             sample_rate=24000,
+            backend_status=BackendStatus(llama_backend="cpu", onnx_backend="cpu"),
             runtime_info=RuntimeInfo(
-                model=MODEL, adapter="BreezeTTS2GGUFAdapter", bundle_loaded=True,
-                asset_count=len(result.asset_paths),
+                model=MODEL, family="BreezeTTS2GGUFFamily", bundle_loaded=True,
+                asset_count=len(result.asset_paths), compat_fingerprint="breeze-fp",
             ),
             shutdown=lambda: None,
         )

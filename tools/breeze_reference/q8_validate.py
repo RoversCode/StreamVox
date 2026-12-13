@@ -10,7 +10,7 @@ from typing import Any
 
 import numpy as np
 
-from streamvox.models.breeze.llama import LlamaDecoder
+from .llama_replay import LlamaDecoder
 
 from .numerics import _logits_statistics, _output_statistics
 

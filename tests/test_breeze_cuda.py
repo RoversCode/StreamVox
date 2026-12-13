@@ -1,193 +1,169 @@
-"""用处理器替身验证声码器异常后的流排空及缓冲复用边界。"""
+"""验证 BreezeStreamingVocoder 的状态重置、快照、异常清理、元数据边界与严格逆序释放。"""
 
 from __future__ import annotations
 
-from threading import get_ident
+import json
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import numpy as np
 import pytest
 
-from streamvox.models.breeze.codec import CudaStreamingDecoder
-from streamvox.models.breeze.ort import OrtGraph
+from streamvox.families.breeze import vocoder as vocoder_mod
 
 
-class FakeStream:
-    """保留尚未完成的复制，只有同步成功才清空队列。"""
-
-    def __init__(self):
-        self.pending = []
-        self.copy_count = 0
-        self.sync_count = 0
-        self.fail_copy_at = None
-        self.copy_error = None
-
-    def activate(self):
-        """模拟选择设备，无需初始化 CUDA。"""
-
-    def copy(self, destination, source, size, kind):
-        """记录待完成传输，并在指定调用处注入异常。
-
-        Args:
-            destination: 目标地址。
-            source: 来源地址。
-            size: 传输字节数。
-            kind: 复制方向。
-        Returns:
-            成功入队后正常返回。
-        """
-        self.copy_count += 1
-        if self.copy_count == self.fail_copy_at:
-            raise self.copy_error
-        self.pending.append((destination, source, size, kind))
-
-    def synchronize(self):
-        """模拟等待全部传输完成，随后才能覆写锁页缓冲。"""
-        self.sync_count += 1
-        self.pending.clear()
+def _write_codec_fixture(tmp_path: Path, *, num_codebooks: int = 16, state_count: int = 37, dtype: str = "float32") -> Path:
+    """生成最小合法的声码器元数据与占位 ONNX 文件。"""
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    model_path = tmp_path / "decoder_step.onnx"
+    model_path.write_bytes(b"fake-onnx")
+    metadata = {
+        "sample_rate": 24000,
+        "samples_per_frame": 1920,
+        "num_codebooks": num_codebooks,
+        "state_specs": [{"name": f"state_{idx}", "shape": [1, 2], "dtype": dtype} for idx in range(state_count)],
+    }
+    (tmp_path / "codec_metadata.json").write_text(json.dumps(metadata), encoding="utf-8")
+    return model_path
 
 
-def make_decoder():
-    """直接准备单个状态的运行替身，绕过真实会话及设备初始化。
+def test_cuda_vocoder_resets_via_memset_and_closes_runner_before_stream(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """CUDA 路径通过双图 Ping-Pong 执行器纯 GPU 清零，关闭时严格先关执行器再关 CUDA 流。"""
+    model_path = _write_codec_fixture(tmp_path)
+    events: list[str] = []
 
-    Returns:
-        最小解码器对象和完整主机初始输入。
-    """
-    decoder = CudaStreamingDecoder.__new__(CudaStreamingDecoder)
-    decoder._closed = decoder._failed = False
-    decoder._initialized = decoder._warmed_up = True
-    decoder._thread_id = get_ident()
-    decoder._stream = FakeStream()
-    decoder._state_specs = [{"name": "state", "shape": [1]}]
-    decoder._feed_names = {"codes", "position", "state"}
-    value = SimpleNamespace(data_ptr=lambda: 17)
-    decoder._input_states = {"state": value}
-    decoder._output_states = {"state": value}
-    decoder._outputs = {"next_state": value}
-    decoder._codes = decoder._position = decoder._audio = value
-    decoder._host_states = {"state": np.zeros(1, dtype=np.float32)}
-    decoder._host_codes = np.zeros((1, 1, 16), dtype=np.int64)
-    decoder._host_position = np.zeros(1, dtype=np.int64)
-    decoder._host_audio = np.zeros((1, 4), dtype=np.float32)
-    decoder._state_copies = [(17, 17, 4)]
-    decoder._binding = decoder._run_options = object()
-    decoder.session = SimpleNamespace(run_with_iobinding=Mock())
-    feeds = {"codes": np.ones((1, 1, 16), dtype=np.int64), "position": np.zeros(1, dtype=np.int64),
-             "state": np.ones(1, dtype=np.float32)}
-    return decoder, feeds
+    class FakeCudaStream:
+        def __init__(self, device_id: int) -> None:
+            self.device_id = device_id
+            self.address = 0x1000 + device_id
 
+        def close(self) -> None:
+            events.append("stream_close")
 
-@pytest.mark.parametrize("failure_point", ["copy", "session"])
-def test_run_failure_drains_pending_copies_before_allowing_fresh_request(failure_point):
-    """入队异常必须先排空流，之后只能从完整主机状态重新开始。
+    class FakeStatefulRunner:
+        def __init__(self, path, config, *, stream, input_specs, output_specs, state_specs) -> None:
+            self.path = path
+            self.config = config
+            self.stream = stream
+            self.state_specs = tuple(state_specs)
+            self.providers = ("CUDAExecutionProvider",)
+            self.reset_zero_calls = 0
+            self.load_state_calls = 0
+            self.warmup_calls = 0
+            self.step_calls: list[dict[str, np.ndarray]] = []
+            assert config.enable_cuda_graph is True
+            assert config.cuda_stream_ptr == stream.address
+            assert set(input_specs) == {"codes", "position"}
+            assert set(output_specs) == {"audio"}
+            assert len(self.state_specs) == 37
 
-    Args:
-        failure_point: 在后续输入复制或会话执行处注入异常。
-    Returns:
-        原异常保留、队列排空及新请求重置均正确时正常返回。
-    """
-    decoder, feeds = make_decoder()
-    original_error = RuntimeError("injected enqueue failure")
-    if failure_point == "copy":
-        decoder._stream.fail_copy_at = 3
-        decoder._stream.copy_error = original_error
-    else:
-        decoder.session.run_with_iobinding.side_effect = original_error
-    with pytest.raises(RuntimeError) as caught:
-        decoder.run(feeds)
-    assert caught.value is original_error
-    assert decoder._stream.sync_count == 1
-    assert decoder._stream.pending == []
-    assert decoder._initialized is False
-    with pytest.raises(ValueError, match="完整主机初始状态"):
-        decoder.run({**feeds, "state": decoder._output_states["state"]})
-    sync_count_before_reset = decoder._stream.sync_count
-    decoder._stream.fail_copy_at = None
-    decoder.session.run_with_iobinding.side_effect = None
-    decoder.run(feeds)
-    assert decoder._stream.pending == []
-    assert decoder._stream.sync_count == sync_count_before_reset + 1
-    assert decoder._initialized is True
+        def warmup(self) -> None:
+            self.warmup_calls += 1
 
+        def reset_states_zero(self) -> None:
+            self.reset_zero_calls += 1
 
-@pytest.mark.parametrize("failure_point", ["drain", "final_sync"])
-def test_unfinished_stream_preserves_original_error_and_rejects_buffer_reuse(failure_point):
-    """无法确认流已完成时保留原错误，并拒绝改写所有主机缓冲。
+        def load_initial_states(self, states: dict[str, np.ndarray]) -> None:
+            self.load_state_calls += 1
+            assert len(states) == 37
 
-    Args:
-        failure_point: 在异常排空或正常末尾同步处注入失败。
-    Returns:
-        原错误、补充说明及不可复用状态均正确时正常返回。
-    """
-    decoder, feeds = make_decoder()
-    original_error = RuntimeError("injected original failure")
-    cleanup_error = RuntimeError("injected drain failure")
-    if failure_point == "drain":
-        decoder._stream.fail_copy_at = 3
-        decoder._stream.copy_error = original_error
-        decoder._stream.synchronize = Mock(side_effect=[cleanup_error, None])
-    else:
-        decoder._stream.synchronize = Mock(side_effect=[original_error, None])
-    with pytest.raises(RuntimeError) as caught:
-        decoder.run(feeds)
-    assert caught.value is original_error
-    if failure_point == "drain":
-        assert any("injected drain failure" in note for note in original_error.__notes__)
-    decoder._stream.synchronize.assert_called_once()
-    assert decoder._stream.pending
-    assert decoder._initialized is False
-    assert decoder._failed is True
-    host_codes = decoder._host_codes.copy()
-    copy_count = decoder._stream.copy_count
-    with pytest.raises(RuntimeError, match="无法复用"):
-        decoder.run({**feeds, "codes": np.full((1, 1, 16), 99, dtype=np.int64)})
-    with pytest.raises(RuntimeError, match="无法复用"):
-        decoder.warmup()
-    np.testing.assert_array_equal(decoder._host_codes, host_codes)
-    assert decoder._stream.copy_count == copy_count
+        def step(self, host_inputs: dict[str, np.ndarray], *, copy_outputs_to_host=()) -> dict[str, np.ndarray]:
+            assert copy_outputs_to_host == ("audio",)
+            self.step_calls.append({k: v.copy() for k, v in host_inputs.items()})
+            pos = int(host_inputs["position"][0])
+            return {"audio": np.full((1, 1920), float(pos + 1), dtype=np.float32)}
+
+        def snapshot_states(self) -> dict[str, np.ndarray]:
+            return {spec.input_name: np.ones(spec.shape, dtype=np.float32) for spec in self.state_specs}
+
+        def close(self) -> None:
+            events.append("runner_close")
+
+    monkeypatch.setattr(vocoder_mod, "CudaStream", FakeCudaStream)
+    monkeypatch.setattr(vocoder_mod, "StatefulCudaGraphRunner", FakeStatefulRunner)
+
+    vocoder = vocoder_mod.BreezeStreamingVocoder(model_path, backend="cuda", device_id=1)
+    assert vocoder.providers == ("CUDAExecutionProvider",)
+    vocoder.warmup()
+    vocoder.reset(None)
+    audio = vocoder.decode_chunk(np.zeros((2, 16), dtype=np.int64), frame_offset=3)
+    assert audio.shape == (3840,) and audio.dtype == np.float32
+    assert float(audio[0]) == 4.0 and float(audio[1920]) == 5.0
+    snap = vocoder.snapshot_state()
+    assert len(snap) == 37
+    vocoder.reset(snap)
+    assert vocoder._cuda_runner.reset_zero_calls == 1
+    assert vocoder._cuda_runner.load_state_calls == 1
+    assert vocoder._cuda_runner.warmup_calls == 1
+
+    vocoder.close()
+    vocoder.close()
+    assert events == ["runner_close", "stream_close"]
+    with pytest.raises(RuntimeError, match="已关闭"):
+        vocoder.decode_chunk(np.zeros((1, 16), dtype=np.int64), frame_offset=0)
 
 
-def test_close_releases_metadata_owned_session_before_external_stream():
-    """先释放持有会话的输入输出元数据，再销毁外部流。
+def test_cuda_vocoder_partial_init_failure_closes_stream(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """CUDA 执行器构造失败时必须立刻关闭已创建的 CudaStream，不泄漏设备流句柄。"""
+    model_path = _write_codec_fixture(tmp_path)
+    stream_closed = Mock()
 
-    Returns:
-        会话析构先于流关闭，且重复关闭不重复释放时正常返回。
-    """
-    actions = []
+    class FakeCudaStream:
+        def __init__(self, device_id: int) -> None:
+            self.address = 0x2000
 
-    class SessionResource:
-        """用析构事件模拟元数据持有的原生会话。"""
+        def close(self) -> None:
+            stream_closed()
 
-        def __del__(self):
-            """记录最后一个会话引用被释放的时刻。"""
-            actions.append("session")
+    def fail_runner(*_args, **_kwargs):
+        raise RuntimeError("模拟 CUDA Graph 捕获构造失败")
 
-    decoder, _ = make_decoder()
-    decoder.session = SessionResource()
-    decoder.inputs = [SimpleNamespace(owner=decoder.session)]
-    decoder.outputs = [SimpleNamespace(owner=decoder.session)]
-    decoder._stream.close = Mock(side_effect=lambda: actions.append("stream"))
-    synchronize = decoder._stream.synchronize = Mock()
-    close_stream = decoder._stream.close
-    decoder.close()
-    decoder.close()
-    assert actions == ["session", "stream"]
-    assert decoder.inputs == decoder.outputs == []
-    assert decoder.session is decoder._binding is decoder._stream is None
-    synchronize.assert_called_once()
-    close_stream.assert_called_once()
+    monkeypatch.setattr(vocoder_mod, "CudaStream", FakeCudaStream)
+    monkeypatch.setattr(vocoder_mod, "StatefulCudaGraphRunner", fail_runner)
+
+    with pytest.raises(RuntimeError, match="模拟 CUDA Graph 捕获构造失败"):
+        vocoder_mod.BreezeStreamingVocoder(model_path, backend="cuda", device_id=0)
+    stream_closed.assert_called_once()
 
 
-def test_graph_close_releases_interface_metadata_after_partial_initialization():
-    """未完成接口初始化的辅助图也能重复清理会话。
+def test_cpu_vocoder_validates_metadata_states_and_frame_shapes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """CPU 路径校验 16 码本与 37 份 FP32 状态契约，异常状态键与坏码本形状均被拦截。"""
+    bad_meta_path = _write_codec_fixture(tmp_path / "bad_count", state_count=36)
+    with pytest.raises(ValueError, match="37 份连续状态"):
+        vocoder_mod.BreezeStreamingVocoder(bad_meta_path, backend="cpu")
 
-    Returns:
-        部分初始化对象关闭后没有会话或接口元数据引用时正常返回。
-    """
-    graph = OrtGraph.__new__(OrtGraph)
-    graph.session = object()
-    graph.close()
-    graph.close()
-    assert graph.session is None
-    assert graph.inputs == graph.outputs == []
+    bad_dtype_path = _write_codec_fixture(tmp_path / "bad_dtype", dtype="float16")
+    with pytest.raises(ValueError, match="FP32"):
+        vocoder_mod.BreezeStreamingVocoder(bad_dtype_path, backend="cpu")
+
+    good_path = _write_codec_fixture(tmp_path / "good")
+
+    class FakeSyncRunner:
+        def __init__(self, path, config) -> None:
+            self.providers = ("CPUExecutionProvider",)
+            self.closed = 0
+
+        def run(self, feeds: dict[str, np.ndarray]) -> dict[str, np.ndarray]:
+            out = {"audio": np.ones((1, 1920), dtype=np.float32)}
+            for idx in range(37):
+                out[f"next_state_{idx}"] = feeds[f"state_{idx}"] + 1.0
+            return out
+
+        def close(self) -> None:
+            self.closed += 1
+
+    monkeypatch.setattr(vocoder_mod, "OrtGraphRunner", FakeSyncRunner)
+    vocoder = vocoder_mod.BreezeStreamingVocoder(good_path, backend="cpu")
+    try:
+        with pytest.raises(ValueError, match="键集合不完整"):
+            vocoder.reset({"state_0": np.zeros((1, 2), dtype=np.float32)})
+        with pytest.raises(ValueError, match="码本形状"):
+            vocoder.decode_chunk(np.zeros((1, 15), dtype=np.int64), frame_offset=0)
+        pcm = vocoder.decode_chunk(np.zeros((1, 16), dtype=np.int64), frame_offset=0)
+        assert pcm.shape == (1920,) and pcm.dtype == np.float32
+        snap = vocoder.snapshot_state()
+        assert float(snap["state_0"][0, 0]) == 1.0
+    finally:
+        vocoder.close()
+        vocoder.close()

@@ -13,7 +13,7 @@ from typing import Any
 
 import gguf
 
-from streamvox.model_bundle import is_runtime_manifest_asset, sha256_file, validate_local_bundle, write_local_manifest
+from streamvox.assets.model_bundle import is_runtime_manifest_asset, sha256_file, validate_local_bundle, write_local_manifest
 
 from .q8_audit import LOSSY_TASK_AUDIT_SCOPE, validate_q8_audit
 

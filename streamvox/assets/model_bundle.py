@@ -548,7 +548,12 @@ def build_local_manifest(
             entry["size"] = path.stat().st_size
             role = roles_map.get(rel_path)
             if role is None:
-                role = "offline_only" if rel_path in KNOWN_OFFLINE_RELATIVE_PATHS else "runtime_required"
+                if rel_path in KNOWN_OFFLINE_RELATIVE_PATHS:
+                    role = "offline_only"
+                elif rel_path in NON_RUNTIME_MANIFEST_ASSET_NAMES or not rel_path.startswith("ckpt/"):
+                    role = "license"
+                else:
+                    role = "runtime_required"
             if role not in ALL_ASSET_ROLES:
                 raise ModelBundleError(f"不支持的资产角色：{role!r}")
             entry["role"] = role
