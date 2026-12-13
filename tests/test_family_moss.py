@@ -1156,6 +1156,18 @@ def test_runtime_multi_segment_telemetry_and_shutdown_idempotency(tmp_path: Path
     with pytest.raises(RuntimeError, match="禁止中途驱逐 LoRA"):
         runtime.evict_adapter("speakerB")
     assert gguf_runner.active_adapter_ids == mounts_before
+
+    # 回归：活动流式请求期间调用 shutdown() 必须发送取消信号并拒绝释放，绝不提前关闭原生句柄。
+    active_token = runtime._active_token
+    assert active_token is not None and active_token.is_cancelled is False
+    with pytest.raises(RuntimeError, match="仍有活动合成请求"):
+        runtime.shutdown()
+    assert active_token.is_cancelled is True
+    assert runtime._closed is False
+    assert fake_codec.closed is False
+    assert global_model.closed is False
+    assert local_model.closed is False
+
     active_stream.close()
     # 请求结束释放锁后，空挂载热切应恢复可用。
     runtime.mount_adapters([])

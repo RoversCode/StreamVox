@@ -327,6 +327,8 @@ class MossTTSNanoRuntime:
         if not self._request_lock.acquire(blocking=False):
             raise RuntimeError("MOSS-TTS-Nano 存在活动流式请求，禁止中途切换 LoRA。")
         try:
+            self._ensure_open()
+            assert self.runner is not None
             self.runner.mount_adapters(mounts)
         finally:
             self._request_lock.release()
@@ -356,6 +358,8 @@ class MossTTSNanoRuntime:
         if not self._request_lock.acquire(blocking=False):
             raise RuntimeError("MOSS-TTS-Nano 存在活动流式请求，禁止中途驱逐 LoRA。")
         try:
+            self._ensure_open()
+            assert self.runner is not None
             self.runner.evict_adapter(voice_id)
         finally:
             self._request_lock.release()
@@ -505,16 +509,34 @@ class MossTTSNanoRuntime:
             raise RuntimeError("MOSS-TTS-Nano 运行时已关闭。")
 
     def shutdown(self) -> None:
-        """严格按契约 §6 逆序幂等释放全部资源，并允许部分初始化失败后安全调用。"""
+        """严格按契约 §6 逆序幂等释放全部资源，并允许部分初始化失败后安全调用。
+
+        Raises:
+            RuntimeError: 存在活动流式请求时先发送取消信号并拒绝释放，防止底层原生对象 use-after-free。
+        """
         if self._closed:
             return
-        self._closed = True
 
         # 1. 立即通知在途生成器取消。
         token = self._active_token
         if token is not None:
             token.cancel()
 
+        # 若仍有流式生成器持锁，严禁置 _closed 或释放原生资源，防止跨线程 use-after-free。
+        if not self._request_lock.acquire(blocking=False):
+            raise RuntimeError(
+                "MOSS-TTS-Nano 仍有活动合成请求，已发送取消信号，请先关闭音频生成器后再调用 shutdown()。"
+            )
+        try:
+            if self._closed:
+                return
+            self._closed = True
+            self._release_resources_locked()
+        finally:
+            self._request_lock.release()
+
+    def _release_resources_locked(self) -> None:
+        """在持有请求互斥锁的前提下按契约 §6 逆序释放全部底层资源。"""
         # 2. 关闭异步流水线（等待 Vocoder 线程排空并关闭声码器及其独立 CudaStream）。
         if self.pipeline is not None:
             try:
