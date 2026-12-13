@@ -317,10 +317,19 @@ class MossTTSNanoRuntime:
 
         Args:
             mounts: 待生效的适配器挂载序列。
+
+        Raises:
+            RuntimeError: 运行时已关闭，或存在活动流式请求时抛出（防止解码中途切换 LoRA 污染当前音色）。
         """
         self._ensure_open()
         assert self.runner is not None
-        self.runner.mount_adapters(mounts)
+        # 与流式合成共用请求锁：活动请求期间切换 LoRA 会让剩余解码步跑在错误音色上，并与原生解码竞态。
+        if not self._request_lock.acquire(blocking=False):
+            raise RuntimeError("MOSS-TTS-Nano 存在活动流式请求，禁止中途切换 LoRA。")
+        try:
+            self.runner.mount_adapters(mounts)
+        finally:
+            self._request_lock.release()
 
     def preload_adapters(self, mounts: Sequence[MountedAdapter]) -> None:
         """提前将指定音色的 LoRA 权重载入 LRU 句柄池。
@@ -337,10 +346,19 @@ class MossTTSNanoRuntime:
 
         Args:
             voice_id: 待驱逐的音色标识。
+
+        Raises:
+            RuntimeError: 运行时已关闭，或存在活动流式请求时抛出（防止释放正在解码中使用的 LoRA 句柄）。
         """
         self._ensure_open()
         assert self.runner is not None
-        self.runner.evict_adapter(voice_id)
+        # 驱逐会释放原生 LoRA 句柄，活动请求期间执行将导致解码访问已释放权重。
+        if not self._request_lock.acquire(blocking=False):
+            raise RuntimeError("MOSS-TTS-Nano 存在活动流式请求，禁止中途驱逐 LoRA。")
+        try:
+            self.runner.evict_adapter(voice_id)
+        finally:
+            self._request_lock.release()
 
     def synthesize_stream(
         self,

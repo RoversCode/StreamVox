@@ -1131,6 +1131,35 @@ def test_runtime_multi_segment_telemetry_and_shutdown_idempotency(tmp_path: Path
     assert tel.total_ms >= tel.first_chunk_ms
     assert tel.audio_seconds > 0.0
 
+    # 回归：活动流式请求期间，外部 LoRA 热切与驱逐必须被拒绝，且当前请求的适配器集合保持不变。
+    per_seg_pos0["count"] = 0
+    active_stream = runtime.synthesize_stream(
+        text="第一段很长的测试句子。",
+        mode="voice_clone",
+        prompt_audio_codes=ref_codes,
+        options=opts,
+        max_length=12,
+        min_length=2,
+    )
+    next(active_stream)
+    mounts_before = gguf_runner.active_adapter_ids
+    intruder = MountedAdapter(
+        adapter_id="speakerB:global_lm",
+        stage_id="global_lm",
+        path=tmp_path / "speakerB.gguf",
+        sha256="b" * 64,
+        format="gguf_lora",
+        scale=1.0,
+    )
+    with pytest.raises(RuntimeError, match="禁止中途切换 LoRA"):
+        runtime.mount_adapters([intruder])
+    with pytest.raises(RuntimeError, match="禁止中途驱逐 LoRA"):
+        runtime.evict_adapter("speakerB")
+    assert gguf_runner.active_adapter_ids == mounts_before
+    active_stream.close()
+    # 请求结束释放锁后，空挂载热切应恢复可用。
+    runtime.mount_adapters([])
+
     runtime.shutdown()
     runtime.shutdown()
     assert fake_codec.closed is True
