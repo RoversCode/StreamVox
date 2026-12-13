@@ -20,6 +20,7 @@ from streamvox.assets.voice_bundle import MountedAdapter, VoiceProfile
 from streamvox.backends.device import BackendStatus, PrecisionPolicy
 from streamvox.backends.llama.lora import AdapterKey
 from streamvox.backends.llama.runtime import LlamaContextConfig
+from streamvox.backends.ort.graph_runner import StatefulCudaGraphRunner
 from streamvox.backends.ort.session import OrtSessionFactory
 from streamvox.families.voxcpm2 import (
     CONFIG_PATH,
@@ -49,7 +50,7 @@ from streamvox.families.voxcpm2.assets import (
     VoxCPM2LinearDims,
 )
 from streamvox.families.voxcpm2.runtime import _HybridOrtLoraManager
-from streamvox.families.voxcpm2.vocoder import CudaStaticGraphRunner
+from streamvox.families.voxcpm2 import vocoder as voxcpm2_vocoder_mod
 from streamvox.pipeline.scheduler import UnifiedStreamingPipeline
 from streamvox.pipeline.telemetry import StreamTelemetry
 from streamvox.stages.autoregressive import AutoregressiveStage
@@ -819,7 +820,7 @@ def test_hybrid_input_builder_four_modes_and_prefix_boundary() -> None:
 
 
 # ---------------------------------------------------------------------------
-# 4. AudioVAE 声码器无泄漏状态推进 & CudaStaticGraphRunner 常驻输入单次上传测试
+# 4. AudioVAE 声码器无泄漏状态推进 & Layer 1 统一执行器常驻输入单次上传测试
 # ---------------------------------------------------------------------------
 
 
@@ -864,8 +865,11 @@ def test_audio_vae_vocoder_state_ping_pong_and_snapshot() -> None:
 
 
 def test_cuda_static_graph_runner_uploads_constant_inputs_once_per_patch() -> None:
-    """验证 LocDiT 9 步 Euler 中 mu/cond/dt 仅上传一次，x/t 每步上传。"""
-    runner = object.__new__(CudaStaticGraphRunner)
+    """验证 VoxCPM2 已彻底移除 Layer 1 分叉，且统一 StatefulCudaGraphRunner 在 9 步 Euler 中仅上传一次 mu/cond/dt。"""
+    assert not hasattr(voxcpm2_vocoder_mod, "CudaStaticGraphRunner")
+    assert not hasattr(voxcpm2_vocoder_mod, "create_cuda_graph_ort_session")
+
+    runner = object.__new__(StatefulCudaGraphRunner)
     runner._closed = False
     runner._failed = False
     runner._enforce_single_thread = False
@@ -873,6 +877,8 @@ def test_cuda_static_graph_runner_uploads_constant_inputs_once_per_patch() -> No
     runner._initialized = True
     runner._state_specs = ()
     runner._active_slot = 0
+    runner._fallback_runner = None
+    runner._dynamic_run_options = None
     runner._input_specs = {
         "x": ((2, 4, 4), np.dtype(np.float32)),
         "mu": ((2, 8), np.dtype(np.float32)),
@@ -881,24 +887,25 @@ def test_cuda_static_graph_runner_uploads_constant_inputs_once_per_patch() -> No
         "dt": ((2,), np.dtype(np.float32)),
     }
     runner._output_specs = {"velocity": ((2, 4, 4), np.dtype(np.float32))}
+    runner.output_names = ("velocity",)
     runner._constant_input_names = frozenset({"mu", "cond", "dt"})
     runner._constant_uploaded = set()
     runner.h2d_upload_counts = {name: 0 for name in runner._input_specs}
-    runner._host_inputs = {
+    runner._host_inputs = {  # type: ignore[assignment]
         name: SimpleNamespace(array=np.zeros(shape, dtype=dtype), data_ptr=idx + 1, nbytes=16)
         for idx, (name, (shape, dtype)) in enumerate(runner._input_specs.items())
     }
     runner._device_inputs = {
         name: SimpleNamespace(data_ptr=lambda i=idx: 100 + i) for idx, name in enumerate(runner._input_specs)
     }
-    runner._host_outputs = {"velocity": SimpleNamespace(array=np.ones((2, 4, 4), dtype=np.float32), data_ptr=99, nbytes=64)}
+    runner._host_outputs = {"velocity": SimpleNamespace(array=np.ones((2, 4, 4), dtype=np.float32), data_ptr=99, nbytes=64)}  # type: ignore[assignment]
     runner._device_outputs = {"velocity": SimpleNamespace(data_ptr=lambda: 999)}
     runner._binding_0 = object()
     runner._binding_1 = None
     runner._run_options_0 = object()
     runner._run_options_1 = None
     runner.session = SimpleNamespace(run_with_iobinding=lambda _b, _ro: None)
-    runner._stream = SimpleNamespace(
+    runner._stream = SimpleNamespace(  # type: ignore[assignment]
         activate=lambda: None,
         copy_h2d_async=lambda *_args: None,
         copy_d2h_async=lambda *_args: None,

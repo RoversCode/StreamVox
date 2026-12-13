@@ -749,9 +749,18 @@ def test_stateful_cuda_graph_runner_ping_pong_and_fixed_slot_lora() -> None:
     stream = _FakeCudaStream()
     runner._stream = stream  # type: ignore[assignment]
     runner.device_id = 0
+    runner._model_path = Path("fake.onnx")
+    runner._base_config = OrtSessionConfig(backend="cuda", device_id=0)
     runner._input_specs = {"x": ((1, 4), np.dtype(np.float32))}
     runner._output_specs = {"audio": ((1, 4), np.dtype(np.float32))}
+    runner.output_names = ("audio",)
+    runner._constant_input_names = frozenset()
+    runner._constant_uploaded = set()
+    runner.h2d_upload_counts = {"x": 0}
     runner._state_specs = (StateTensorSpec("st", "next_st", (1, 4), np.dtype(np.float32)),)
+    runner._enforce_single_thread = True
+    runner._fallback_runner = None
+    runner._dynamic_run_options = "OPTS_DYN"
     runner._fixed_slot_specs = {
         "lora_a": ((4, 8), np.dtype(np.float32)),
         "lora_scale": ((1,), np.dtype(np.float32)),
@@ -950,7 +959,7 @@ def test_device_buffer_view_and_native_core_graceful_fallback(tmp_path: Path) ->
 
 
 def test_ort_build_providers_only_disables_cpu_ep_fallback_for_cuda_graph() -> None:
-    """普通 CUDA 会话不得设 disable_cpu_ep_fallback 以允许 Shape 等算子分区；仅 CUDA Graph 启用该标志。"""
+    """CUDA Graph 仅在 disable_cpu_fallback=True 时禁用 CPU EP 分区；False 时保留 CPU EP 且由主后端校验兜底。"""
     opts_plain = Mock()
     providers_plain = OrtSessionFactory._build_providers(
         OrtSessionConfig(backend="cuda", device_id=0, enable_cuda_graph=False, disable_cpu_fallback=True),
@@ -960,14 +969,220 @@ def test_ort_build_providers_only_disables_cpu_ep_fallback_for_cuda_graph() -> N
     assert providers_plain[0][0] == "CUDAExecutionProvider"  # type: ignore[index]
     assert providers_plain[1] == "CPUExecutionProvider"
 
-    opts_graph = Mock()
-    providers_graph = OrtSessionFactory._build_providers(
+    opts_graph_strict = Mock()
+    providers_graph_strict = OrtSessionFactory._build_providers(
         OrtSessionConfig(backend="cuda", device_id=0, enable_cuda_graph=True, cuda_stream_ptr=1234),
-        opts_graph,
+        opts_graph_strict,
     )
-    opts_graph.add_session_config_entry.assert_called_once_with("session.disable_cpu_ep_fallback", "1")
-    assert len(providers_graph) == 1
-    assert providers_graph[0][0] == "CUDAExecutionProvider"  # type: ignore[index]
+    opts_graph_strict.add_session_config_entry.assert_called_once_with("session.disable_cpu_ep_fallback", "1")
+    assert len(providers_graph_strict) == 1
+    assert providers_graph_strict[0][0] == "CUDAExecutionProvider"  # type: ignore[index]
+    assert providers_graph_strict[0][1]["enable_cuda_graph"] == "1"  # type: ignore[index]
+
+    # 含 Shape/Slice 辅助节点的 CUDA Graph（disable_cpu_fallback=False）：保留 CPU EP 分区但不降级主后端。
+    opts_graph_partition = Mock()
+    providers_graph_partition = OrtSessionFactory._build_providers(
+        OrtSessionConfig(
+            backend="cuda",
+            device_id=0,
+            enable_cuda_graph=True,
+            disable_cpu_fallback=False,
+            cuda_stream_ptr=1234,
+        ),
+        opts_graph_partition,
+    )
+    opts_graph_partition.add_session_config_entry.assert_not_called()
+    assert len(providers_graph_partition) == 2
+    assert providers_graph_partition[0][0] == "CUDAExecutionProvider"  # type: ignore[index]
+    assert providers_graph_partition[0][1]["enable_cuda_graph"] == "1"  # type: ignore[index]
+    assert providers_graph_partition[1] == "CPUExecutionProvider"
+
+
+def test_stateful_cuda_graph_runner_stateless_constant_inputs_and_dynamic_fallback() -> None:
+    """验证无状态单图模式、常驻输入去重与 update_constant_inputs、以及 gpu_graph_id=-1 动态 IO Binding 回退。"""
+    import gc
+    import weakref
+
+    stream = _FakeCudaStream()
+    created_configs: list[OrtSessionConfig] = []
+    run_options_entries: list[dict[str, str]] = []
+    run_calls: list[tuple[object, object]] = []
+    dynamic_bound_refs: list[weakref.ReferenceType[np.ndarray]] = []
+    dynamic_alive_checks: list[bool] = []
+    dynamic_output_targets: list[tuple[str, str, int]] = []
+    next_ptr = [5000]
+
+    class FakeOrtValue:
+        def __init__(self, shape: list[int], dtype_type: object) -> None:
+            self.shape = tuple(shape)
+            self.dtype_type = dtype_type
+            next_ptr[0] += 1
+            self._ptr = next_ptr[0]
+
+        def data_ptr(self) -> int:
+            return self._ptr
+
+    class FakeRunOptions:
+        def __init__(self) -> None:
+            self.entries: dict[str, str] = {}
+            run_options_entries.append(self.entries)
+
+        def add_run_config_entry(self, key: str, value: str) -> None:
+            self.entries[key] = value
+
+    class FakeBinding:
+        def __init__(self, tag: str) -> None:
+            self.tag = tag
+            self.cpu_inputs: dict[str, np.ndarray] = {}
+            self.ort_inputs: dict[str, object] = {}
+            self.ort_outputs: dict[str, object] = {}
+            self.sync_outputs_calls = 0
+
+        def bind_ortvalue_input(self, name: str, val: object) -> None:
+            self.ort_inputs[name] = val
+
+        def bind_ortvalue_output(self, name: str, val: object) -> None:
+            self.ort_outputs[name] = val
+
+        def bind_cpu_input(self, name: str, arr: np.ndarray) -> None:
+            self.cpu_inputs[name] = arr
+            dynamic_bound_refs.append(weakref.ref(arr))
+
+        def bind_output(self, name: str, device: str, device_id: int) -> None:
+            dynamic_output_targets.append((name, device, device_id))
+
+        def synchronize_outputs(self) -> None:
+            self.sync_outputs_calls += 1
+            gc.collect()
+            if dynamic_bound_refs:
+                dynamic_alive_checks.append(dynamic_bound_refs[-1]() is not None)
+
+        def copy_outputs_to_cpu(self) -> list[np.ndarray]:
+            arr = self.cpu_inputs["x"]
+            return [np.full((arr.shape[0], 4), 7.0, dtype=np.float32)]
+
+        def get_outputs(self) -> list[object]:
+            return [SimpleNamespace(device="cuda", marker="gpu_out")]
+
+    binding_counter = [0]
+
+    class FakeSession:
+        def get_inputs(self) -> list[object]:
+            return [SimpleNamespace(name=n) for n in ("x", "mu", "t")]
+
+        def get_outputs(self) -> list[object]:
+            return [SimpleNamespace(name="velocity")]
+
+        def get_providers(self) -> list[str]:
+            return ["CUDAExecutionProvider", "CPUExecutionProvider"]
+
+        def io_binding(self) -> FakeBinding:
+            binding_counter[0] += 1
+            return FakeBinding(f"B{binding_counter[0]}")
+
+        def run_with_iobinding(self, binding: FakeBinding, opts: FakeRunOptions) -> None:
+            run_calls.append((binding.tag, dict(opts.entries)))
+            if opts.entries.get("gpu_graph_id") == "-1" and dynamic_bound_refs:
+                gc.collect()
+                dynamic_alive_checks.append(dynamic_bound_refs[-1]() is not None)
+
+    stream.allocate_host = lambda shape, dtype: _make_fake_pinned(tuple(shape), np.dtype(dtype))  # type: ignore[attr-defined]
+
+    def _fake_create(_path: Path, cfg: OrtSessionConfig) -> FakeSession:
+        created_configs.append(cfg)
+        return FakeSession()
+
+    fake_ort_mod = SimpleNamespace(
+        OrtValue=SimpleNamespace(ortvalue_from_shape_and_type=lambda s, dt, _d, _id: FakeOrtValue(s, dt)),
+        RunOptions=FakeRunOptions,
+    )
+
+    with patch.object(OrtSessionFactory, "create", side_effect=_fake_create), patch.dict("sys.modules", {"onnxruntime": fake_ort_mod}):
+        runner = StatefulCudaGraphRunner(
+            Path("locdit.onnx"),
+            OrtSessionConfig(backend="cuda", device_id=0, disable_cpu_fallback=False),
+            stream=stream,  # type: ignore[arg-type]
+            input_specs={
+                "x": ((2, 4), np.float32),
+                "mu": ((2, 8), np.float32),
+                "t": ((2,), np.float32),
+            },
+            output_specs={"velocity": ((2, 4), np.float32)},
+            constant_input_names=("mu",),
+        )
+
+    # 1. 无状态单图模式：保留 disable_cpu_fallback=False，只建 1 套绑定，无 ping-pong。
+    assert created_configs[0].disable_cpu_fallback is False
+    assert created_configs[0].enable_cuda_graph is True
+    assert runner._binding_0 is not None and runner._binding_1 is None
+    assert runner._run_options_1 is None
+    assert runner._initialized is True
+    assert runner.output_names == ("velocity",)
+    assert {"gpu_graph_id": "0", "disable_synchronize_execution_providers": "1"} in run_options_entries
+    assert {"gpu_graph_id": "-1", "disable_synchronize_execution_providers": "1"} in run_options_entries
+
+    runner.warmup()
+    assert run_calls == [("B1", {"gpu_graph_id": "0", "disable_synchronize_execution_providers": "1"})]
+
+    # 2. update_constant_inputs 显式预上传常驻输入，后续 step 可省略也可重复传入均只 H2D 一次。
+    mu1 = np.ones((2, 8), dtype=np.float32) * 0.5
+    with pytest.raises(KeyError, match="constant_input_names"):
+        runner.update_constant_inputs({"x": np.zeros((2, 4), dtype=np.float32)})
+    runner.update_constant_inputs({"mu": mu1})
+    assert runner.h2d_upload_counts["mu"] == 1
+
+    # 省略已上传的 mu 可直接运行；再连续传入相同 mu 共 8 步，总计仍只上传 1 次。
+    runner.step({"x": np.zeros((2, 4), dtype=np.float32), "t": np.ones((2,), dtype=np.float32)}, copy_outputs_to_host=("velocity",))
+    for idx in range(8):
+        runner.step(
+            {
+                "x": np.full((2, 4), float(idx), dtype=np.float32),
+                "mu": mu1,
+                "t": np.full((2,), 1.0 - idx * 0.1, dtype=np.float32),
+            },
+            copy_outputs_to_host=("velocity",),
+        )
+    assert runner.h2d_upload_counts == {"x": 9, "mu": 1, "t": 9}
+
+    # 换新 patch（mu 值改变）应仅补传一次。
+    mu2 = np.ones((2, 8), dtype=np.float32) * 0.9
+    runner.step(
+        {"x": np.zeros((2, 4), dtype=np.float32), "mu": mu2, "t": np.ones((2,), dtype=np.float32)},
+        copy_outputs_to_host=("velocity",),
+    )
+    assert runner.h2d_upload_counts["mu"] == 2
+
+    # 3. 静态形状 run() 走图 0 快路径；变长批走 gpu_graph_id=-1 IO Binding（保活非连续输入），且不干扰图 0。
+    run_calls.clear()
+    runner.run({"x": np.zeros((2, 4), dtype=np.float32), "mu": mu2, "t": np.ones((2,), dtype=np.float32)})
+    assert run_calls[-1] == ("B1", {"gpu_graph_id": "0", "disable_synchronize_execution_providers": "1"})
+
+    non_contig_x = np.arange(40, dtype=np.float32).reshape(5, 8)[:, ::2]
+    assert not non_contig_x.flags["C_CONTIGUOUS"]
+    dyn_out = runner.run({"x": non_contig_x, "mu": np.ones((5, 8), dtype=np.float32), "t": np.ones((5,), dtype=np.float32)})
+    assert run_calls[-1][1] == {"gpu_graph_id": "-1", "disable_synchronize_execution_providers": "1"}
+    assert dynamic_alive_checks == [True, True]
+    assert dyn_out["velocity"].shape == (5, 4)  # type: ignore[attr-defined]
+    assert dynamic_output_targets[-1] == ("velocity", "cpu", 0)
+
+    # 动态执行后，预捕获图 0 仍可直接重放不受影响；keep_outputs_on_device=True 绑定 CUDA 输出。
+    gpu_out = runner.run(
+        {"x": non_contig_x, "mu": np.ones((5, 8), dtype=np.float32), "t": np.ones((5,), dtype=np.float32)},
+        keep_outputs_on_device=True,
+    )
+    assert dynamic_output_targets[-1] == ("velocity", "cuda", 0)
+    assert gpu_out["velocity"].marker == "gpu_out"  # type: ignore[attr-defined]
+    runner.step({"x": np.zeros((2, 4), dtype=np.float32), "t": np.ones((2,), dtype=np.float32)})
+    assert run_calls[-1][1] == {"gpu_graph_id": "0", "disable_synchronize_execution_providers": "1"}
+
+    # 4. 动态同步失败同样置位 _failed 毒化保护。
+    stream.fail_on_sync = True
+    with pytest.raises(RuntimeError, match="sync failed"):
+        runner.run({"x": non_contig_x, "mu": np.ones((5, 8), dtype=np.float32), "t": np.ones((5,), dtype=np.float32)})
+    assert runner._failed is True
+    with pytest.raises(RuntimeError, match="禁止复用"):
+        runner.step({"x": np.zeros((2, 4), dtype=np.float32), "t": np.ones((2,), dtype=np.float32)})
+    runner.close()
 
 
 def test_cuda_runtime_uses_llama_consumer_scope(tmp_path: Path) -> None:

@@ -42,8 +42,6 @@ from .tokenizer_tools import CharTokenizerWrapper, load_voxcpm2_tokenizer
 from .vocoder import (
     AudioVAEStateMetadata,
     AudioVAEStreamingVocoder,
-    CudaStaticGraphRunner,
-    create_cuda_graph_ort_session,
     load_audio_vae_state_metadata,
 )
 
@@ -53,7 +51,6 @@ __all__ = [
     "CONFIG_PATH",
     "CONTROL_TEXT_MODES",
     "CharTokenizerWrapper",
-    "CudaStaticGraphRunner",
     "EmbeddingResourceMetadata",
     "FsqAssetSpec",
     "HybridInputBuilder",
@@ -78,7 +75,6 @@ __all__ = [
     "apply_fsq",
     "compute_ref_prefix_fingerprint",
     "compute_voxcpm2_compat_fingerprint",
-    "create_cuda_graph_ort_session",
     "load_audio_vae_state_metadata",
     "load_voxcpm2_asset_manifest",
     "load_voxcpm2_config",

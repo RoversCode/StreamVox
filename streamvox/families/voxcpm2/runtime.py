@@ -28,7 +28,7 @@ from ...backends.device import (
 from ...backends.llama.lora import AdapterKey, GgufAdapterPool
 from ...backends.llama.native import GGML_TYPE_F16, GGML_TYPE_F32
 from ...backends.llama.runtime import LlamaContextConfig, LlamaModel
-from ...backends.ort.graph_runner import OrtGraphRunner
+from ...backends.ort.graph_runner import OrtGraphRunner, StatefulCudaGraphRunner
 from ...backends.ort.lora import OrtLoraManager, OrtLoraMode
 from ...backends.ort.session import OrtSessionConfig, OrtSessionFactory
 from ...pipeline.chunking import ChunkPolicy
@@ -62,7 +62,7 @@ from .spec import (
     preprocess_voxcpm2_text,
 )
 from .tokenizer_tools import CharTokenizerWrapper, load_voxcpm2_tokenizer
-from .vocoder import AudioVAEStreamingVocoder, CudaStaticGraphRunner
+from .vocoder import AudioVAEStreamingVocoder
 
 
 CONFIG_PATH = Path(__file__).resolve().parents[1] / "config" / "voxcpm2_gguf.yaml"
@@ -506,16 +506,19 @@ class VoxCPM2GGUFRuntime:
 
         if self.onnx_backend == "cuda":
             assert self._compute_stream is not None
-            self.locenc_runner = CudaStaticGraphRunner(
+            # VoxCPM2 的 LocEnc/LocDiT 含少量 CPU 形状辅助节点，开启 CUDA Graph 时保留 CPU EP 分区，
+            # 主 provider 不回退仍由 OrtSessionFactory.verify_session_provider() 严格兜底。
+            cuda_graph_cfg = replace(base_ort_cfg, disable_cpu_fallback=False)
+            self.locenc_runner = StatefulCudaGraphRunner(
                 self.locenc_selected_path,
-                base_ort_cfg,
+                cuda_graph_cfg,
                 stream=self._compute_stream,
                 input_specs={"patches": ((1, 1, self.assets.patch_size, self.assets.latent_dim), np.float32)},
                 output_specs={"locenc_hidden": ((1, 1, self._linear_dims.enc_to_lm_in), np.float32)},
             )
-            self.locdit_base_runner = CudaStaticGraphRunner(
+            self.locdit_base_runner = StatefulCudaGraphRunner(
                 self.locdit_selected_path,
-                base_ort_cfg,
+                cuda_graph_cfg,
                 stream=self._compute_stream,
                 input_specs={
                     "x": ((2, self.assets.latent_dim, self.assets.patch_size), np.float32),
@@ -538,9 +541,10 @@ class VoxCPM2GGUFRuntime:
             slot_specs = _inspect_fixed_slot_specs(fixed_path, base_ort_cfg)
             if self.onnx_backend == "cuda":
                 assert self._compute_stream is not None
-                runner = CudaStaticGraphRunner(
+                cuda_graph_cfg = replace(base_ort_cfg, disable_cpu_fallback=False)
+                runner = StatefulCudaGraphRunner(
                     fixed_path,
-                    base_ort_cfg,
+                    cuda_graph_cfg,
                     stream=self._compute_stream,
                     input_specs={
                         "x": ((2, self.assets.latent_dim, self.assets.patch_size), np.float32),
