@@ -13,6 +13,7 @@ from uuid import uuid4
 
 from .manifests import DEFAULT_MODELSCOPE_REPOS
 from .model_bundle import (
+    OPTIONAL_RUNTIME_ASSET_ROLES,
     extract_asset_role,
     is_runtime_manifest_asset,
     load_local_manifest,
@@ -322,22 +323,25 @@ def _resolve_manifest_assets(
     """逐项核对清单中的运行期资产存在性与 SHA256。"""
     root = target_dir.resolve()
     runtime_assets = [asset for asset in manifest.get("assets", []) if is_runtime_manifest_asset(asset)]
-    total_bytes = sum(
-        (root / normalize_safe_relative_path(asset["path"])).stat().st_size
-        for asset in runtime_assets
-        if (root / normalize_safe_relative_path(asset["path"])).is_file()
-    )
-    completed_bytes = 0
-    assets: list[Path] = []
+    resolved_entries: list[tuple[str, Path, str]] = []
     for asset in runtime_assets:
-        _check_cancelled(cancel_event)
         rel_path = normalize_safe_relative_path(asset["path"])
         local_path = (root / rel_path).resolve()
         if not local_path.is_relative_to(root):
             raise ValueError(f"manifest asset escapes target directory: {rel_path}")
         if not local_path.is_file():
+            # 与 ModelBundle v2 启动校验保持一致：可选优化变体尚未发布时允许跳过。
+            if extract_asset_role(asset) in OPTIONAL_RUNTIME_ASSET_ROLES:
+                continue
             raise FileNotFoundError(f"missing manifest asset after modelscope download: {local_path}")
-        _verify_sha256(local_path, asset["sha256"])
+        resolved_entries.append((rel_path, local_path, asset["sha256"]))
+
+    total_bytes = sum(local_path.stat().st_size for _rel, local_path, _sha in resolved_entries)
+    completed_bytes = 0
+    assets: list[Path] = []
+    for rel_path, local_path, expected_sha in resolved_entries:
+        _check_cancelled(cancel_event)
+        _verify_sha256(local_path, expected_sha)
         assets.append(local_path)
         completed_bytes += local_path.stat().st_size
         if model is not None:
@@ -350,7 +354,7 @@ def _resolve_manifest_assets(
                     total_bytes=total_bytes,
                     current_file=rel_path,
                     files_completed=len(assets),
-                    files_total=len(runtime_assets),
+                    files_total=len(resolved_entries),
                 ),
             )
     return assets

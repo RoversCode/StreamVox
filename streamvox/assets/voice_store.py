@@ -21,6 +21,7 @@ from .voice_bundle import (
     load_voice_references,
     save_voice_bundle,
     validate_voice_bundle,
+    validate_voice_id,
     voice_manifest_path_for,
 )
 
@@ -77,7 +78,7 @@ class VoiceStore:
 
     def exists(self, voice_id: str) -> bool:
         """判断指定音色标识是否存在于托管目录或外部注册索引中。"""
-        cleaned_id = self._validate_voice_id(voice_id)
+        cleaned_id = validate_voice_id(voice_id)
         with self._lock:
             return self._resolve_bundle_dir(cleaned_id) is not None
 
@@ -97,7 +98,7 @@ class VoiceStore:
         """
         if profile.model != self.model:
             raise VoiceBundleError(f"音色模型不匹配：仓库为 {self.model!r}，资产为 {profile.model!r}")
-        voice_id = self._validate_voice_id(profile.voice_id)
+        voice_id = validate_voice_id(profile.voice_id)
 
         with self._lock:
             if not overwrite and self.exists(voice_id):
@@ -151,15 +152,15 @@ class VoiceStore:
             include_references=False,
             mmap_features=False,
         )
-        effective_id = self._validate_voice_id(voice_id if voice_id is not None else loaded.voice_id)
+        effective_id = validate_voice_id(voice_id if voice_id is not None else loaded.voice_id)
 
         with self._lock:
             existing_dir = self._resolve_bundle_dir(effective_id)
             if existing_dir is not None and not overwrite and existing_dir != source_dir:
                 raise FileExistsError(f"音色 {effective_id!r} 已注册，设置 overwrite=True 以替换")
 
+            managed_dir = self._managed_dir(effective_id)
             if copy_to_store:
-                target_dir = self._managed_dir(effective_id)
                 loaded_for_copy = load_voice_bundle(
                     source_dir,
                     expected_model=self.model,
@@ -169,7 +170,7 @@ class VoiceStore:
                     mmap_features=False,
                 )
                 loaded_for_copy.voice_id = effective_id
-                saved_dir = save_voice_bundle(target_dir, loaded_for_copy, overwrite=True)
+                saved_dir = save_voice_bundle(managed_dir, loaded_for_copy, overwrite=True)
                 self._external_bundles.pop(effective_id, None)
                 self._save_external_registry()
                 hot_profile = load_voice_bundle(
@@ -179,12 +180,19 @@ class VoiceStore:
                     include_references=False,
                     mmap_features=False,
                 )
-            else:
-                self._external_bundles[effective_id] = source_dir
-                self._save_external_registry()
-                loaded.voice_id = effective_id
-                hot_profile = loaded.without_references()
+                self._put_memory_cache(effective_id, hot_profile)
+                return hot_profile
 
+            # 外部原位覆盖旧托管音色时必须删除旧托管目录，防止 _resolve_bundle_dir 优先回读幽灵旧数据。
+            if managed_dir == source_dir:
+                self._external_bundles.pop(effective_id, None)
+            else:
+                if managed_dir.exists():
+                    shutil.rmtree(managed_dir)
+                self._external_bundles[effective_id] = source_dir
+            self._save_external_registry()
+            loaded.voice_id = effective_id
+            hot_profile = loaded.without_references()
             self._put_memory_cache(effective_id, hot_profile)
             return hot_profile
 
@@ -205,7 +213,7 @@ class VoiceStore:
         Returns:
             命中时返回 `VoiceProfile`，不存在时返回 None。
         """
-        cleaned_id = self._validate_voice_id(voice_id)
+        cleaned_id = validate_voice_id(voice_id)
         with self._lock:
             if not verify_sha256 and cleaned_id in self._memory_cache:
                 self._memory_cache.move_to_end(cleaned_id)
@@ -272,7 +280,7 @@ class VoiceStore:
         with self._lock:
             registry_dirty = False
             for raw_id in targets:
-                cleaned_id = self._validate_voice_id(raw_id)
+                cleaned_id = validate_voice_id(raw_id)
                 removed = False
                 self._memory_cache.pop(cleaned_id, None)
                 if cleaned_id in self._external_bundles:
@@ -367,12 +375,3 @@ class VoiceStore:
     @staticmethod
     def _sanitize_model(model: str) -> str:
         return model.replace("/", "_").replace("\\", "_").replace(" ", "_")
-
-    @staticmethod
-    def _validate_voice_id(voice_id: str) -> str:
-        if not isinstance(voice_id, str) or not voice_id.strip():
-            raise TypeError("voice_id 必须是非空字符串")
-        cleaned = voice_id.strip()
-        if any(token in cleaned for token in ("/", "\\", ":", "\x00")) or ".." in cleaned or cleaned in {".", ".."}:
-            raise VoiceBundleError(f"voice_id 包含非法路径字符：{voice_id!r}")
-        return cleaned

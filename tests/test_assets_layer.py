@@ -38,6 +38,7 @@ from streamvox.assets.voice_bundle import (
     load_voice_bundle,
     save_voice_bundle,
     validate_voice_bundle,
+    validate_voice_id,
 )
 from streamvox.assets.voice_store import VoiceStore
 
@@ -401,6 +402,66 @@ def test_voice_bundle_l1_l2_hybrid_compat_and_hot_cold_isolation(
         validate_voice_bundle(evil_voice, expected_model="breeze-tts-2-gguf", verify_sha256=False)
 
 
+def test_voice_bundle_sha256_strict_format_and_verify_false_fallback(tmp_path: Path) -> None:
+    """非 None 的非法摘要绝不静默跳过；verify_sha256=False 缺 sha256 时自动补算 64 位摘要。"""
+    adapter_file = tmp_path / "src.lora.gguf"
+    adapter_file.write_bytes(b"adapter-payload-strict")
+    expected_adapter_sha = sha256_file(adapter_file)
+
+    ref_wave = np.asarray([0.1, -0.2, 0.3, -0.4], dtype=np.float32)
+    profile = VoiceProfile(
+        voice_id="strict_v",
+        model="breeze-tts-2-gguf",
+        kind="hybrid",
+        sample_rate=24000,
+        prompt_arrays={"codes": np.asarray([[1, 2]], dtype=np.int64)},
+        prompt_meta={"prompt_text": "校验测试"},
+        adapters=(
+            MountedAdapter(
+                adapter_id="strict_v:backbone",
+                stage_id="backbone",
+                format="gguf_lora",
+                path=adapter_file,
+                sha256=expected_adapter_sha,
+            ),
+        ),
+        references=(prompt_audio.build_voice_reference(audio=ref_wave, sample_rate=24000),),
+        base_compat_fingerprint="fp-strict",
+    )
+    bundle_dir = save_voice_bundle(tmp_path / "strict_bundle", profile)
+    manifest_path = bundle_dir / "voice_manifest.json"
+    original_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+
+    # 1. meta_sha256 篡改为短字符串 "bad" 或 "" 必须报错，绝不静默跳过。
+    for bad_sha in ("bad", ""):
+        broken = json.loads(json.dumps(original_manifest))
+        broken["prompt"]["meta_sha256"] = bad_sha
+        manifest_path.write_text(json.dumps(broken), encoding="utf-8")
+        with pytest.raises(VoiceBundleError, match="摘要格式非法"):
+            validate_voice_bundle(bundle_dir, expected_model="breeze-tts-2-gguf", verify_sha256=True)
+
+    # 2. references[*].file_sha256 篡改为 "bad" 必须在加载冷参考且 verify_sha256=True 时报错。
+    broken_ref = json.loads(json.dumps(original_manifest))
+    broken_ref["references"][0]["file_sha256"] = "bad"
+    manifest_path.write_text(json.dumps(broken_ref), encoding="utf-8")
+    with pytest.raises(VoiceBundleError, match="摘要格式非法"):
+        load_voice_bundle(bundle_dir, expected_model="breeze-tts-2-gguf", verify_sha256=True, include_references=True)
+
+    # 3. adapters[*].sha256 缺失且 verify_sha256=False 时自动补算 64 位 hex，绝不 KeyError 或污染指纹。
+    no_sha_manifest = json.loads(json.dumps(original_manifest))
+    del no_sha_manifest["adapters"][0]["sha256"]
+    manifest_path.write_text(json.dumps(no_sha_manifest), encoding="utf-8")
+    loaded_no_sha = load_voice_bundle(bundle_dir, expected_model="breeze-tts-2-gguf", verify_sha256=False)
+    assert loaded_no_sha.adapters[0].sha256 == expected_adapter_sha
+
+    # 4. adapters[*].sha256 显式存在但非法时，即使 verify_sha256=False 也必须拒绝。
+    bad_adapter_sha = json.loads(json.dumps(original_manifest))
+    bad_adapter_sha["adapters"][0]["sha256"] = "not-valid-hex"
+    manifest_path.write_text(json.dumps(bad_adapter_sha), encoding="utf-8")
+    with pytest.raises(VoiceBundleError, match="sha256 格式非法"):
+        load_voice_bundle(bundle_dir, expected_model="breeze-tts-2-gguf", verify_sha256=False)
+
+
 def test_voice_bundle_cli_pack_and_verify(tmp_path: Path) -> None:
     """验证 `voice_bundle.main()` 的 `pack` 与 `verify` 子命令（含 Windows 盘符路径 + @scale）。"""
     adapter_file = tmp_path / "talker.lora.gguf"
@@ -561,6 +622,29 @@ def test_voice_store_lru_cache_hot_cold_and_external_registry(
     assert uncached_store.get("v1") is not None
     assert uncached_store.cached_voice_ids == ()
 
+    # 外部原位注册覆盖同名旧托管音色时，必须清理旧托管目录，防止清缓存/重启后幽灵复活。
+    reloaded_store.register_bundle(
+        ext_dir,
+        voice_id="v1",
+        expected_compat_fingerprint="fp-ext",
+        copy_to_store=False,
+        overwrite=True,
+    )
+    assert not (tmp_path / "voices" / "breeze-tts-2-gguf" / "v1").exists()
+    reloaded_store.clear_memory_cache()
+    after_reload = reloaded_store.get("v1", include_references=False)
+    assert after_reload is not None
+    assert after_reload.kind == "lora"
+    assert after_reload.bundle_dir == ext_dir.resolve()
+
+    # 共用 validate_voice_id 契约：非 str 抛 TypeError，空串或越界路径抛 VoiceBundleError。
+    with pytest.raises(TypeError):
+        validate_voice_id(123)  # type: ignore[arg-type]
+    with pytest.raises(VoiceBundleError):
+        validate_voice_id("   ")
+    with pytest.raises(VoiceBundleError):
+        reloaded_store.exists("")
+
 
 # =========================================================================
 # 5. 下载与固定版本下载安全边界回归
@@ -586,6 +670,7 @@ def test_assets_download_atomic_publish_and_cancel(tmp_path: Path, monkeypatch: 
                 "variant": "default",
             },
             {"path": "ckpt/unused.bin", "sha256": "0" * 64, "role": "offline_only"},
+            {"path": "ckpt/not_published.cuda_bf16.onnx", "sha256": "1" * 64, "role": "optional_cuda"},
         ],
     }
     (snapshot / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
@@ -637,6 +722,7 @@ def test_assets_pinned_snapshot_resume_legal_files_and_path_guard(
         "assets": [
             {"path": "ckpt/weights.bin", "sha256": digest, "role": "runtime_required"},
             {"path": "ckpt/offline.bin", "sha256": "f" * 64, "role": "offline_only"},
+            {"path": "ckpt/missing.cuda_bf16.onnx", "sha256": "e" * 64, "role": "optional_cuda"},
         ],
     }).encode("utf-8")
     manifest_hash = hashlib.sha256(manifest_bytes).hexdigest()

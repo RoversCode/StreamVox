@@ -12,7 +12,12 @@ from typing import Any
 
 import requests
 
-from .model_bundle import is_runtime_manifest_asset, sha256_file
+from .model_bundle import (
+    OPTIONAL_RUNTIME_ASSET_ROLES,
+    extract_asset_role,
+    is_runtime_manifest_asset,
+    sha256_file,
+)
 
 # 模型独立许可可能与源码许可并存，固定版本下载必须一并保留并核对提交哈希。
 LEGAL_ASSET_NAMES: frozenset[str] = frozenset({
@@ -97,7 +102,12 @@ def download_pinned_snapshot(
             if not is_runtime_manifest_asset(asset):
                 continue
             remote = remote_files.get(str(parsed))
-            if remote is None or remote["Sha256"] != asset["sha256"]:
+            if remote is None:
+                # 与 ModelBundle v2 一致：可选加速变体未包含在该提交中时放行跳过。
+                if extract_asset_role(asset) in OPTIONAL_RUNTIME_ASSET_ROLES:
+                    continue
+                raise ValueError(f"固定提交中的文件与清单不一致：{parsed}")
+            if remote["Sha256"] != asset["sha256"]:
                 raise ValueError(f"固定提交中的文件与清单不一致：{parsed}")
             assets.append({"path": str(parsed), "sha256": asset["sha256"], "size": int(remote["Size"])})
 

@@ -9,6 +9,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import shutil
 from typing import Any, Literal, Mapping, Sequence
 from uuid import uuid4
@@ -130,11 +131,42 @@ def voice_manifest_path_for(bundle_dir: str | Path) -> Path:
     return Path(bundle_dir) / VOICE_MANIFEST_FILENAME
 
 
-def _validate_voice_id(voice_id: str) -> str:
-    """校验音色标识，阻止路径穿越与非法文件名字符。"""
-    if not isinstance(voice_id, str) or not voice_id.strip():
-        raise VoiceBundleError("voice_id 必须是非空字符串")
+_SHA256_PATTERN = re.compile(r"^[0-9a-f]{64}$")
+
+
+def _is_valid_sha256(value: object) -> bool:
+    """判断给定值是否为标准 64 位小写十六进制 SHA256 字符串。"""
+    return isinstance(value, str) and bool(_SHA256_PATTERN.match(value))
+
+
+def _verify_optional_sha256(path: Path, raw_sha: object, *, label: str) -> None:
+    """校验可选摘要字段：仅当字段为 None 时跳过，非 None 必须为合法 64 位 hex 且与文件内容一致。"""
+    if raw_sha is None:
+        return
+    if not _is_valid_sha256(raw_sha):
+        raise VoiceBundleError(f"{label} 摘要格式非法：{raw_sha!r}")
+    if sha256_file(path) != raw_sha:
+        raise VoiceBundleError(f"{label} SHA256 校验失败")
+
+
+def validate_voice_id(voice_id: str) -> str:
+    """校验音色标识，统一供 VoiceBundle 与 VoiceStore 共用。
+
+    Args:
+        voice_id: 待校验的音色标识。
+
+    Returns:
+        返回去除首尾空白后的安全音色标识。
+
+    Raises:
+        TypeError: `voice_id` 不是字符串。
+        VoiceBundleError: `voice_id` 为空串或包含路径穿越/非法字符。
+    """
+    if not isinstance(voice_id, str):
+        raise TypeError("voice_id 必须是字符串")
     cleaned = voice_id.strip()
+    if not cleaned:
+        raise VoiceBundleError("voice_id 不能为空字符串")
     if any(token in cleaned for token in ("/", "\\", ":", "\x00")) or ".." in cleaned or cleaned in {".", ".."}:
         raise VoiceBundleError(f"voice_id 包含非法路径字符：{voice_id!r}")
     return cleaned
@@ -154,7 +186,7 @@ def _resolve_bundle_subpath(root: Path, raw_rel_path: str) -> tuple[str, Path]:
 
 def _validate_profile_before_save(profile: VoiceProfile) -> None:
     """保存音色包前执行完整性与类型契约校验。"""
-    _validate_voice_id(profile.voice_id)
+    validate_voice_id(profile.voice_id)
     if not isinstance(profile.model, str) or not profile.model.strip():
         raise VoiceBundleError("profile.model 必须是非空字符串")
     if profile.kind not in VALID_VOICE_KINDS:
@@ -362,10 +394,8 @@ def load_voice_references(
         _rel, wav_path = _resolve_bundle_subpath(root, str(entry.get("path", "")))
         if not wav_path.is_file():
             raise VoiceBundleError(f"缺少参考音频冷资产：{wav_path}")
-        expected_file_sha = entry.get("file_sha256")
-        if verify_sha256 and isinstance(expected_file_sha, str) and len(expected_file_sha) == 64:
-            if sha256_file(wav_path) != expected_file_sha:
-                raise VoiceBundleError(f"参考音频文件摘要不匹配：{wav_path.name}")
+        if verify_sha256:
+            _verify_optional_sha256(wav_path, entry.get("file_sha256"), label=f"参考音频 {wav_path.name}")
         waveform, _sr = sf.read(str(wav_path), dtype="float32", always_2d=False)
         audio = np.ascontiguousarray(waveform, dtype=np.float32).reshape(-1)
         prompt_text = entry.get("prompt_text")
@@ -380,6 +410,79 @@ def load_voice_references(
             )
         )
     return tuple(sorted(references, key=lambda item: item.index))
+
+
+def _validate_adapter_entries(
+    root: Path,
+    manifest: Mapping[str, Any],
+    *,
+    kind: str,
+    verify_sha256: bool,
+) -> None:
+    """校验音色包清单中的适配器条目结构、路径边界、缩放参数与 SHA256。"""
+    raw_adapters = manifest.get("adapters") or []
+    if not isinstance(raw_adapters, list):
+        raise VoiceBundleError("adapters 字段必须是列表")
+    if kind in {"lora", "hybrid"} and not raw_adapters:
+        raise VoiceBundleError(f"kind={kind!r} 的音色包缺少 adapters 条目")
+    if kind == "prompt" and raw_adapters:
+        raise VoiceBundleError("kind='prompt' 的音色包不应包含 adapters")
+
+    for entry in raw_adapters:
+        if not isinstance(entry, Mapping):
+            raise VoiceBundleError("adapters 条目必须是对象")
+        fmt = entry.get("format")
+        if fmt not in VALID_ADAPTER_FORMATS:
+            raise VoiceBundleError(f"不支持的适配器格式：{fmt!r}")
+        stage = entry.get("stage")
+        if not isinstance(stage, str) or not stage.strip():
+            raise VoiceBundleError("adapters 条目缺少有效的 stage")
+        _rel, adapter_path = _resolve_bundle_subpath(root, str(entry.get("path", "")))
+        if not adapter_path.is_file():
+            raise VoiceBundleError(f"缺少适配器资产文件：{adapter_path}")
+        raw_scale = entry.get("default_scale", manifest.get("default_scale", 1.0))
+        if isinstance(raw_scale, bool) or not isinstance(raw_scale, (int, float)) or not math.isfinite(raw_scale):
+            raise VoiceBundleError(f"适配器 {stage!r} 的 default_scale 非法：{raw_scale!r}")
+
+        expected_sha = entry.get("sha256")
+        if expected_sha is not None and not _is_valid_sha256(expected_sha):
+            raise VoiceBundleError(f"适配器 {stage!r} 的 sha256 格式非法：{expected_sha!r}")
+        if not verify_sha256:
+            continue
+        if expected_sha is None:
+            raise VoiceBundleError(f"适配器 {stage!r} 缺少有效 SHA256")
+        if sha256_file(adapter_path) != expected_sha:
+            raise VoiceBundleError(f"适配器文件 SHA256 校验失败：{adapter_path.name}")
+
+
+def _validate_prompt_section(
+    root: Path,
+    prompt_section: Any,
+    *,
+    kind: str,
+    verify_sha256: bool,
+) -> None:
+    """校验音色包清单中的热提示资产区块（卫语句拉平嵌套）。"""
+    if prompt_section is None:
+        if kind == "hybrid":
+            raise VoiceBundleError("kind='hybrid' 的音色包缺少 prompt 字段")
+        return
+    if not isinstance(prompt_section, Mapping):
+        raise VoiceBundleError("prompt 字段必须是对象或 null")
+
+    _rel_f, feat_path = _resolve_bundle_subpath(root, str(prompt_section.get("features_path", "")))
+    _rel_m, meta_path = _resolve_bundle_subpath(root, str(prompt_section.get("meta_path", "")))
+    if not feat_path.is_file() or not meta_path.is_file():
+        raise VoiceBundleError(f"缺少提示热资产文件：{feat_path} 或 {meta_path}")
+    if not verify_sha256:
+        return
+
+    expected_feat_sha = prompt_section.get("features_sha256")
+    if not _is_valid_sha256(expected_feat_sha):
+        raise VoiceBundleError("prompt.features_sha256 缺失或非法")
+    if sha256_file(feat_path) != expected_feat_sha:
+        raise VoiceBundleError("prompt/features.safetensors SHA256 校验失败")
+    _verify_optional_sha256(meta_path, prompt_section.get("meta_sha256"), label="prompt/prompt_meta.json")
 
 
 def validate_voice_bundle(
@@ -419,7 +522,11 @@ def validate_voice_bundle(
             f"不支持的 VoiceBundle schema_version：{manifest.get('schema_version')!r}，期望 {VOICE_BUNDLE_SCHEMA_VERSION}"
         )
 
-    _validate_voice_id(str(manifest.get("voice_id", "")))
+    raw_voice_id = manifest.get("voice_id")
+    if not isinstance(raw_voice_id, str):
+        raise VoiceBundleError("voice_manifest.json 缺少有效的 voice_id")
+    validate_voice_id(raw_voice_id)
+
     kind = manifest.get("kind")
     if kind not in VALID_VOICE_KINDS:
         raise VoiceBundleError(f"不支持的 VoiceBundle kind：{kind!r}")
@@ -443,56 +550,9 @@ def validate_voice_bundle(
     if not isinstance(sample_rate, int) or isinstance(sample_rate, bool) or sample_rate <= 0:
         raise VoiceBundleError(f"无效的 sample_rate：{sample_rate!r}")
 
-    raw_adapters = manifest.get("adapters") or []
-    if not isinstance(raw_adapters, list):
-        raise VoiceBundleError("adapters 字段必须是列表")
-    if kind in {"lora", "hybrid"} and not raw_adapters:
-        raise VoiceBundleError(f"kind={kind!r} 的音色包缺少 adapters 条目")
-    if kind == "prompt" and raw_adapters:
-        raise VoiceBundleError("kind='prompt' 的音色包不应包含 adapters")
-
-    for entry in raw_adapters:
-        if not isinstance(entry, Mapping):
-            raise VoiceBundleError("adapters 条目必须是对象")
-        fmt = entry.get("format")
-        if fmt not in VALID_ADAPTER_FORMATS:
-            raise VoiceBundleError(f"不支持的适配器格式：{fmt!r}")
-        stage = entry.get("stage")
-        if not isinstance(stage, str) or not stage.strip():
-            raise VoiceBundleError("adapters 条目缺少有效的 stage")
-        _rel, adapter_path = _resolve_bundle_subpath(root, str(entry.get("path", "")))
-        if not adapter_path.is_file():
-            raise VoiceBundleError(f"缺少适配器资产文件：{adapter_path}")
-        raw_scale = entry.get("default_scale", manifest.get("default_scale", 1.0))
-        if isinstance(raw_scale, bool) or not isinstance(raw_scale, (int, float)) or not math.isfinite(raw_scale):
-            raise VoiceBundleError(f"适配器 {stage!r} 的 default_scale 非法：{raw_scale!r}")
-        expected_sha = entry.get("sha256", "")
-        if verify_sha256:
-            if not isinstance(expected_sha, str) or len(expected_sha) != 64:
-                raise VoiceBundleError(f"适配器 {stage!r} 缺少有效 SHA256")
-            if sha256_file(adapter_path) != expected_sha:
-                raise VoiceBundleError(f"适配器文件 SHA256 校验失败：{adapter_path.name}")
-
+    _validate_adapter_entries(root, manifest, kind=kind, verify_sha256=verify_sha256)
     prompt_section = manifest.get("prompt")
-    if kind == "hybrid" and not isinstance(prompt_section, Mapping):
-        raise VoiceBundleError("kind='hybrid' 的音色包缺少 prompt 字段")
-    if prompt_section is not None:
-        if not isinstance(prompt_section, Mapping):
-            raise VoiceBundleError("prompt 字段必须是对象或 null")
-        _rel_f, feat_path = _resolve_bundle_subpath(root, str(prompt_section.get("features_path", "")))
-        _rel_m, meta_path = _resolve_bundle_subpath(root, str(prompt_section.get("meta_path", "")))
-        if not feat_path.is_file() or not meta_path.is_file():
-            raise VoiceBundleError(f"缺少提示热资产文件：{feat_path} 或 {meta_path}")
-        if verify_sha256:
-            expected_feat_sha = prompt_section.get("features_sha256", "")
-            if not isinstance(expected_feat_sha, str) or len(expected_feat_sha) != 64:
-                raise VoiceBundleError("prompt.features_sha256 缺失或非法")
-            if sha256_file(feat_path) != expected_feat_sha:
-                raise VoiceBundleError("prompt/features.safetensors SHA256 校验失败")
-            expected_meta_sha = prompt_section.get("meta_sha256")
-            if isinstance(expected_meta_sha, str) and len(expected_meta_sha) == 64:
-                if sha256_file(meta_path) != expected_meta_sha:
-                    raise VoiceBundleError("prompt/prompt_meta.json SHA256 校验失败")
+    _validate_prompt_section(root, prompt_section, kind=kind, verify_sha256=verify_sha256)
 
     # 即使热加载跳过 WAV 波形读取，也在校验阶段阻止 references 字段里的路径穿越或失联条目。
     raw_refs = manifest.get("references") or []
@@ -545,13 +605,16 @@ def load_voice_bundle(
     adapters: list[MountedAdapter] = []
     for entry in manifest.get("adapters") or []:
         _rel, adapter_path = _resolve_bundle_subpath(root, str(entry["path"]))
+        raw_sha = entry.get("sha256")
+        # 无论 verify_sha256 开关与否，始终保证 MountedAdapter.sha256 为标准 64 位 hex，避免污染 KV 指纹。
+        resolved_sha = raw_sha if _is_valid_sha256(raw_sha) else sha256_file(adapter_path)
         adapters.append(
             MountedAdapter(
                 adapter_id=str(entry.get("adapter_id") or f"{voice_id}:{entry['stage']}"),
                 stage_id=str(entry["stage"]),
                 format=entry["format"],
                 path=adapter_path,
-                sha256=str(entry["sha256"]),
+                sha256=resolved_sha,
                 scale=float(entry.get("default_scale", manifest.get("default_scale", 1.0))),
             )
         )

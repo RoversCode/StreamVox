@@ -17,6 +17,7 @@ from .model_bundle import (
     FAST_VERIFY_TICKET_FILENAME,
     MANIFEST_FILENAME,
     ModelBundleError,
+    OPTIONAL_RUNTIME_ASSET_ROLES,
     build_local_manifest,
     discover_optional_variants,
     is_runtime_manifest_asset,
@@ -54,6 +55,7 @@ from .voice_bundle import (
     load_voice_references,
     save_voice_bundle,
     validate_voice_bundle,
+    validate_voice_id,
     voice_manifest_path_for,
 )
 from .voice_store import VoiceStore
@@ -72,6 +74,7 @@ __all__ = [
     "MANIFEST_FILENAME",
     "ModelBundleError",
     "MountedAdapter",
+    "OPTIONAL_RUNTIME_ASSET_ROLES",
     "ProgressCallback",
     "SafetensorsError",
     "VOICE_BUNDLE_SCHEMA_VERSION",
@@ -103,6 +106,7 @@ __all__ = [
     "sha256_file",
     "validate_local_bundle",
     "validate_voice_bundle",
+    "validate_voice_id",
     "voice_manifest_path_for",
     "write_local_manifest",
 ]

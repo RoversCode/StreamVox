@@ -34,13 +34,17 @@ KNOWN_OFFLINE_RELATIVE_PATHS: frozenset[str] = frozenset({
     "ckpt/q8-validation.json",
 })
 
+# 运行期按需可选激活的资产角色（缺失时允许跳过，不阻断主路径）。
+OPTIONAL_RUNTIME_ASSET_ROLES: frozenset[str] = frozenset({
+    "runtime_optional",
+    "optional_cuda",
+})
+
 # 运行期必需或按需激活的资产角色。
 RUNTIME_ASSET_ROLES: frozenset[str] = frozenset({
     "runtime",
     "runtime_required",
-    "runtime_optional",
-    "optional_cuda",
-})
+}) | OPTIONAL_RUNTIME_ASSET_ROLES
 
 # 明确不参与运行期启动校验的离线/审计/许可角色。
 SKIPPED_ASSET_ROLES: frozenset[str] = frozenset({
@@ -217,6 +221,28 @@ def is_runtime_manifest_asset(asset: str | Path | Mapping[str, Any]) -> bool:
     return normalized_path.startswith("ckpt/")
 
 
+def _collect_manifest_variants(root: Path, manifest: Mapping[str, Any]) -> dict[str, Path]:
+    """从清单显式声明的可选角色或非默认变体中收集存在的本地文件。"""
+    variants: dict[str, Path] = {}
+    for item in manifest.get("assets", []):
+        if not isinstance(item, Mapping):
+            continue
+        raw_path = item.get("path")
+        if not isinstance(raw_path, str):
+            continue
+        role = extract_asset_role(item)
+        variant_tag = item.get("variant")
+        is_optional_role = role in OPTIONAL_RUNTIME_ASSET_ROLES
+        is_named_variant = isinstance(variant_tag, str) and variant_tag not in {"", "default"}
+        if not (is_optional_role or is_named_variant):
+            continue
+        rel = normalize_safe_relative_path(raw_path)
+        candidate = (root / rel).resolve()
+        if candidate.is_relative_to(root) and candidate.is_file():
+            variants[rel] = candidate
+    return variants
+
+
 def discover_optional_variants(
     model_dir: str | Path,
     manifest: Mapping[str, Any] | None = None,
@@ -231,22 +257,7 @@ def discover_optional_variants(
         返回变体相对 POSIX 路径到绝对路径的映射字典。
     """
     root = Path(model_dir).expanduser().resolve()
-    variants: dict[str, Path] = {}
-
-    if manifest is not None:
-        for item in manifest.get("assets", []):
-            if not isinstance(item, Mapping):
-                continue
-            role = extract_asset_role(item)
-            raw_path = item.get("path")
-            if not isinstance(raw_path, str):
-                continue
-            rel = normalize_safe_relative_path(raw_path)
-            variant_tag = item.get("variant")
-            if role in {"optional_cuda", "runtime_optional"} or (isinstance(variant_tag, str) and variant_tag not in {"", "default"}):
-                candidate = (root / rel).resolve()
-                if candidate.is_relative_to(root) and candidate.is_file():
-                    variants[rel] = candidate
+    variants = _collect_manifest_variants(root, manifest) if manifest is not None else {}
 
     ckpt_dir = root / "ckpt"
     if not ckpt_dir.is_dir():
@@ -354,6 +365,52 @@ def _write_fast_verify_ticket(
                 pass
 
 
+def _verify_active_entries(
+    *,
+    root: Path,
+    model: str,
+    manifest_path: Path,
+    entries: Sequence[tuple[str, Path, str]],
+    fast_verify: bool,
+    max_workers: int,
+) -> bool:
+    """执行快速票据命中检查或并发全量 SHA256 校验，返回是否命中快速票据。"""
+    if not entries:
+        return False
+    manifest_sha = sha256_file(manifest_path) if fast_verify else ""
+    if fast_verify and _load_fast_verify_ticket(
+        root=root,
+        model=model,
+        manifest_sha256=manifest_sha,
+        entries=entries,
+    ):
+        return True
+
+    def _verify_one(entry: tuple[str, Path, str]) -> None:
+        _rel, path, expected = entry
+        if sha256_file(path) != expected:
+            raise ModelBundleError(f"sha256 mismatch for model asset: {path.name}")
+
+    worker_count = max(1, min(int(max_workers), len(entries)))
+    if worker_count == 1:
+        for item in entries:
+            _verify_one(item)
+    else:
+        with ThreadPoolExecutor(max_workers=worker_count, thread_name_prefix="sv-hash") as pool:
+            futures = [pool.submit(_verify_one, item) for item in entries]
+            for future in futures:
+                future.result()
+
+    if fast_verify:
+        _write_fast_verify_ticket(
+            root=root,
+            model=model,
+            manifest_sha256=manifest_sha,
+            entries=entries,
+        )
+    return False
+
+
 def validate_local_bundle(
     model_dir: str | Path,
     model: str,
@@ -404,7 +461,7 @@ def validate_local_bundle(
         if not file_path.is_file():
             role = extract_asset_role(asset)
             # 显式标记为 optional 的变体缺失时允许跳过，不阻断默认主路径。
-            if role in {"runtime_optional", "optional_cuda"}:
+            if role in OPTIONAL_RUNTIME_ASSET_ROLES:
                 skipped_assets.append(rel_path)
                 continue
             raise ModelBundleError(f"missing model asset: {file_path}")
@@ -415,38 +472,15 @@ def validate_local_bundle(
 
     fast_verified = False
     with timed_block(f"[{model}]: 模型验证成功"):
-        if verify_model_sha256 and active_entries:
-            manifest_sha = sha256_file(manifest_path) if fast_verify else ""
-            if fast_verify and _load_fast_verify_ticket(
+        if verify_model_sha256:
+            fast_verified = _verify_active_entries(
                 root=root,
                 model=model,
-                manifest_sha256=manifest_sha,
+                manifest_path=manifest_path,
                 entries=active_entries,
-            ):
-                fast_verified = True
-            else:
-                def _verify_one(entry: tuple[str, Path, str]) -> None:
-                    _rel, path, expected = entry
-                    actual = sha256_file(path)
-                    if actual != expected:
-                        raise ModelBundleError(f"sha256 mismatch for model asset: {path.name}")
-
-                worker_count = max(1, min(int(max_workers), len(active_entries)))
-                if worker_count == 1:
-                    for item in active_entries:
-                        _verify_one(item)
-                else:
-                    with ThreadPoolExecutor(max_workers=worker_count, thread_name_prefix="sv-hash") as pool:
-                        futures = [pool.submit(_verify_one, item) for item in active_entries]
-                        for future in futures:
-                            future.result()
-                if fast_verify:
-                    _write_fast_verify_ticket(
-                        root=root,
-                        model=model,
-                        manifest_sha256=manifest_sha,
-                        entries=active_entries,
-                    )
+                fast_verify=fast_verify,
+                max_workers=max_workers,
+            )
 
     schema_version = int(manifest.get("schema_version", 1))
     compat_fingerprint = str(manifest.get("compat_fingerprint", ""))
