@@ -1343,47 +1343,53 @@ class VoxCPM2GGUFRuntime:
         return keys
 
     def shutdown(self) -> None:
-        """严格按资源生命周期契约 §6 逆序幂等释放全部原生与显存资源。"""
+        """严格按资源生命周期契约 §6 逆序幂等释放全部原生与显存资源。
+
+        若当前仍有活动流式合成请求，先发出取消信号后拒绝释放并抛出 ``RuntimeError``
+        （不置 ``_closed``、不释放任何底层原生句柄），防止与在途 AR/Vocoder 线程发生 use-after-free。
+
+        Raises:
+            RuntimeError: 存在尚未关闭的活动音频生成器时抛出。
+        """
         if self._closed:
             return
+
+        # 1. 先向在途请求发出取消信号，再非阻塞尝试获取请求锁；若仍有活动流则立刻拒绝销毁。
+        active_token = self._active_cancel_token
+        if active_token is not None:
+            active_token.cancel()
+        if not self._request_lock.acquire(blocking=False):
+            raise RuntimeError("VoxCPM2GGUFRuntime 仍有活动合成请求，请先关闭音频生成器再执行 shutdown。")
+
+        try:
+            if self._closed:
+                return
+            with self._onnx_compute_lock:
+                self._release_resources_locked()
+        finally:
+            self._request_lock.release()
+
+    def _release_resources_locked(self) -> None:
+        """在已持有请求锁与 ONNX 计算锁的前提下按契约 §6 严格逆序释放全部资源。"""
+        # 2. 先关闭流水线（排空并退出持久 Vocoder 线程）；若仍报错说明存在并发违规，拒绝继续破坏底层句柄。
+        if self.pipeline is not None:
+            self.pipeline.close()
+            self.pipeline = None
         self._closed = True
 
-        # 1. 触发在途请求取消信号。
-        if self._active_cancel_token is not None:
-            self._active_cancel_token.cancel()
-
-        # 2. 关闭流水线（等待 Vocoder 线程排空并关闭 AudioVAE 会话）。
-        if self.pipeline is not None:
-            try:
-                self.pipeline.close()
-            except Exception as exc:
-                logger.warning("[voxcpm2] 关闭流水线时出现异常：%s", exc)
-            self.pipeline = None
         if self.vocoder is not None:
-            try:
-                self.vocoder.close()
-            except Exception:
-                pass
+            self._safe_close(self.vocoder)
             self.vocoder = None
 
         # 3-4. 释放双 LM 前缀缓存、卸载 LoRA 并关闭 LlamaContext。
         for attr in ("residual_stage", "base_stage"):
-            stage = getattr(self, attr, None)
-            if stage is not None:
-                try:
-                    stage.close()
-                except Exception:
-                    pass
-                setattr(self, attr, None)
+            self._safe_close_attr(attr)
 
         # 5. 清空 GGUF 与 ONNX 适配器池。
         for attr in ("residual_adapter_pool", "base_adapter_pool", "_ort_lora_manager"):
             pool = getattr(self, attr, None)
             if pool is not None:
-                try:
-                    pool.clear()
-                except Exception:
-                    pass
+                self._safe_clear(pool)
                 setattr(self, attr, None)
         self._known_adapter_keys.clear()
         self._active_adapter_ids = ()
@@ -1399,26 +1405,37 @@ class VoxCPM2GGUFRuntime:
             "gpu_ops",
             "embedding_table",
         ):
-            resource = getattr(self, attr, None)
-            if resource is not None:
-                try:
-                    resource.close()
-                except Exception:
-                    pass
-                setattr(self, attr, None)
+            self._safe_close_attr(attr)
 
         self.input_builder = None
         self.text_tokenizer = None
 
         # 7. 最后排空并销毁 CUDA 非阻塞流及其托管锁页主机缓冲。
         for attr in ("_vocoder_stream", "_compute_stream"):
-            stream = getattr(self, attr, None)
-            if stream is not None:
-                try:
-                    stream.close()
-                except Exception:
-                    pass
-                setattr(self, attr, None)
+            self._safe_close_attr(attr)
+
+    def _safe_close_attr(self, attr: str) -> None:
+        """安全关闭指定属性持有的资源并置空引用。"""
+        resource = getattr(self, attr, None)
+        if resource is not None:
+            self._safe_close(resource)
+            setattr(self, attr, None)
+
+    @staticmethod
+    def _safe_close(resource: Any) -> None:
+        """容错调用单个资源的 ``close()``，防止单项异常阻断剩余原生句柄回收。"""
+        try:
+            resource.close()
+        except Exception:
+            pass
+
+    @staticmethod
+    def _safe_clear(pool: Any) -> None:
+        """容错调用适配器池的 ``clear()``。"""
+        try:
+            pool.clear()
+        except Exception:
+            pass
 
 
 __all__ = [

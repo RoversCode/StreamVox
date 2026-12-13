@@ -1383,6 +1383,46 @@ def test_create_voice_onnx_calls_serialized_with_streaming(tmp_path: Path) -> No
         rt.shutdown()
 
 
+def test_shutdown_refuses_while_stream_active_without_freeing_resources(tmp_path: Path) -> None:
+    """回归 #68-5：存在活动流时 shutdown() 先发取消信号并抛错，不置 _closed 也不提前释放原生资源。"""
+    rt, events, _refs = _build_synthetic_runtime(tmp_path, stop_after_patches=5)
+    family = VoxCPM2Family()
+    voice = VoiceProfile(
+        voice_id="grace",
+        model="voxcpm2-gguf",
+        kind="prompt",
+        sample_rate=48000,
+        prompt_arrays={
+            "reference_audio_feat": np.ones((2, 4, 8), dtype=np.float32) * 0.2,
+            "reference_locenc_hidden": np.ones((2, 6), dtype=np.float32) * 0.2,
+        },
+    )
+
+    gen = family.synthesize(rt, text="活动流保护测试", voice=voice, mode="ref", seed=1)
+    first = next(gen)
+    assert first.size > 0
+    active_token = rt._active_cancel_token
+    assert active_token is not None
+
+    with pytest.raises(RuntimeError, match="仍有活动合成请求"):
+        rt.shutdown()
+
+    # 必须触发取消，但严禁置 _closed 或提前销毁任何底层模型/流资源（防止 use-after-free）。
+    assert active_token.is_cancelled is True
+    assert rt._closed is False
+    assert rt.pipeline is not None and rt.vocoder is not None
+    assert rt.base_model is not None and rt.residual_model is not None
+    assert events == []
+
+    # 正常关闭音频生成器后，再次 shutdown() 应按逆序完成全部释放且幂等。
+    gen.close()
+    rt.shutdown()
+    rt.shutdown()
+    assert rt._closed is True
+    assert rt.pipeline is None and rt.base_model is None
+    assert events.index("runner_close:audio_vae_decoder") < events.index("ctx_close:base_lm") < events.index("model_close:base_lm")
+
+
 def test_voxcpm2_family_code_hygiene_and_nesting() -> None:
     """确认全部 VoxCPM2 家族模块无 legacy models 导入、无 torch 导入、完整中文文档串且 if 嵌套深度 <= 2。"""
     pkg_dir = Path(__file__).resolve().parents[1] / "streamvox" / "families" / "voxcpm2"
