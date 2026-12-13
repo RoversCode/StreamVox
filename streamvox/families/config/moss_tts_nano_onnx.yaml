@@ -1,0 +1,28 @@
+runtime:
+  sample_rate: 48000
+  max_new_frames: 375
+  max_length: 80
+  min_length: 12
+  default_n_ctx: 2048
+  local_n_ctx: 32
+  first_chunk_frames: 1
+  steady_chunk_frames: 4
+  max_inflight_chunks: 2
+
+sample_config:
+  sample_mode: fixed
+  do_sample: true
+  text_temperature: 1.0
+  audio_temperature: 0.8
+  audio_top_p: 0.95
+  audio_top_k: 25
+  audio_repetition_penalty: 1.2
+
+paths:
+  tts_dirname: MOSS-TTS-Nano-100M-ONNX
+  codec_dirname: MOSS-Audio-Tokenizer-Nano-ONNX
+  browser_manifest_filename: browser_poc_manifest.json
+  gguf_global_filename: global.gguf
+  gguf_local_filename: local.gguf
+  gguf_embeddings_filename: moss_embeddings_and_heads.safetensors
+  gguf_meta_filename: moss_gguf_meta.json
