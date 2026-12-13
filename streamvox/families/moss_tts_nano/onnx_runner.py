@@ -18,10 +18,15 @@ from ...backends.ort.session import OrtSessionConfig
 from ...pipeline.scheduler import CancellationToken
 from ...pipeline.telemetry import StreamTelemetry
 from ...stages.base import MountedAdapter
-from .common import MossCpuThreadPartition, MossOnnxBundle, normalize_sample_mode
+from .common import MossCpuThreadPartition, MossOnnxBundle, normalize_sample_mode, select_stage_adapters
 from .gguf_runner import MossGenerationOptions
 from .prompt_builder import MossPromptRequest
 from .spec import MossTTSNanoConfig
+
+
+def _matches_voice_id(adapter_id: str, voice_id: str) -> bool:
+    """判断适配器标识是否归属指定音色（精确匹配或 ``<voice_id>:`` 前缀匹配）。"""
+    return adapter_id == voice_id or adapter_id.startswith(f"{voice_id}:")
 
 
 def _extract_last_hidden_host(hidden_states: np.ndarray) -> np.ndarray:
@@ -111,6 +116,8 @@ class MossOnnxRunner:
         self._lora_manager = OrtLoraManager(mode=OrtLoraMode.ORT_ADAPTER)
         self._fixed_slot_lora_manager = OrtLoraManager(mode=OrtLoraMode.FIXED_SLOT)
         self._fixed_slot_cache: dict[tuple[str, str], dict[str, np.ndarray]] = {}
+        self._known_ort_mounts: dict[AdapterKey, MountedAdapter] = {}
+        self._known_fixed_mounts: dict[tuple[str, str, str], tuple[str, str]] = {}
         self._active_adapter_keys: dict[str, tuple[AdapterKey, ...]] = {"global_lm": (), "local_lm": ()}
         self._active_mounts: tuple[MountedAdapter, ...] = ()
         self._closed = False
@@ -177,6 +184,8 @@ class MossOnnxRunner:
 
     def can_use_local_fixed_sampled_frame(self, options: MossGenerationOptions) -> bool:
         """校验当前采样参数是否与固化采样 ONNX 图内嵌常量一致。"""
+        if not options.do_sample:
+            return False
         if "local_fixed" not in self._runners:
             return False
         sample_mode = normalize_sample_mode(self.config.sample.sample_mode, options.do_sample)
@@ -210,14 +219,16 @@ class MossOnnxRunner:
 
         Args:
             mounts: 待生效的适配器挂载序列。
+
+        Raises:
+            ValueError: 某阶段传入非零 LoRA 但全部格式均非 ONNX 执行器支持格式时抛出。
         """
         self._ensure_open()
-        active_valid = tuple(
-            m
-            for m in mounts
-            if m.stage_id in {"global_lm", "local_lm"}
-            and m.format in {"onnx_adapter", "onnx_fixed_slot"}
-            and round(float(m.scale), 4) != 0.0
+        active_valid = select_stage_adapters(
+            mounts,
+            supported_stages={"global_lm", "local_lm"},
+            supported_formats={"onnx_adapter", "onnx_fixed_slot"},
+            runner_label="MOSS ONNX 执行器",
         )
         new_keys: dict[str, list[AdapterKey]] = {"global_lm": [], "local_lm": []}
         fixed_mounts_by_stage: dict[str, MountedAdapter] = {}
@@ -226,8 +237,10 @@ class MossOnnxRunner:
             if mount.format == "onnx_adapter":
                 key = AdapterKey(stage_id=mount.stage_id, adapter_id=mount.adapter_id, sha256=mount.sha256)
                 self._lora_manager.load_ort_adapter(key, mount.path)
+                self._known_ort_mounts[key] = mount
                 new_keys[mount.stage_id].append(key)
                 continue
+            self._known_fixed_mounts[(mount.stage_id, mount.adapter_id, mount.sha256)] = (mount.stage_id, mount.sha256)
             fixed_mounts_by_stage[mount.stage_id] = mount
 
         self._apply_fixed_slot_mounts(fixed_mounts_by_stage)
@@ -264,29 +277,43 @@ class MossOnnxRunner:
             if mount.format == "onnx_adapter":
                 key = AdapterKey(stage_id=mount.stage_id, adapter_id=mount.adapter_id, sha256=mount.sha256)
                 self._lora_manager.load_ort_adapter(key, mount.path)
+                self._known_ort_mounts[key] = mount
             elif mount.format == "onnx_fixed_slot":
                 cache_key = (mount.stage_id, mount.sha256)
+                self._known_fixed_mounts[(mount.stage_id, mount.adapter_id, mount.sha256)] = cache_key
                 if cache_key not in self._fixed_slot_cache:
                     tensors, _meta = load_safetensors(mount.path, mmap=False)
                     self._fixed_slot_cache[cache_key] = tensors
 
     def evict_adapter(self, voice_id: str) -> None:
-        """卸载并清理指定音色在 ONNX 阶段缓存的 LoRA 句柄与槽位张量。
+        """卸载并清理指定音色在 ONNX 阶段缓存的全部活跃与非活跃 LoRA 句柄及槽位张量。
 
         Args:
             voice_id: 待移除的音色标识。
         """
         self._ensure_open()
-        prefix = f"{voice_id}:"
-        removed = [m for m in self._active_mounts if m.adapter_id == voice_id or m.adapter_id.startswith(prefix)]
-        remaining = tuple(
-            m for m in self._active_mounts if not (m.adapter_id == voice_id or m.adapter_id.startswith(prefix))
-        )
-        for mount in removed:
-            self._fixed_slot_cache.pop((mount.stage_id, mount.sha256), None)
-        if removed:
+        removed_active = [m for m in self._active_mounts if _matches_voice_id(m.adapter_id, voice_id)]
+        remaining_active = tuple(m for m in self._active_mounts if not _matches_voice_id(m.adapter_id, voice_id))
+
+        stale_ort_keys = [key for key in self._known_ort_mounts if _matches_voice_id(key.adapter_id, voice_id)]
+        for key in stale_ort_keys:
+            self._known_ort_mounts.pop(key, None)
+
+        stale_fixed_entries = [
+            entry_key for entry_key in self._known_fixed_mounts if _matches_voice_id(entry_key[1], voice_id)
+        ]
+        candidate_slot_keys = {self._known_fixed_mounts.pop(entry_key) for entry_key in stale_fixed_entries}
+        still_used_slot_keys = set(self._known_fixed_mounts.values())
+        for cache_key in candidate_slot_keys - still_used_slot_keys:
+            self._fixed_slot_cache.pop(cache_key, None)
+
+        if stale_ort_keys:
             self._lora_manager.clear()
-            self.mount_adapters(remaining)
+            for key, mount in self._known_ort_mounts.items():
+                self._lora_manager.load_ort_adapter(key, mount.path)
+
+        if removed_active:
+            self.mount_adapters(remaining_active)
 
     def _build_stage_run_options(self, stage_id: str) -> Any | None:
         """按需构造挂载当前阶段 LoRA 的 ``ort.RunOptions``，无 LoRA 时返回 None 零开销。"""
@@ -386,6 +413,11 @@ class MossOnnxRunner:
             self._rng = np.random.default_rng(int(options.seed))
 
         use_greedy = "local_greedy" in self._runners and not options.do_sample
+        if not use_greedy and not options.do_sample:
+            raise RuntimeError(
+                "存量 ONNX 模型包未包含 local_greedy_frame 图，无法执行 do_sample=False 贪心解码；"
+                "请改用 do_sample=True 或切换至 GGUF 执行路径。"
+            )
         if not use_greedy and not self.can_use_local_fixed_sampled_frame(options):
             raise RuntimeError("MOSS ONNX local_fixed_sampled_frame 不可用或采样参数与图内固化常量不匹配。")
 
@@ -499,6 +531,8 @@ class MossOnnxRunner:
         self._lora_manager.clear()
         self._fixed_slot_lora_manager.clear()
         self._fixed_slot_cache.clear()
+        self._known_ort_mounts.clear()
+        self._known_fixed_mounts.clear()
         self._active_adapter_keys = {"global_lm": (), "local_lm": ()}
         self._active_mounts = ()
 

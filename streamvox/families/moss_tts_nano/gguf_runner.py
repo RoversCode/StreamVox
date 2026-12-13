@@ -27,7 +27,13 @@ from ...stages.base import MountedAdapter
 from ...stages.depth_predictor import DepthLoopSpec, DepthPredictorStage, SplitHeadProjector
 from ...stages.gpu_ops import GpuLinearOps
 from ...stages.sampler import SamplingParams, UnifiedSampler
-from .common import MossCpuThreadPartition, MossGgufAssets, MossOnnxBundle, resolve_llama_bin_dir
+from .common import (
+    MossCpuThreadPartition,
+    MossGgufAssets,
+    MossOnnxBundle,
+    resolve_llama_bin_dir,
+    select_stage_adapters,
+)
 from .prompt_builder import MossPromptRequest
 from .spec import MossTTSNanoConfig
 
@@ -298,17 +304,25 @@ class MossGgufRunner:
 
         Args:
             mounts: 待生效的适配器挂载序列。
+
+        Raises:
+            ValueError: 某阶段传入非零 LoRA 但全部格式均非 ``gguf_lora`` 时抛出。
         """
         self._ensure_open()
         assert self._global_stage is not None and self._local_stage is not None
-        gguf_mounts = tuple(m for m in mounts if m.format == "gguf_lora" and m.stage_id in {"global_lm", "local_lm"})
+        gguf_mounts = select_stage_adapters(
+            mounts,
+            supported_stages={"global_lm", "local_lm"},
+            supported_formats={"gguf_lora"},
+            runner_label="MOSS GGUF 执行器",
+        )
         for mount in gguf_mounts:
             self._known_keys[mount.stage_id].add(
                 AdapterKey(stage_id=mount.stage_id, adapter_id=mount.adapter_id, sha256=mount.sha256)
             )
         self._global_stage.mount_adapters(gguf_mounts)
         self._local_stage.mount_adapters(gguf_mounts)
-        self._active_mounts = tuple(m for m in gguf_mounts if round(float(m.scale), 4) != 0.0)
+        self._active_mounts = gguf_mounts
 
     def preload_adapters(self, mounts: Sequence[MountedAdapter]) -> None:
         """提前将指定 GGUF LoRA 载入对应阶段的 LRU 句柄池，消除首次热切抖动。

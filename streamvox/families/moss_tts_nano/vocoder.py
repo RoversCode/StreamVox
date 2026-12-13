@@ -1,15 +1,14 @@
-"""提供 MOSS 48kHz 有状态流式声码器：GPU 常驻 48+4 乒乓缓冲 + 独立 CudaStream + 零反射执行。"""
+"""提供 MOSS 48kHz 有状态流式声码器：GPU 常驻 52 状态直通 IO Binding + 独立 CudaStream + 零反射执行。"""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
-from pathlib import Path
 from typing import Any, Literal
 
 import numpy as np
 
 from ...backends.cuda import CudaStream
-from ...backends.ort.graph_runner import OrtGraphRunner, StateTensorSpec, StatefulCudaGraphRunner
+from ...backends.ort.graph_runner import OrtGraphRunner, StateTensorSpec
 from ...backends.ort.session import OrtSessionConfig, OrtSessionFactory
 from .common import MossOnnxBundle, merge_audio_channels_to_mono
 
@@ -23,6 +22,50 @@ class _CodecStateEntry:
     nbytes: int
 
 
+def _resolve_state_dtype(raw_dtype: object, default: type[np.generic]) -> np.dtype:
+    """将元数据中的 dtype 字段规范化为 ``np.dtype``，缺失时回退默认值。"""
+    if raw_dtype is None:
+        return np.dtype(default)
+    text = str(raw_dtype).strip().lower()
+    if not text:
+        return np.dtype(default)
+    return np.dtype(text)
+
+
+def _resolve_memset_fill_byte(entry: _CodecStateEntry) -> int:
+    """将状态初值映射为 ``cudaMemsetAsync`` 字节值，并强制校验 -1 仅用于有符号整型。"""
+    if entry.fill_value == 0:
+        return 0
+    if entry.fill_value != -1 or entry.spec.dtype.kind != "i":
+        raise TypeError(
+            f"仅支持对有符号整型状态执行 0xFF(-1) 显存填充，状态 {entry.spec.input_name!r} "
+            f"实际为 fill={entry.fill_value}, dtype={entry.spec.dtype}。"
+        )
+    return 0xFF
+
+
+def _build_state_entry(
+    *,
+    input_name: str,
+    output_name: str,
+    shape: tuple[int, ...],
+    dtype: np.dtype,
+    fill_value: int,
+) -> _CodecStateEntry:
+    """按实际 ``dtype.itemsize`` 计算精确字节数并构造状态条目。"""
+    spec = StateTensorSpec(
+        input_name=input_name,
+        output_name=output_name,
+        shape=shape,
+        dtype=dtype,
+    )
+    return _CodecStateEntry(
+        spec=spec,
+        fill_value=fill_value,
+        nbytes=int(np.prod(shape)) * int(dtype.itemsize),
+    )
+
+
 def _parse_codec_state_entries(codec_meta: dict[str, Any]) -> tuple[_CodecStateEntry, ...]:
     """从 ``codec_browser_onnx_meta.json`` 一次性解析全部 52 个固定形状流式状态规格。"""
     streaming = codec_meta.get("streaming_decode", {})
@@ -30,60 +73,54 @@ def _parse_codec_state_entries(codec_meta: dict[str, Any]) -> tuple[_CodecStateE
 
     for item in streaming.get("transformer_offsets", []):
         shape = tuple(int(d) for d in item["shape"])
-        spec = StateTensorSpec(
-            input_name=str(item["input_name"]),
-            output_name=str(item["output_name"]),
-            shape=shape,
-            dtype=np.dtype(np.int32),
+        dtype = _resolve_state_dtype(item.get("dtype"), np.int32)
+        entries.append(
+            _build_state_entry(
+                input_name=str(item["input_name"]),
+                output_name=str(item["output_name"]),
+                shape=shape,
+                dtype=dtype,
+                fill_value=0,
+            )
         )
-        entries.append(_CodecStateEntry(spec=spec, fill_value=0, nbytes=int(np.prod(shape)) * 4))
 
     for item in streaming.get("attention_caches", []):
         off_shape = tuple(int(d) for d in item["offset_shape"])
         kv_shape = tuple(int(d) for d in item["cache_shape"])
         pos_shape = tuple(int(d) for d in item["positions_shape"])
+        off_dtype = _resolve_state_dtype(item.get("offset_dtype"), np.int32)
+        kv_dtype = _resolve_state_dtype(item.get("cache_dtype"), np.float32)
+        pos_dtype = _resolve_state_dtype(item.get("positions_dtype"), np.int32)
         entries.extend(
             (
-                _CodecStateEntry(
-                    spec=StateTensorSpec(
-                        input_name=str(item["offset_input_name"]),
-                        output_name=str(item["offset_output_name"]),
-                        shape=off_shape,
-                        dtype=np.dtype(np.int32),
-                    ),
+                _build_state_entry(
+                    input_name=str(item["offset_input_name"]),
+                    output_name=str(item["offset_output_name"]),
+                    shape=off_shape,
+                    dtype=off_dtype,
                     fill_value=0,
-                    nbytes=int(np.prod(off_shape)) * 4,
                 ),
-                _CodecStateEntry(
-                    spec=StateTensorSpec(
-                        input_name=str(item["cached_keys_input_name"]),
-                        output_name=str(item["cached_keys_output_name"]),
-                        shape=kv_shape,
-                        dtype=np.dtype(np.float32),
-                    ),
+                _build_state_entry(
+                    input_name=str(item["cached_keys_input_name"]),
+                    output_name=str(item["cached_keys_output_name"]),
+                    shape=kv_shape,
+                    dtype=kv_dtype,
                     fill_value=0,
-                    nbytes=int(np.prod(kv_shape)) * 4,
                 ),
-                _CodecStateEntry(
-                    spec=StateTensorSpec(
-                        input_name=str(item["cached_values_input_name"]),
-                        output_name=str(item["cached_values_output_name"]),
-                        shape=kv_shape,
-                        dtype=np.dtype(np.float32),
-                    ),
+                _build_state_entry(
+                    input_name=str(item["cached_values_input_name"]),
+                    output_name=str(item["cached_values_output_name"]),
+                    shape=kv_shape,
+                    dtype=kv_dtype,
                     fill_value=0,
-                    nbytes=int(np.prod(kv_shape)) * 4,
                 ),
-                # 注意力位置缓存未写入槽位必须初始化为 -1（int32 补码 0xFFFFFFFF），以屏蔽无效 KV 位置。
-                _CodecStateEntry(
-                    spec=StateTensorSpec(
-                        input_name=str(item["cached_positions_input_name"]),
-                        output_name=str(item["cached_positions_output_name"]),
-                        shape=pos_shape,
-                        dtype=np.dtype(np.int32),
-                    ),
+                # 注意力位置缓存未写入槽位必须初始化为 -1（有符号补码全字节 0xFF），以屏蔽无效 KV 位置。
+                _build_state_entry(
+                    input_name=str(item["cached_positions_input_name"]),
+                    output_name=str(item["cached_positions_output_name"]),
+                    shape=pos_shape,
+                    dtype=pos_dtype,
                     fill_value=-1,
-                    nbytes=int(np.prod(pos_shape)) * 4,
                 ),
             )
         )
@@ -96,11 +133,11 @@ class MossStreamingVocoder:
     架构要点：
     1. **CUDA 路径（消除 1.12 GB/句 PCIe 状态拷贝）**：
        - 在独立非阻塞 ``CudaStream``（Stream 1）上运行，与主线程 LLM（Stream 0）真并行；
-       - 为全部 52 个固定滑动窗状态（4 偏移 + 48 KV/位置缓存，约 24.22 MB）预分配双组 GPU
-         ``OrtValue``（A/B 乒乓槽位）并预建两套可复用 ``IoBinding``；
+       - 为全部 52 个固定滑动窗状态（4 偏移 + 48 KV/位置缓存，约 24.22 MB）预分配单组初始显存槽
+         ``_init_gpu_bank``，每块执行时通过 ``IoBinding`` 将状态输出留在 CUDA 显存池并直接作为下一块
+         ``OrtValue`` 输入（绕过图内 ``/If`` 控制流导致的 CUDA Graph 限制）；
        - 仅每块输入 ``audio_codes``（几十至数百字节）和输出 ``audio`` 经过主机内存，状态 100%
-         常驻显存，重置通过纯 GPU ``cudaMemsetAsync``（位置缓存填 ``0xFF`` 即 int32 ``-1``）零拷贝完成；
-       - 若存在无控制流的静态图变体，可按分桶 ``{1, 2, 4, 8}`` 启用 ``StatefulCudaGraphRunner``。
+         常驻显存，重置通过纯 GPU ``cudaMemsetAsync``（有符号位置缓存按真实字节数填 ``0xFF`` 即 ``-1``）零拷贝完成。
     2. **CPU / DML 路径**：
        - 使用按 P 核分区的 ``OrtGraphRunner``（CPU 开启 ``allow_spinning=True``）与预缓存输出表，
          彻底消除每块 ``session.get_outputs()`` 反射与多层列表展开。
@@ -112,7 +149,6 @@ class MossStreamingVocoder:
         intra_op_threads: CPU 线程分区分配给声码器的线程数。
         use_tf32: CUDA 下是否允许 TF32（严格无损默认 False）。
         warmup_chunk_sizes: 初始化预热覆盖的帧数集合（如 ``(1, 4)``）。
-        static_graph_path: 可选无控制流静态图路径，存在时在 CUDA 下尝试分桶 CUDA Graph。
         graph_runner: 可选注入的 ``OrtGraphRunner``，供单元测试隔离使用。
     """
 
@@ -125,7 +161,6 @@ class MossStreamingVocoder:
         intra_op_threads: int = 0,
         use_tf32: bool = False,
         warmup_chunk_sizes: tuple[int, ...] = (1, 4),
-        static_graph_path: Path | None = None,
         graph_runner: OrtGraphRunner | None = None,
     ) -> None:
         self.bundle = bundle
@@ -147,7 +182,6 @@ class MossStreamingVocoder:
         self._init_gpu_bank: dict[str, Any] = {}
         self._gpu_states: dict[str, Any] = {}
 
-        self._static_graph_runners: dict[int, StatefulCudaGraphRunner] = {}
         self._cpu_runner: OrtGraphRunner | None = None
         self._host_states: dict[str, np.ndarray] = {}
         self._providers: tuple[str, ...] = ()
@@ -162,7 +196,7 @@ class MossStreamingVocoder:
                 return
 
             if backend == "cuda":
-                self._init_cuda_ping_pong(use_tf32=use_tf32, static_graph_path=static_graph_path)
+                self._init_cuda_state_session(use_tf32=use_tf32)
             else:
                 self._init_host_runner(intra_op_threads=intra_op_threads, use_tf32=use_tf32)
             self.reset()
@@ -176,18 +210,15 @@ class MossStreamingVocoder:
         return self._providers
 
     @property
-    def uses_gpu_ping_pong(self) -> bool:
-        """返回当前声码器是否启用了 GPU 常驻乒乓状态缓冲。"""
+    def uses_gpu_state_cache(self) -> bool:
+        """返回当前声码器是否启用了 GPU 常驻状态直通 ``IoBinding``。"""
         return self._cuda_session is not None
 
-    def _init_cuda_ping_pong(self, *, use_tf32: bool, static_graph_path: Path | None) -> None:
-        """在独立非阻塞 ``CudaStream`` 上初始化 GPU 常驻双槽状态缓冲与可复用 ``IoBinding``。"""
+    def _init_cuda_state_session(self, *, use_tf32: bool) -> None:
+        """在独立非阻塞 ``CudaStream`` 上初始化 CUDA 会话与单组初始显存状态槽。"""
         import onnxruntime as ort
 
         self._stream = CudaStream(self.device_id)
-        if static_graph_path is not None and static_graph_path.is_file():
-            self._try_init_static_graph_buckets(static_graph_path, use_tf32=use_tf32)
-
         cfg = OrtSessionConfig(
             backend="cuda",
             device_id=self.device_id,
@@ -209,41 +240,6 @@ class MossStreamingVocoder:
             self._init_gpu_bank[entry.spec.input_name] = ort.OrtValue.ortvalue_from_shape_and_type(
                 shape, dtype_cls, "cuda", self.device_id
             )
-
-    def _try_init_static_graph_buckets(self, static_graph_path: Path, *, use_tf32: bool) -> None:
-        """当存在无控制流静态图时，按 ``{1, 2, 4, 8}`` 分桶初始化 ``StatefulCudaGraphRunner``。"""
-        assert self._stream is not None
-        state_specs = [entry.spec for entry in self._state_entries]
-        base_cfg = OrtSessionConfig(
-            backend="cuda",
-            device_id=self.device_id,
-            enable_mem_pattern=True,
-            use_tf32=use_tf32,
-            enable_cuda_graph=True,
-            cuda_stream_ptr=self._stream.address,
-        )
-        for bucket in (1, 2, 4, 8):
-            try:
-                self._static_graph_runners[bucket] = StatefulCudaGraphRunner(
-                    static_graph_path,
-                    base_cfg,
-                    stream=self._stream,
-                    input_specs={
-                        "audio_codes": ((1, bucket, self.num_quantizers), np.int32),
-                        "audio_code_lengths": ((1,), np.int32),
-                    },
-                    output_specs={
-                        "audio": ((1, self.channels, bucket * self.downsample_rate), np.float32),
-                        "audio_lengths": ((1,), np.int32),
-                    },
-                    state_specs=state_specs,
-                )
-            except Exception:
-                # 静态图变体不可捕获时自动清空并回退到 GPU 常驻 Ping-Pong IO Binding，不中断启动。
-                for runner in self._static_graph_runners.values():
-                    runner.close()
-                self._static_graph_runners.clear()
-                return
 
     def _init_host_runner(self, *, intra_op_threads: int, use_tf32: bool) -> None:
         """初始化 CPU / DML / TensorRT 路径的缓存式 ``OrtGraphRunner``。"""
@@ -292,8 +288,6 @@ class MossStreamingVocoder:
         self._ensure_open()
         if self._warmed_up:
             return
-        for runner in self._static_graph_runners.values():
-            runner.warmup()
 
         # 依次预热首块（1 帧）与稳态块（如 4 帧），让 cuDNN 启发式算法缓存就绪。
         for frame_count in self._warmup_chunk_sizes:
@@ -339,8 +333,8 @@ class MossStreamingVocoder:
         if initial_state is None:
             for entry in self._state_entries:
                 dst_ptr = int(self._init_gpu_bank[entry.spec.input_name].data_ptr())
-                # int32 的 -1 在二进制补码下每个字节均为 0xFF，可用单次 GPU memset_async 零拷贝初始化。
-                fill_byte = 0xFF if entry.fill_value == -1 else 0
+                # 有符号整型（int8/16/32/64）的 -1 在补码下每字节均为 0xFF，按真实字节数零拷贝填充。
+                fill_byte = _resolve_memset_fill_byte(entry)
                 self._stream.memset_async(dst_ptr, fill_byte, entry.nbytes)
             self._stream.synchronize()
             self._gpu_states = dict(self._init_gpu_bank)
@@ -440,14 +434,10 @@ class MossStreamingVocoder:
         return {name: arr.copy() for name, arr in self._host_states.items()}
 
     def close(self) -> None:
-        """按严格逆序幂等释放绑定、静态图、会话、显存槽位与独立 ``CudaStream``。"""
+        """按严格逆序幂等释放 CUDA 状态引用、ONNX 会话与独立 ``CudaStream``。"""
         if self._closed:
             return
         self._closed = True
-
-        for runner in self._static_graph_runners.values():
-            runner.close()
-        self._static_graph_runners.clear()
 
         if self._stream is not None:
             try:

@@ -8,11 +8,12 @@ import json
 import os
 from pathlib import Path
 import sys
-from typing import Any, Mapping
+from typing import Any, Mapping, Sequence
 
 import numpy as np
 
 from ...backends.device import CpuTopology, default_llama_bin_root, detect_cpu_topology
+from ...stages.base import MountedAdapter
 from .spec import MossTTSNanoConfig
 
 SAMPLE_MODE_GREEDY = "greedy"
@@ -465,6 +466,47 @@ def resample_and_match_channels(
     return np.ascontiguousarray(resolved.reshape(1, target_channels, -1), dtype=np.float32)
 
 
+def select_stage_adapters(
+    mounts: Sequence[MountedAdapter],
+    *,
+    supported_stages: set[str],
+    supported_formats: set[str],
+    runner_label: str,
+) -> tuple[MountedAdapter, ...]:
+    """按阶段筛选当前执行器支持的非零 LoRA 挂载，若某阶段全部格式不匹配则显式抛错。
+
+    Args:
+        mounts: 传入的完整适配器挂载序列。
+        supported_stages: 当前执行器负责的阶段集合（如 ``{"global_lm", "local_lm"}``）。
+        supported_formats: 当前执行器支持的格式集合（如 ``{"gguf_lora"}``）。
+        runner_label: 报错信息中展示的执行器标识。
+
+    Returns:
+        过滤后匹配当前执行器支持阶段与格式的非零挂载元组。
+
+    Raises:
+        ValueError: 某负责阶段传入了非零缩放适配器，但无一匹配当前执行器支持格式时抛出。
+    """
+    active_by_stage: dict[str, list[MountedAdapter]] = {}
+    for mount in mounts:
+        if mount.stage_id not in supported_stages or round(float(mount.scale), 4) == 0.0:
+            continue
+        active_by_stage.setdefault(mount.stage_id, []).append(mount)
+
+    selected: list[MountedAdapter] = []
+    for stage_id, stage_mounts in active_by_stage.items():
+        matched = [m for m in stage_mounts if m.format in supported_formats]
+        if not matched:
+            actual_formats = sorted({m.format for m in stage_mounts})
+            expected_formats = sorted(supported_formats)
+            raise ValueError(
+                f"{runner_label} 阶段 {stage_id!r} 收到不兼容的 LoRA 格式 {actual_formats}，"
+                f"当前执行模式仅支持 {expected_formats}。"
+            )
+        selected.extend(matched)
+    return tuple(selected)
+
+
 __all__ = [
     "MANIFEST_CANDIDATE_RELATIVE_PATHS",
     "MossCpuThreadPartition",
@@ -482,4 +524,5 @@ __all__ = [
     "resolve_llama_bin_dir",
     "resolve_manifest_path",
     "resolve_moss_cpu_thread_partition",
+    "select_stage_adapters",
 ]

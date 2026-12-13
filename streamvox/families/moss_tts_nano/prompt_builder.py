@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import hashlib
 from pathlib import Path
+import threading
 from typing import Any
 
 import numpy as np
@@ -65,6 +66,7 @@ class MossAudioEncoder:
         self._sample_rate = int(self.codec_meta["codec_config"]["sample_rate"])
         self._channels = int(self.codec_meta["codec_config"]["channels"])
         self._num_quantizers = int(self.codec_meta["codec_config"]["num_quantizers"])
+        self._lock = threading.Lock()
         self._closed = False
 
     @property
@@ -113,18 +115,18 @@ class MossAudioEncoder:
         Raises:
             RuntimeError: 编码器未初始化或已关闭时抛出。
         """
-        if self._closed or self._runner is None:
-            raise RuntimeError("MOSS 参考音频编码器不可用或已关闭。")
-
         waveform = resample_and_match_channels(audio, int(sample_rate), self._sample_rate, self._channels)
         waveform_length = int(waveform.shape[-1])
-        outputs = self._runner.run(
-            {
-                "waveform": waveform,
-                "input_lengths": np.asarray([waveform_length], dtype=np.int32),
-            },
-            keep_outputs_on_device=False,
-        )
+        with self._lock:
+            if self._closed or self._runner is None:
+                raise RuntimeError("MOSS 参考音频编码器不可用或已关闭。")
+            outputs = self._runner.run(
+                {
+                    "waveform": waveform,
+                    "input_lengths": np.asarray([waveform_length], dtype=np.int32),
+                },
+                keep_outputs_on_device=False,
+            )
         audio_codes = np.asarray(outputs["audio_codes"], dtype=np.int32)
         code_length = int(np.asarray(outputs["audio_code_lengths"], dtype=np.int32).reshape(-1)[0])
         if code_length <= 0:
@@ -158,13 +160,14 @@ class MossAudioEncoder:
         return codes, waveform[0]
 
     def close(self) -> None:
-        """幂等释放 Codec 编码器持有的 ORT 会话。"""
-        if self._closed:
-            return
-        self._closed = True
-        if self._runner is not None:
-            self._runner.close()
-            self._runner = None
+        """幂等释放 Codec 编码器持有的 ORT 会话（与编码调用互斥）。"""
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            if self._runner is not None:
+                self._runner.close()
+                self._runner = None
 
 
 def _compute_prefix_fingerprint(mode: str, prefix_rows: np.ndarray) -> str:

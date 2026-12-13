@@ -338,10 +338,20 @@ class MossTTSNanoRuntime:
 
         Args:
             mounts: 待预热的适配器挂载序列。
+
+        Raises:
+            RuntimeError: 运行时已关闭，或存在活动流式请求时抛出（防止预热触发 LRU 淘汰释放活动句柄）。
         """
         self._ensure_open()
-        assert self.runner is not None
-        self.runner.preload_adapters(mounts)
+        # 预热可能触发适配器池 LRU 淘汰并释放活动上下文正在引用的原生句柄，必须与流式合成互斥。
+        if not self._request_lock.acquire(blocking=False):
+            raise RuntimeError("MOSS-TTS-Nano 存在活动流式请求，禁止中途预热 LoRA。")
+        try:
+            self._ensure_open()
+            assert self.runner is not None
+            self.runner.preload_adapters(mounts)
+        finally:
+            self._request_lock.release()
 
     def evict_adapter(self, voice_id: str) -> None:
         """从运行时适配器池中驱逐指定音色关联的 LoRA 句柄。

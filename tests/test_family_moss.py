@@ -642,6 +642,24 @@ def test_gguf_runner_prefix_cache_lora_isolation_and_shutdown(tmp_path: Path) ->
     assert len(global_model.contexts[0].active_adapters) == 1
     assert len(local_model.contexts[0].active_adapters) == 1
 
+    # 回归：GGUF 路径收到不兼容的 ONNX LoRA 格式必须显式报 ValueError（严禁静默回退底模）。
+    onnx_only = (
+        MountedAdapter(
+            adapter_id="wrong:global_lm",
+            stage_id="global_lm",
+            format="onnx_adapter",
+            path=tmp_path / "wrong.onnx_adapter",
+            sha256="c" * 64,
+            scale=0.8,
+        ),
+    )
+    with pytest.raises(ValueError, match="不兼容的 LoRA 格式"):
+        runner.mount_adapters(onnx_only)
+
+    # 双格式并存时应正常挑选匹配的 gguf_lora。
+    runner.mount_adapters((mounts[0], onnx_only[0]))
+    assert runner.active_adapter_ids == ("alice:global_lm",)
+
     # 驱逐音色适配器后句柄被释放且上下文清空绑定。
     runner.evict_adapter("alice")
     assert runner.active_adapter_ids == ()
@@ -763,9 +781,99 @@ def test_onnx_runner_o1_mask_kv_cache_and_fixed_slot_lora(tmp_path: Path) -> Non
     assert seen_mask_snapshots[1][0, 0, 2] == 1 and seen_mask_snapshots[1][0, 3, 8] == 1
     assert seen_mask_snapshots[2][0, 0, 3] == 1 and seen_mask_snapshots[2][0, 3, 9] == 1
 
-    # 驱逐后自动将 Fixed-Slot scale 复位为 0.0。
+    # 回归：存量 ONNX 缺少 local_greedy 图时，do_sample=False 必须显式报 RuntimeError，严禁静默走随机采样。
+    greedy_opts = MossGenerationOptions(
+        max_new_frames=5,
+        do_sample=False,
+        text_temperature=1.0,
+        audio_temperature=0.8,
+        audio_top_p=0.95,
+        audio_top_k=8,
+        audio_repetition_penalty=1.2,
+        seed=99,
+    )
+    assert onnx_runner.can_use_local_fixed_sampled_frame(greedy_opts) is False
+    with pytest.raises(RuntimeError, match="local_greedy_frame"):
+        list(onnx_runner.generate_frames(req, options=greedy_opts))
+
+    # 回归：ONNX 路径收到纯 gguf_lora 必须显式报 ValueError；同阶段双格式并存时应正常挑选匹配格式。
+    gguf_only = MountedAdapter(
+        adapter_id="wrong:global_lm",
+        stage_id="global_lm",
+        format="gguf_lora",
+        path=tmp_path / "wrong.lora.gguf",
+        sha256="d" * 64,
+        scale=1.0,
+    )
+    with pytest.raises(ValueError, match="不兼容的 LoRA 格式"):
+        onnx_runner.mount_adapters((gguf_only,))
+    onnx_runner.mount_adapters((gguf_only, slot_mount))
+    assert onnx_runner.active_adapter_ids == ("bob:global_lm",)
+
+    # 回归：驱逐仅预热/非活跃音色时必须释放其槽位缓存与 ORT 句柄，同时保留仍被其他音色复用的共享 sha256 槽位。
+    shared_mount = MountedAdapter(
+        adapter_id="carol:global_lm",
+        stage_id="global_lm",
+        format="onnx_fixed_slot",
+        path=slot_file,
+        sha256=slot_mount.sha256,
+        scale=0.5,
+    )
+    extra_slot_file = tmp_path / "dave.slot.safetensors"
+    save_safetensors(
+        extra_slot_file,
+        {
+            "lora_a": np.ones((2, 8), dtype=np.float32),
+            "lora_b": np.ones((8, 2), dtype=np.float32),
+        },
+    )
+    dave_mount = MountedAdapter(
+        adapter_id="dave:global_lm",
+        stage_id="global_lm",
+        format="onnx_fixed_slot",
+        path=extra_slot_file,
+        sha256=hashlib.sha256(extra_slot_file.read_bytes()).hexdigest(),
+        scale=0.6,
+    )
+
+    class _FakeOrtLoraMgr:
+        def __init__(self) -> None:
+            self.loaded: dict[object, Path] = {}
+
+        def load_ort_adapter(self, key: object, path: Path) -> object:
+            self.loaded[key] = path
+            return object()
+
+        def clear(self) -> None:
+            self.loaded.clear()
+
+    fake_ort_mgr = _FakeOrtLoraMgr()
+    onnx_runner._lora_manager = fake_ort_mgr  # type: ignore[assignment]
+    ort_file = tmp_path / "dave.onnx_adapter"
+    ort_file.write_bytes(b"FAKE-ORT-ADAPTER")
+    dave_ort_mount = MountedAdapter(
+        adapter_id="dave:local_lm",
+        stage_id="local_lm",
+        format="onnx_adapter",
+        path=ort_file,
+        sha256=hashlib.sha256(b"FAKE-ORT-ADAPTER").hexdigest(),
+        scale=1.0,
+    )
+
+    onnx_runner.preload_adapters((shared_mount, dave_mount, dave_ort_mount))
+    assert ("global_lm", dave_mount.sha256) in onnx_runner._fixed_slot_cache
+    assert len(fake_ort_mgr.loaded) == 1
+    # dave 从未挂载激活，驱逐后必须从 _fixed_slot_cache 与 _lora_manager 彻底移除。
+    onnx_runner.evict_adapter("dave")
+    assert ("global_lm", dave_mount.sha256) not in onnx_runner._fixed_slot_cache
+    assert len(fake_ort_mgr.loaded) == 0
+
+    # 驱逐 bob 时，因 carol 仍引用相同 (global_lm, sha256) 槽位，缓存必须保留；再驱逐 carol 后才释放。
     onnx_runner.evict_adapter("bob")
     assert np.allclose(slot_runner.updates[-1]["lora_scale"], [0.0])
+    assert ("global_lm", slot_mount.sha256) in onnx_runner._fixed_slot_cache
+    onnx_runner.evict_adapter("carol")
+    assert ("global_lm", slot_mount.sha256) not in onnx_runner._fixed_slot_cache
 
     onnx_runner.close()
     assert slot_runner.closed is True
@@ -1153,6 +1261,8 @@ def test_runtime_multi_segment_telemetry_and_shutdown_idempotency(tmp_path: Path
     )
     with pytest.raises(RuntimeError, match="禁止中途切换 LoRA"):
         runtime.mount_adapters([intruder])
+    with pytest.raises(RuntimeError, match="禁止中途预热 LoRA"):
+        runtime.preload_adapters([intruder])
     with pytest.raises(RuntimeError, match="禁止中途驱逐 LoRA"):
         runtime.evict_adapter("speakerB")
     assert gguf_runner.active_adapter_ids == mounts_before
@@ -1188,3 +1298,127 @@ def test_runtime_multi_segment_telemetry_and_shutdown_idempotency(tmp_path: Path
                 min_length=2,
             )
         )
+
+
+def test_vocoder_metadata_dtype_nbytes_and_encoder_thread_safety(tmp_path: Path) -> None:
+    """验证声码器真实 dtype/nbytes 解析、0xFF 仅限有符号整型校验，以及编码器锁保护。"""
+    import inspect
+    import threading
+    import time
+
+    from streamvox.families.moss_tts_nano.vocoder import _parse_codec_state_entries, _resolve_memset_fill_byte
+
+    # 1. 确认已移除未调度的 static_graph_path 僵尸参数。
+    assert "static_graph_path" not in inspect.signature(MossStreamingVocoder.__init__).parameters
+
+    # 2. 元数据声明 int64 位置缓存与 float16 KV 缓存时，nbytes 必须严格按真实 itemsize 计算。
+    meta_int64 = {
+        "streaming_decode": {
+            "transformer_offsets": [
+                {
+                    "input_name": "transformer_offset_0",
+                    "output_name": "transformer_offset_out_0",
+                    "shape": [1],
+                    "dtype": "int64",
+                }
+            ],
+            "attention_caches": [
+                {
+                    "offset_input_name": "attn_offset_0",
+                    "offset_output_name": "attn_offset_out_0",
+                    "cached_keys_input_name": "attn_cached_keys_0",
+                    "cached_keys_output_name": "attn_cached_keys_out_0",
+                    "cached_values_input_name": "attn_cached_values_0",
+                    "cached_values_output_name": "attn_cached_values_out_0",
+                    "cached_positions_input_name": "attn_cached_positions_0",
+                    "cached_positions_output_name": "attn_cached_positions_out_0",
+                    "offset_shape": [1],
+                    "offset_dtype": "int64",
+                    "cache_shape": [1, 2, 8, 4],
+                    "cache_dtype": "float16",
+                    "positions_shape": [1, 8],
+                    "positions_dtype": "int64",
+                }
+            ],
+        }
+    }
+    entries = {entry.spec.input_name: entry for entry in _parse_codec_state_entries(meta_int64)}
+    assert entries["transformer_offset_0"].spec.dtype == np.dtype(np.int64)
+    assert entries["transformer_offset_0"].nbytes == 8
+    assert entries["attn_offset_0"].spec.dtype == np.dtype(np.int64)
+    assert entries["attn_offset_0"].nbytes == 8
+    assert entries["attn_cached_keys_0"].spec.dtype == np.dtype(np.float16)
+    assert entries["attn_cached_keys_0"].nbytes == 1 * 2 * 8 * 4 * 2
+    pos_entry = entries["attn_cached_positions_0"]
+    assert pos_entry.spec.dtype == np.dtype(np.int64)
+    assert pos_entry.nbytes == 8 * 8
+    assert pos_entry.fill_value == -1
+    assert _resolve_memset_fill_byte(pos_entry) == 0xFF
+    assert _resolve_memset_fill_byte(entries["attn_cached_keys_0"]) == 0
+
+    # 无符号整型与浮点状态绝不允许执行 0xFF(-1) 显存填充。
+    for bad_dtype in ("uint32", "float32"):
+        bad_meta = {
+            "streaming_decode": {
+                "transformer_offsets": [],
+                "attention_caches": [
+                    {
+                        "offset_input_name": "o",
+                        "offset_output_name": "oo",
+                        "cached_keys_input_name": "k",
+                        "cached_keys_output_name": "ko",
+                        "cached_values_input_name": "v",
+                        "cached_values_output_name": "vo",
+                        "cached_positions_input_name": "p",
+                        "cached_positions_output_name": "po",
+                        "offset_shape": [1],
+                        "cache_shape": [1, 1, 2, 2],
+                        "positions_shape": [1, 2],
+                        "positions_dtype": bad_dtype,
+                    }
+                ],
+            }
+        }
+        bad_pos = [e for e in _parse_codec_state_entries(bad_meta) if e.spec.input_name == "p"][0]
+        with pytest.raises(TypeError, match="仅支持对有符号整型"):
+            _resolve_memset_fill_byte(bad_pos)
+
+    # 3. 验证 MossAudioEncoder 串行化并发编码调用，且 close() 后阻止后续编码。
+    bundle = _make_fake_bundle(tmp_path, n_vq=4, vocab_size=32, hidden=8)
+    in_flight = {"active": 0, "max_active": 0}
+
+    def _slow_encode(feeds, _opts):
+        _ = feeds
+        in_flight["active"] += 1
+        in_flight["max_active"] = max(in_flight["max_active"], in_flight["active"])
+        time.sleep(0.03)
+        in_flight["active"] -= 1
+        return {
+            "audio_codes": np.zeros((1, 2, 4), dtype=np.int32),
+            "audio_code_lengths": np.array([2], dtype=np.int32),
+        }
+
+    encoder = MossAudioEncoder(
+        bundle=bundle,
+        codec_encode_runner=FakeOrtRunner(_slow_encode),  # type: ignore[arg-type]
+        sp_model=FakeTokenizer(),
+    )
+    wave = np.zeros((4800,), dtype=np.float32)
+    results: list[tuple[int, int]] = []
+
+    def _worker() -> None:
+        codes = encoder.encode_reference_audio_array(wave, 48000)
+        results.append(codes.shape)
+
+    t1 = threading.Thread(target=_worker)
+    t2 = threading.Thread(target=_worker)
+    t1.start()
+    t2.start()
+    t1.join()
+    t2.join()
+    assert results == [(2, 4), (2, 4)]
+    assert in_flight["max_active"] == 1
+
+    encoder.close()
+    with pytest.raises(RuntimeError, match="已关闭"):
+        encoder.encode_reference_audio_array(wave, 48000)
