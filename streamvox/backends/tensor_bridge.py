@@ -11,7 +11,7 @@ from typing import Literal, Protocol
 
 import numpy as np
 
-from .cuda import CudaStream
+from .cuda import CudaStream, PinnedBuffer
 
 
 _ORT_TYPE_TO_DTYPE: dict[str, np.dtype] = {
@@ -134,9 +134,9 @@ class DeviceBufferView:
         return self._copy_cuda_to_host(stream)
 
     def _copy_cuda_to_host(self, stream: CudaStream) -> np.ndarray:
-        """通过指定流的锁页主机缓冲异步拉取设备张量。"""
+        """通过一次性锁页主机缓冲异步拉取设备张量，不向持久流注册残留引用。"""
         stream.activate()
-        pinned = stream.allocate_host(self.shape, self.dtype)
+        pinned = PinnedBuffer(self.shape, self.dtype, runtime=stream.runtime)
         try:
             stream.copy_d2h_async(pinned.data_ptr, self.data_ptr, self.nbytes)
             stream.synchronize()

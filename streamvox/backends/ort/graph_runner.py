@@ -89,9 +89,13 @@ class OrtGraphRunner:
             return dict(zip(self.output_names, outputs, strict=True))
 
         binding = self.session.io_binding()  # type: ignore[attr-defined]
+        # 保活非连续视图转换出的临时连续主机数组，防止 run_with_iobinding 期间被回收成悬垂指针。
+        kept_cpu_arrays: list[np.ndarray] = []
         for name, value in feeds.items():
             if isinstance(value, np.ndarray):
-                binding.bind_cpu_input(name, np.ascontiguousarray(value))
+                contiguous = np.ascontiguousarray(value)
+                kept_cpu_arrays.append(contiguous)
+                binding.bind_cpu_input(name, contiguous)
             else:
                 binding.bind_ortvalue_input(name, value)
 
@@ -105,6 +109,7 @@ class OrtGraphRunner:
         else:
             self.session.run_with_iobinding(binding, run_options)  # type: ignore[attr-defined]
         binding.synchronize_outputs()
+        kept_cpu_arrays.clear()
         values = binding.get_outputs() if keep_outputs_on_device else binding.copy_outputs_to_cpu()
         return dict(zip(self.output_names, values, strict=True))
 

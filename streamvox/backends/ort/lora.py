@@ -152,9 +152,11 @@ class OrtLoraManager:
 
         payload: dict[str, np.ndarray | int] = {}
         disable = slot_tensors is None or float(scale) == 0.0
+        has_scale_slot = False
         for name, (shape, dtype) in slot_specs.items():
             is_scale_slot = name == "scale" or name.endswith("_scale") or name.endswith(".scale")
             if is_scale_slot:
+                has_scale_slot = True
                 fill_value = 0.0 if disable else float(scale)
                 payload[name] = np.full(shape, fill_value, dtype=dtype)
                 continue
@@ -165,6 +167,9 @@ class OrtLoraManager:
             if name not in slot_tensors:
                 raise KeyError(f"slot_tensors 缺少必需的 Fixed-Slot 张量：{name!r}")
             payload[name] = _pad_to_slot_shape(slot_tensors[name], shape, dtype)
+
+        if not disable and not has_scale_slot and abs(float(scale) - 1.0) > 1e-6:
+            raise ValueError(f"Fixed-Slot 图未声明 scale 槽位，无法静默忽略非 1.0 缩放系数 scale={scale}。")
 
         runner.update_fixed_slot_buffers(payload)
 

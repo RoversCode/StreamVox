@@ -29,12 +29,14 @@ class CudaRuntime:
 
     def __init__(self, library: ctypes.CDLL | None = None) -> None:
         if library is None:
-            initialize_nvidia_runtime(consumer="onnx_cuda", required=True)
+            # CudaRuntime 仅需加载 cudart64_12/libcudart.so.12，走 consumer="llama"
+            # 既满足依赖隔离红线，也同时兼容 llama-cuda 与完整 onnx_cuda 环境。
+            initialize_nvidia_runtime(consumer="llama", required=True)
             filename = "cudart64_12.dll" if os.name == "nt" else "libcudart.so.12"
             path = next(
                 (
                     directory / filename
-                    for directory in nvidia_library_directories(consumer="onnx_cuda")
+                    for directory in nvidia_library_directories(consumer="llama")
                     if (directory / filename).is_file()
                 ),
                 None,
@@ -380,6 +382,11 @@ class CudaStream:
     def address(self) -> int:
         """返回供 ONNX Runtime ``user_compute_stream`` 使用的整数流句柄地址。"""
         return self._address
+
+    @property
+    def runtime(self) -> CudaRuntime:
+        """返回本流绑定的只读 ``CudaRuntime`` 实例。"""
+        return self._runtime
 
     def _require_open(self) -> None:
         """确认流处于打开状态。"""

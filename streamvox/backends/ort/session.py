@@ -119,10 +119,10 @@ class OrtSessionFactory:
             return ["CPUExecutionProvider"]
 
         if config.backend == "dml":
-            providers: list[object] = [("DmlExecutionProvider", {"device_id": int(config.device_id)})]
-            if not config.disable_cpu_fallback:
-                providers.append("CPUExecutionProvider")
-            return providers
+            return [
+                ("DmlExecutionProvider", {"device_id": int(config.device_id)}),
+                "CPUExecutionProvider",
+            ]
 
         cuda_options: dict[str, object] = {
             "device_id": int(config.device_id),
@@ -143,9 +143,12 @@ class OrtSessionFactory:
                 ("CUDAExecutionProvider", cuda_options),
             ]
 
-        if config.disable_cpu_fallback or config.enable_cuda_graph:
+        if config.enable_cuda_graph:
+            # CUDA Graph 要求整图完全驻留 GPU（禁止 Shape/Range 等单节点落在 CPU EP 破坏图捕获）。
             options.add_session_config_entry("session.disable_cpu_ep_fallback", "1")  # type: ignore[attr-defined]
             return [("CUDAExecutionProvider", cuda_options)]
+        # 普通 CUDA 会话允许 Shape/ConstantOfShape 等辅助算子分区到 CPU EP，
+        # 整会话级防回退由 verify_session_provider()（主后端匹配 + disable_fallback）严格保障。
         return [("CUDAExecutionProvider", cuda_options), "CPUExecutionProvider"]
 
     @staticmethod

@@ -947,3 +947,147 @@ def test_device_buffer_view_and_native_core_graceful_fallback(tmp_path: Path) ->
     np.testing.assert_array_equal(ort_view.to_numpy(), arr)
 
     assert load_native_core(tmp_path) is None
+
+
+def test_ort_build_providers_only_disables_cpu_ep_fallback_for_cuda_graph() -> None:
+    """普通 CUDA 会话不得设 disable_cpu_ep_fallback 以允许 Shape 等算子分区；仅 CUDA Graph 启用该标志。"""
+    opts_plain = Mock()
+    providers_plain = OrtSessionFactory._build_providers(
+        OrtSessionConfig(backend="cuda", device_id=0, enable_cuda_graph=False, disable_cpu_fallback=True),
+        opts_plain,
+    )
+    opts_plain.add_session_config_entry.assert_not_called()
+    assert providers_plain[0][0] == "CUDAExecutionProvider"  # type: ignore[index]
+    assert providers_plain[1] == "CPUExecutionProvider"
+
+    opts_graph = Mock()
+    providers_graph = OrtSessionFactory._build_providers(
+        OrtSessionConfig(backend="cuda", device_id=0, enable_cuda_graph=True, cuda_stream_ptr=1234),
+        opts_graph,
+    )
+    opts_graph.add_session_config_entry.assert_called_once_with("session.disable_cpu_ep_fallback", "1")
+    assert len(providers_graph) == 1
+    assert providers_graph[0][0] == "CUDAExecutionProvider"  # type: ignore[index]
+
+
+def test_cuda_runtime_uses_llama_consumer_scope(tmp_path: Path) -> None:
+    """CudaRuntime 仅需 cudart64_12，必须使用 consumer='llama' 兼容仅装 llama-cuda 的环境。"""
+    filename = "cudart64_12.dll" if os.name == "nt" else "libcudart.so.12"
+    (tmp_path / filename).write_bytes(b"fake")
+    fake_lib = Mock()
+    with patch("streamvox.backends.cuda.initialize_nvidia_runtime") as init_nv, patch(
+        "streamvox.backends.cuda.nvidia_library_directories", return_value=(tmp_path,)
+    ) as list_dirs, patch.object(ct, "WinDLL" if os.name == "nt" else "CDLL", return_value=fake_lib):
+        CudaRuntime()
+    init_nv.assert_called_once_with(consumer="llama", required=True)
+    list_dirs.assert_called_once_with(consumer="llama")
+
+
+def test_device_buffer_view_cuda_to_numpy_does_not_leak_stream_buffers() -> None:
+    """连续调用 CUDA DeviceBufferView.to_numpy(stream) 不得向 stream._buffers 永久积累锁页缓冲。"""
+    freed: list[int] = []
+    backing_arrays: list[np.ndarray] = []
+
+    class FakeAllocRuntime:
+        def set_device(self, _dev: int) -> None:
+            pass
+
+        def stream_create_non_blocking(self, _dev: int) -> int:
+            return 55
+
+        def stream_synchronize(self, _dev: int, _ptr: int) -> None:
+            pass
+
+        def stream_destroy(self, _dev: int, _ptr: int) -> None:
+            pass
+
+        def host_alloc(self, nbytes: int) -> int:
+            buf = np.zeros(nbytes, dtype=np.uint8)
+            backing_arrays.append(buf)
+            return int(buf.ctypes.data)
+
+        def free_host(self, ptr: int) -> None:
+            freed.append(ptr)
+
+        def memcpy_async(self, dst: int, _src: int, nbytes: int, _kind: int, _st: int) -> None:
+            ct.memset(dst, 0, nbytes)
+
+    rt = FakeAllocRuntime()
+    stream = CudaStream(0, runtime=rt)  # type: ignore[arg-type]
+    view = DeviceBufferView(data_ptr=0x1000, shape=(2, 2), dtype=np.dtype(np.float32), device="cuda", device_id=0)
+    try:
+        for _ in range(5):
+            out = view.to_numpy(stream)
+            assert out.shape == (2, 2)
+        assert len(stream._buffers) == 0
+        assert len(freed) == 5
+    finally:
+        stream.close()
+
+
+def test_ort_graph_runner_keeps_non_contiguous_cpu_input_alive_until_sync() -> None:
+    """OrtGraphRunner.run() 在 CUDA IO Binding 期间必须保活非连续视图转出的临时连续数组。"""
+    import gc
+    import weakref
+
+    bound_refs: list[weakref.ReferenceType[np.ndarray]] = []
+    alive_during_run: list[bool] = []
+
+    class FakeBinding:
+        def bind_cpu_input(self, _name: str, arr: np.ndarray) -> None:
+            bound_refs.append(weakref.ref(arr))
+
+        def bind_output(self, _name: str, _dev: str, _dev_id: int) -> None:
+            pass
+
+        def synchronize_outputs(self) -> None:
+            gc.collect()
+            alive_during_run.append(bound_refs[0]() is not None)
+
+        def copy_outputs_to_cpu(self) -> list[np.ndarray]:
+            return [np.ones((2, 2), dtype=np.float32)]
+
+    class FakeSession:
+        def io_binding(self) -> FakeBinding:
+            return FakeBinding()
+
+        def run_with_iobinding(self, _binding: FakeBinding) -> None:
+            gc.collect()
+            alive_during_run.append(bound_refs[0]() is not None)
+
+    runner = OrtGraphRunner.__new__(OrtGraphRunner)
+    runner.backend = "cuda"
+    runner.device_id = 0
+    runner.output_names = ("y",)
+    runner.session = FakeSession()
+    runner._closed = False
+
+    non_contig = np.arange(16, dtype=np.float32).reshape(4, 4)[:, ::2]
+    assert not non_contig.flags["C_CONTIGUOUS"]
+    res = runner.run({"x": non_contig})
+    assert alive_during_run == [True, True]
+    assert res["y"].shape == (2, 2)  # type: ignore[attr-defined]
+
+
+def test_llama_import_seq_state_zero_vs_partial_and_fixed_slot_missing_scale_guard() -> None:
+    """import_seq_state 在原生返回 0 时平滑返回 0、部分恢复抛异常；无 scale 槽位拒绝静默忽略非 1.0 缩放。"""
+    ctx = LlamaContext.__new__(LlamaContext)
+    ctx._lock = RLock()
+    ctx._closed = False
+    ctx.handle = 999
+    ctx._api = SimpleNamespace(llama_state_seq_set_data=Mock(side_effect=[0, 5]))  # type: ignore[assignment]
+
+    assert ctx.import_seq_state(0, bytearray(16)) == 0
+    with pytest.raises(RuntimeError, match="恢复字节不匹配"):
+        ctx.import_seq_state(0, bytearray(16))
+
+    # Fixed-Slot 无 scale 槽位时：scale=1.0 允许，scale=0.5 必须显式报错。
+    fake_runner = SimpleNamespace(
+        fixed_slot_specs={"lora_a": ((4, 8), np.dtype(np.float32))},
+        update_fixed_slot_buffers=Mock(),
+    )
+    mgr = OrtLoraManager(mode=OrtLoraMode.FIXED_SLOT)
+    mgr.apply_fixed_slots(fake_runner, {"lora_a": np.ones((2, 8), dtype=np.float32)}, scale=1.0)  # type: ignore[arg-type]
+    fake_runner.update_fixed_slot_buffers.assert_called_once()
+    with pytest.raises(ValueError, match="未声明 scale 槽位"):
+        mgr.apply_fixed_slots(fake_runner, {"lora_a": np.ones((2, 8), dtype=np.float32)}, scale=0.5)  # type: ignore[arg-type]

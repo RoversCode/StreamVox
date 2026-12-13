@@ -805,6 +805,9 @@ class LlamaContext:
                 raw_bytes = bytes(view)
                 ptr = ct.cast(ct.c_char_p(raw_bytes), ct.c_void_p)
             restored = int(self._api.llama_state_seq_set_data(self.handle, ptr, size, int(seq_id)))
+            if restored == 0:
+                # 快照损坏或与当前上下文规格不兼容时返回 0，交由上层 PrefixKVCache 驱逐并回退重算。
+                return 0
             if restored != size:
                 raise RuntimeError(f"llama_state_seq_set_data 恢复字节不匹配：实际 {restored}，预期 {size}。")
             return restored
