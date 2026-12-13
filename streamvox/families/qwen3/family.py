@@ -201,8 +201,6 @@ class Qwen3TTSCloneFamily:
             raise TypeError("prompt_text 必须为字符串或 None。")
         if isinstance(sample_rate, bool) or not isinstance(sample_rate, int):
             raise TypeError("sample_rate 必须为整数。")
-        if runtime.codec_encoder is None or runtime.speaker_encoder is None:
-            raise RuntimeError("Qwen3 create_voice 需要同时加载 CodecEncoder 与 SpeakerEncoder。")
 
         wav = load_and_resample_audio(
             audio_path=audio_path,
@@ -210,9 +208,8 @@ class Qwen3TTSCloneFamily:
             sample_rate=sample_rate if audio_data is not None else None,
             target_sample_rate=runtime.sample_rate,
         )
-        prompt_codes = runtime.codec_encoder.encode(wav)
-        speaker_embedding = runtime.speaker_encoder.encode(wav)
-        decoder_state = runtime.prewarm_vocoder_state(prompt_codes)
+        # 在运行时非阻塞独占锁内原子执行双编码器与声码器预热，彻底避免与活动流或 shutdown() 竞态。
+        prompt_codes, speaker_embedding, decoder_state = runtime.extract_voice_features(wav)
 
         prompt_arrays: dict[str, np.ndarray] = {
             "speaker_embedding": np.ascontiguousarray(speaker_embedding, dtype=np.float32),

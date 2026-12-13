@@ -158,6 +158,7 @@ class Qwen3Assets:
         self.emb_tables_1024: tuple[np.ndarray, ...] = ()
         self._load_codec_tables(emb_dir)
         self.predictor_dim: int = int(self.emb_tables_1024[0].shape[1])
+        self._closed = False
 
     def _load_projection(self, emb_dir: Path) -> None:
         """按需加载 1.7B 的 2048 -> 1024 投影权重并预转置为连续布局。"""
@@ -262,6 +263,27 @@ class Qwen3Assets:
         for q_idx, table in enumerate(self.emb_tables):
             summed += table[arr[:, q_idx]]
         return summed
+
+    def close(self) -> None:
+        """幂等释放所有只读 ``np.memmap`` 底层文件映射，避免 Windows 下卸载模型目录触发 ``WinError 32``。"""
+        if self._closed:
+            return
+        self._closed = True
+        candidates = (self.text_table, *self.emb_tables, *self.emb_tables_1024)
+        closed_ids: set[int] = set()
+        for arr in candidates:
+            mmap_handle = getattr(arr, "_mmap", None)
+            if mmap_handle is None or id(mmap_handle) in closed_ids:
+                continue
+            closed_ids.add(id(mmap_handle))
+            try:
+                mmap_handle.close()
+            except Exception:
+                pass
+        self.emb_tables = ()
+        self.emb_tables_1024 = ()
+        self._proj_weight_t = None
+        self._proj_bias = None
 
 
 class Qwen3CodecEncoder:

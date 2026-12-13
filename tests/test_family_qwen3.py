@@ -748,7 +748,9 @@ def test_runtime_stream_lora_soft_embedding_eviction_and_shutdown_order(
     import threading
 
     runtime._request_lock = threading.Lock()
+    runtime._active_token_lock = threading.Lock()
     runtime._active_cancel_token = None
+    runtime._active_request_cancel = None
     runtime._active_mounts = ()
     runtime._loaded_talker_keys = set()
     runtime._loaded_predictor_keys = set()
@@ -910,7 +912,9 @@ def test_create_voice_and_voice_bundle_roundtrip_and_early_close(
     import threading
 
     runtime._request_lock = threading.Lock()
+    runtime._active_token_lock = threading.Lock()
     runtime._active_cancel_token = None
+    runtime._active_request_cancel = None
     runtime._active_mounts = ()
     runtime._loaded_talker_keys = set()
     runtime._loaded_predictor_keys = set()
@@ -1065,5 +1069,246 @@ def test_vocoder_cuda_sync_failure_poisons_and_blocks_reuse(
     # 毒化态 close() 不应再次调用失败流的 synchronize()。
     vocoder.close()
     assert boom_stream.sync_calls == 1
+
+    # 验证 snapshot_state() 同步失败同样置 _failed=True 并阻断复用。
+    vocoder2 = Qwen3Vocoder(tmp_path / "decoder.onnx", OrtSessionConfig(backend="cuda"), chunk_size=4)
+    boom2 = _BoomStream()
+    vocoder2._cuda_stream = boom2  # type: ignore[assignment]
+    with pytest.raises(RuntimeError, match="boom"):
+        vocoder2.snapshot_state()
+    assert vocoder2._failed is True
+    with pytest.raises(RuntimeError, match="故障"):
+        vocoder2.reset(None)
+    vocoder2.close()
+    assert boom2.sync_calls == 1
+
+
+def test_review_regressions_multiseg_cancel_create_voice_lock_adapter_validation_and_split_only_bundle(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """回归覆盖 #83 全部审查项：多段取消不续跑、关后拒调、create_voice 持锁防竞态、非法适配器拒降级与 split_heads 独占目录启动。"""
+    import json
+    import threading
+    from streamvox.backends.ort.session import OrtSessionConfig
+
+    core_06 = _create_fake_qwen3_core_dir(tmp_path, hidden_dim=16)
+    assets = Qwen3Assets(core_06)
+    fake_runner = _FakeVocoderRunner(backend="cpu", float_dtype=np.dtype(np.float32))
+    monkeypatch.setattr("streamvox.families.qwen3.vocoder.OrtGraphRunner", lambda *a, **kw: fake_runner)
+
+    vocoder = Qwen3Vocoder(tmp_path / "decoder.onnx", OrtSessionConfig(backend="cpu"), chunk_size=2)
+    pipeline = UnifiedStreamingPipeline(vocoder, max_inflight_chunks=2)
+    talker_model = _FakeLlamaModel(n_embd=16, vocab_size=3072)
+    pred_model = _FakeLlamaModel(n_embd=16, vocab_size=15 * CODEBOOK_VOCAB_SIZE)
+
+    encode_calls = {"codec": 0, "speaker": 0}
+
+    class _CountingCodecEnc:
+        def encode(self, _wav: np.ndarray) -> np.ndarray:
+            encode_calls["codec"] += 1
+            return np.zeros((4, NUM_CODEBOOKS), dtype=np.int64)
+
+        def close(self) -> None:
+            pass
+
+    class _CountingSpkEnc:
+        def encode(self, _wav: np.ndarray) -> np.ndarray:
+            encode_calls["speaker"] += 1
+            return np.full((16,), 0.2, dtype=np.float32)
+
+        def close(self) -> None:
+            pass
+
+    runtime = Qwen3Runtime.__new__(Qwen3Runtime)
+    runtime.model_dir = tmp_path
+    runtime.model_spec = QWEN3_CLONE_06B_SPEC
+    runtime.model_name = QWEN3_CLONE_06B_SPEC.model_name
+    runtime.execution_plan = build_execution_plan("cpu", families=("llama", "onnx"), precision=PrecisionPolicy.LOSSLESS)
+    runtime.precision = PrecisionPolicy.LOSSLESS
+    runtime.text_preprocess_config = Qwen3TTSClone06BFamily().get_text_preprocess_config()
+    runtime.config = load_qwen3_config(QWEN3_CLONE_06B_SPEC)
+    runtime.config.chunk_size = 2
+    runtime.sample_rate = 24000
+    runtime._closed = False
+    runtime._init_warmed = True
+    runtime._request_lock = threading.Lock()
+    runtime._active_token_lock = threading.Lock()
+    runtime._active_cancel_token = None
+    runtime._active_request_cancel = None
+    runtime._active_mounts = ()
+    runtime._loaded_talker_keys = set()
+    runtime._loaded_predictor_keys = set()
+    runtime.gpu_ops = GpuLinearOps(backend="cpu")
+    runtime.tokenizer = _StubTokenizer()  # type: ignore[assignment]
+    runtime.assets = assets
+    runtime.prompt_builder = Qwen3PromptBuilder(runtime.tokenizer, assets)
+    runtime.codec_encoder = _CountingCodecEnc()  # type: ignore[assignment]
+    runtime.speaker_encoder = _CountingSpkEnc()  # type: ignore[assignment]
+    runtime.talker_model = talker_model  # type: ignore[assignment]
+    runtime.predictor_model = pred_model  # type: ignore[assignment]
+    runtime.talker_adapter_pool = _FakeAdapterPool()  # type: ignore[assignment]
+    runtime.predictor_adapter_pool = _FakeAdapterPool()  # type: ignore[assignment]
+    runtime.talker = Qwen3Talker(
+        model_id=runtime.model_name,
+        model=talker_model,  # type: ignore[arg-type]
+        assets=assets,
+        context_config=LlamaContextConfig(n_ctx=128, n_batch=64, n_ubatch=64, embeddings=True),
+    )
+    runtime.predictor = Qwen3CodePredictor(
+        model=pred_model,  # type: ignore[arg-type]
+        assets=assets,
+        context_config=LlamaContextConfig(n_ctx=64, n_batch=2, n_ubatch=2, embeddings=False),
+    )
+    runtime._cuda_stream = None
+    runtime.vocoder = vocoder
+    runtime.pipeline = pipeline
+    runtime.backend_status = BackendStatus(llama_backend="cpu", onnx_backend="cpu", onnx_sessions={})
+    runtime.runtime_info = RuntimeInfo(
+        model=runtime.model_name,
+        family="Qwen3TTSClone06BFamily",
+        bundle_loaded=True,
+        asset_count=1,
+        compat_fingerprint="fp-qwen3-reg",
+    )
+
+    # 1. 非法 LoRA stage_id 或 format 必须显式报错，绝不静默降级纯底模。
+    dummy_lora = tmp_path / "bad.lora.gguf"
+    dummy_lora.write_bytes(b"bad")
+    bad_stage = MountedAdapter("v:backbone", "backbone", "gguf_lora", dummy_lora, "a" * 64, 1.0)
+    bad_format = MountedAdapter("v:talker", "talker", "onnx_adapter", dummy_lora, "b" * 64, 1.0)
+    zero_scale = MountedAdapter("v:ignored", "backbone", "onnx_adapter", dummy_lora, "c" * 64, 0.0)
+    with pytest.raises(ValueError, match="适配器阶段"):
+        runtime.mount_adapters((bad_stage,))
+    with pytest.raises(ValueError, match="适配器格式"):
+        runtime.mount_adapters((bad_format,))
+    with pytest.raises(ValueError, match="适配器格式"):
+        runtime.preload_adapters((bad_format,))
+    runtime.mount_adapters((zero_scale,))
+
+    # 2. 多段流暂停于第 0 段时：create_voice 被立即拒绝且不调编码器；shutdown() 触发请求级取消后不续跑第 1 段。
+    family = Qwen3TTSClone06BFamily()
+    voice = VoiceProfile(
+        voice_id="v1",
+        model=runtime.model_name,
+        kind="prompt",
+        sample_rate=24000,
+        prompt_arrays={"speaker_embedding": np.full((16,), 0.2, dtype=np.float32)},
+    )
+    built_segments: list[str] = []
+    orig_build = runtime.prompt_builder.build_prompt
+
+    def _spy_build(*args: Any, **kwargs: Any) -> Any:
+        built_segments.append(str(kwargs.get("text", "")))
+        return orig_build(*args, **kwargs)
+
+    runtime.prompt_builder.build_prompt = _spy_build  # type: ignore[method-assign]
+
+    gen = family.synthesize(
+        runtime,
+        text="第一句内容较长。第二句绝不应被执行。",
+        voice=voice,
+        max_length=10,
+        min_length=2,
+        temperature=0.0,
+        sub_temperature=0.0,
+        max_new_tokens=6,
+    )
+    first = next(gen)
+    assert first.size > 0
+    assert len(built_segments) == 1
+
+    # 活动流期间调用 create_voice 须立即拒绝，且编码器零调用。
+    with pytest.raises(RuntimeError, match="活动流式请求"):
+        family.create_voice(
+            runtime,
+            voice_id="concurrent",
+            sample_rate=24000,
+            audio_data=np.zeros((2400,), dtype=np.float32),
+        )
+    assert encode_calls == {"codec": 0, "speaker": 0}
+
+    # 活动流期间调用 shutdown() 触发取消但拒关；随后耗尽生成器时第 1 段绝不可被启动。
+    with pytest.raises(RuntimeError, match="活动流式请求"):
+        runtime.shutdown()
+    assert list(gen) == []
+    assert len(built_segments) == 1
+
+    # 正常关闭（验证 assets memmap 也同步释放）后再次合成须直接报已关闭，而非 tokenizer=None 误导错误。
+    runtime.shutdown()
+    assert assets._closed is True
+    with pytest.raises(RuntimeError, match="已经关闭"):
+        next(family.synthesize(runtime, text="已关机测试", voice=voice))
+
+    # 3. 仅含 *_split_heads.{gguf,safetensors}、不含原版 30,720 词表 predictor GGUF 的精简目录必须可正常启动。
+    slim_root = tmp_path / "slim_bundle"
+    ckpt = slim_root / "ckpt"
+    core = ckpt / "clone_0.6B"
+    emb_dir = core / "embeddings"
+    emb_dir.mkdir(parents=True, exist_ok=True)
+    # 复用已生成的轻量 embedding 文件
+    for npy_file in (core_06 / "embeddings").glob("*.npy"):
+        (emb_dir / npy_file.name).write_bytes(npy_file.read_bytes())
+    (ckpt / "tokenizer.json").write_text("{}", encoding="utf-8")
+    (ckpt / "qwen3_tts_decoder.fp16.onnx").write_bytes(b"onnx")
+    (core / "qwen3_tts_talker.q5_k.gguf").write_bytes(b"talker")
+    # 故意不创建 qwen3_tts_predictor.q8_0.gguf，仅提供 *_split_heads 配对资产！
+    slim_pred = core / "qwen3_tts_predictor.q8_0_split_heads.gguf"
+    slim_pred.write_bytes(b"slim-pred")
+    slim_st = core / "qwen3_tts_predictor.q8_0_split_heads.safetensors"
+    save_safetensors(
+        slim_st,
+        {f"head_{i}": np.zeros((16, 16), dtype=np.float16) for i in range(15)},
+        metadata={"head_count": "15", "external_dtype": "fp16", "output_ggml_type": "F16"},
+    )
+    (slim_root / "manifest.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 2,
+                "model": QWEN3_CLONE_06B_SPEC.model_name,
+                "assets": [
+                    {"path": "ckpt/tokenizer.json", "sha256": "0" * 64, "role": "runtime_required"},
+                    {"path": "ckpt/qwen3_tts_decoder.fp16.onnx", "sha256": "0" * 64, "role": "runtime_required"},
+                    {"path": "ckpt/clone_0.6B/qwen3_tts_talker.q5_k.gguf", "sha256": "0" * 64, "role": "runtime_required"},
+                    {
+                        "path": "ckpt/clone_0.6B/qwen3_tts_predictor.q8_0_split_heads.gguf",
+                        "sha256": "0" * 64,
+                        "role": "runtime_optional",
+                        "variant": "split_heads",
+                    },
+                    {
+                        "path": "ckpt/clone_0.6B/qwen3_tts_predictor.q8_0_split_heads.safetensors",
+                        "sha256": "0" * 64,
+                        "role": "runtime_optional",
+                        "variant": "split_heads",
+                    },
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    loaded_gguf_paths: list[Path] = []
+
+    def _fake_llama_model_ctor(path: Path, **_kw: Any) -> _FakeLlamaModel:
+        loaded_gguf_paths.append(Path(path))
+        return _FakeLlamaModel(n_embd=16, vocab_size=1 if "split_heads" in Path(path).name else 3072)
+
+    monkeypatch.setattr("streamvox.families.qwen3.runtime.Tokenizer.from_file", lambda _p: _StubTokenizer())
+    monkeypatch.setattr("streamvox.families.qwen3.runtime.LlamaModel", _fake_llama_model_ctor)
+    monkeypatch.setattr("streamvox.families.qwen3.runtime.GgufAdapterPool", lambda *_a, **_kw: _FakeAdapterPool())
+
+    slim_rt = family.load_runtime(
+        RuntimeRequest(
+            model_dir=slim_root,
+            execution_plan=build_execution_plan("cpu", families=("llama", "onnx"), precision=PrecisionPolicy.LOSSLESS),
+            verify_model_sha256=False,
+        )
+    )
+    try:
+        assert slim_rt.runtime_info.metadata["predictor_mode"] == "split_heads"
+        assert slim_pred.resolve() in {p.resolve() for p in loaded_gguf_paths}
+    finally:
+        slim_rt.shutdown()
+
 
 

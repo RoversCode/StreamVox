@@ -101,6 +101,26 @@ def _compute_compat_fingerprint(
     return hashlib.sha256(raw).hexdigest()
 
 
+_VALID_ADAPTER_STAGES: frozenset[str] = frozenset({"talker", "predictor"})
+_VALID_ADAPTER_FORMATS: frozenset[str] = frozenset({"gguf_lora", "soft_embedding"})
+
+
+def _validate_adapter_mounts(mounts: Sequence[MountedAdapter]) -> None:
+    """校验非零缩放适配器挂载项的逻辑阶段与载体格式，杜绝非法配置静默降级纯底模。"""
+    for mount in mounts:
+        if round(float(mount.scale), 4) == 0.0:
+            continue
+        if mount.stage_id not in _VALID_ADAPTER_STAGES:
+            raise ValueError(
+                f"Qwen3 不支持的适配器阶段：{mount.stage_id!r}，仅支持 {sorted(_VALID_ADAPTER_STAGES)}。"
+            )
+        if mount.format not in _VALID_ADAPTER_FORMATS:
+            raise ValueError(
+                f"Qwen3 不支持的适配器格式：{mount.format!r}（阶段 {mount.stage_id!r}），"
+                f"仅支持 {sorted(_VALID_ADAPTER_FORMATS)}。"
+            )
+
+
 def _merge_mounts(
     voice_adapters: Sequence[MountedAdapter],
     request_adapters: Sequence[MountedAdapter],
@@ -182,7 +202,9 @@ class Qwen3Runtime:
         self._init_warmed = False
         # 使用非重入互斥锁严格禁止同线程与跨线程在活动流期间篡改 LoRA、重入合成或提前释放底层句柄。
         self._request_lock = threading.Lock()
+        self._active_token_lock = threading.Lock()
         self._active_cancel_token: CancellationToken | None = None
+        self._active_request_cancel: threading.Event | None = None
         self._active_mounts: tuple[MountedAdapter, ...] = ()
         self._loaded_talker_keys: set[AdapterKey] = set()
         self._loaded_predictor_keys: set[AdapterKey] = set()
@@ -276,10 +298,11 @@ class Qwen3Runtime:
         predictor_path = core_dir / paths.predictor_filename
         if not talker_path.is_file():
             raise FileNotFoundError(f"缺失 Qwen3 Talker GGUF：{talker_path}")
-        if not predictor_path.is_file():
-            raise FileNotFoundError(f"缺失 Qwen3 Predictor GGUF：{predictor_path}")
 
+        # 先探测 *_split_heads 精简变体，兼容移除原版 30,720 词表 GGUF 的 ModelBundle v2 目录。
         split_head_assets = discover_predictor_split_heads(predictor_path, variants=validation.variants)
+        if split_head_assets is None and not predictor_path.is_file():
+            raise FileNotFoundError(f"缺失 Qwen3 Predictor GGUF：{predictor_path}")
         effective_predictor_path = split_head_assets.slim_gguf_path if split_head_assets is not None else predictor_path
 
         self.talker_model = LlamaModel(
@@ -496,9 +519,10 @@ class Qwen3Runtime:
                 self._request_lock.release()
 
     def _mount_adapters_locked(self, mounts: Sequence[MountedAdapter]) -> None:
-        """在已持有 ``_request_lock`` 的前提下热切换双阶段 GGUF LoRA 适配器。"""
+        """在已持有 ``_request_lock`` 的前提下校验并热切换双阶段 GGUF LoRA 适配器。"""
         assert self.talker is not None and self.predictor is not None
         normalized = tuple(mounts)
+        _validate_adapter_mounts(normalized)
         self._record_adapter_keys(normalized)
         self.talker.mount_adapters(normalized)
         self.predictor.mount_adapters(normalized)
@@ -526,6 +550,7 @@ class Qwen3Runtime:
         self._acquire_request_lock("preload_adapters")
         try:
             self._require_open()
+            _validate_adapter_mounts(mounts)
             assert self.talker_adapter_pool is not None and self.predictor_adapter_pool is not None
             for mount in mounts:
                 if mount.format != "gguf_lora":
@@ -579,6 +604,42 @@ class Qwen3Runtime:
             elif mount.stage_id == "predictor":
                 self._loaded_predictor_keys.add(key)
 
+    def extract_voice_features(
+        self,
+        wav: np.ndarray,
+    ) -> tuple[np.ndarray, np.ndarray, dict[str, np.ndarray]]:
+        """在非阻塞请求锁保护下原子完成参考音频编码与声码器热态预热。
+
+        业务意图：
+        将 ``codec_encoder``、``speaker_encoder`` 与 ``pipeline.prewarm_vocoder`` 统一收口到
+        ``_request_lock`` 内，避免活动流期间空耗编码算力、多线程竞争 ONNX 会话或与并发 ``shutdown()`` 竞态。
+
+        Args:
+            wav: 已重采样至 ``sample_rate`` 的单声道 ``float32`` 参考音频波形。
+
+        Returns:
+            ``(prompt_codes, speaker_embedding, vocoder_state_snapshot)`` 三元组。
+
+        Raises:
+            RuntimeError: 运行时已关闭、仍有活动流式请求或缺少编码器资产时抛出。
+        """
+        self._acquire_request_lock("extract_voice_features")
+        try:
+            self._require_open()
+            if self.codec_encoder is None or self.speaker_encoder is None:
+                raise RuntimeError("Qwen3 create_voice 需要同时加载 CodecEncoder 与 SpeakerEncoder。")
+            assert self.pipeline is not None
+            prompt_codes = self.codec_encoder.encode(wav)
+            speaker_embedding = self.speaker_encoder.encode(wav)
+            _audio, state_snapshot = self.pipeline.prewarm_vocoder(
+                np.asarray(prompt_codes, dtype=np.int64),
+                initial_state=None,
+                is_final=True,
+            )
+            return prompt_codes, speaker_embedding, state_snapshot
+        finally:
+            self._request_lock.release()
+
     def prewarm_vocoder_state(self, prompt_codes: np.ndarray) -> dict[str, np.ndarray]:
         """在唯一持久 Vocoder 线程上使用参考码本预热声码器并返回可序列化状态快照。
 
@@ -631,24 +692,6 @@ class Qwen3Runtime:
         min_length = int(opts.get("min_length", self.config.min_length))
         first_chunk_frames = opts.get("first_chunk_frames")
 
-        processed = preprocess_qwen3_text(
-            text,
-            language=language,
-            max_length=max_length,
-            min_length=min_length,
-            tokenizer=self.tokenizer,
-            config=self.text_preprocess_config,
-            remove_meaningless_chars=remove_meaningless,
-        )
-        if not processed.segments:
-            raise ValueError("文本预处理后未产出可合成的分段。")
-
-        lang_id = map_language(language)
-        if lang_id is None:
-            lang_id = map_language(processed.language)
-        if lang_id is None:
-            lang_id = LANGUAGE_MAP["chinese"]
-
         if (
             voice.kind in {"lora", "hybrid"}
             and voice.base_compat_fingerprint
@@ -674,9 +717,10 @@ class Qwen3Runtime:
             first_chunk_frames=None if first_chunk_frames is None else int(first_chunk_frames),
         )
 
-        # 非阻塞占用非重入请求锁，覆盖整个生成器生命周期直至退出，彻底防止并发重入与中途篡改 LoRA。
+        # 非阻塞占用非重入请求锁，覆盖文本分词与多段生成全生命周期，防止关机竞态、并发重入与中途篡改 LoRA。
         self._acquire_request_lock("synthesize_stream")
         req_start = time.perf_counter()
+        request_cancelled = threading.Event()
         first_chunk_recorded = False
         total_prefill_ms = 0.0
         total_ar_ms = 0.0
@@ -692,10 +736,29 @@ class Qwen3Runtime:
             assert self.prompt_builder is not None
             assert self.pipeline is not None
 
+            with self._active_token_lock:
+                self._active_request_cancel = request_cancelled
+                self._active_cancel_token = None
+
+            processed = preprocess_qwen3_text(
+                text,
+                language=language,
+                max_length=max_length,
+                min_length=min_length,
+                tokenizer=self.tokenizer,
+                config=self.text_preprocess_config,
+                remove_meaningless_chars=remove_meaningless,
+            )
+            if not processed.segments:
+                raise ValueError("文本预处理后未产出可合成的分段。")
+
+            lang_id = map_language(language) or map_language(processed.language) or LANGUAGE_MAP["chinese"]
             self._mount_adapters_locked(effective_mounts)
             spk_emb, spk_id = self._resolve_speaker_anchor(voice, effective_mounts)
 
             for segment in processed.segments:
+                if request_cancelled.is_set():
+                    break
                 prompt_data = self.prompt_builder.build_prompt(
                     text=segment,
                     lang_id=lang_id,
@@ -714,7 +777,10 @@ class Qwen3Runtime:
                     pdata: Qwen3PromptData = prompt_data,
                     prefill_box: list[Any] = seg_prefill_box,
                 ) -> Iterator[np.ndarray]:
-                    self._active_cancel_token = cancel_token
+                    with self._active_token_lock:
+                        self._active_cancel_token = cancel_token
+                        if request_cancelled.is_set():
+                            cancel_token.cancel()
                     return self._produce_segment_frames(
                         prompt_data=pdata,
                         cancel_token=cancel_token,
@@ -737,7 +803,8 @@ class Qwen3Runtime:
                         first_chunk_recorded = True
                         yield audio_chunk
                 finally:
-                    self._active_cancel_token = None
+                    with self._active_token_lock:
+                        self._active_cancel_token = None
                     total_prefill_ms += float(seg_prefill_box[0])
                     any_prefix_hit = any_prefix_hit or bool(seg_prefill_box[1])
                     total_ar_ms += seg_telemetry.ar_ms
@@ -746,7 +813,9 @@ class Qwen3Runtime:
                     total_chunks += seg_telemetry.chunks_emitted
                     total_audio_seconds += seg_telemetry.audio_seconds
         finally:
-            self._active_cancel_token = None
+            with self._active_token_lock:
+                self._active_cancel_token = None
+                self._active_request_cancel = None
             if telemetry is not None:
                 telemetry.prefill_ms = total_prefill_ms
                 telemetry.total_ms = (time.perf_counter() - req_start) * 1000.0
@@ -872,7 +941,7 @@ class Qwen3Runtime:
         self._loaded_talker_keys.clear()
         self._loaded_predictor_keys.clear()
 
-        # 严格逆序释放顺序：剩余 vocoder -> Stage(含上下文与PrefixCache) -> LoRA池 -> Model -> 辅助资源 -> CudaStream。
+        # 严格逆序释放顺序：剩余 vocoder -> Stage(含上下文与PrefixCache) -> LoRA池 -> Model -> 辅助资源(含 memmap) -> CudaStream。
         release_steps = (
             ("vocoder", self.vocoder),
             ("talker", self.talker),
@@ -883,6 +952,7 @@ class Qwen3Runtime:
             ("predictor_model", self.predictor_model),
             ("codec_encoder", self.codec_encoder),
             ("speaker_encoder", self.speaker_encoder),
+            ("assets", self.assets),
             ("gpu_ops", self.gpu_ops),
             ("cuda_stream", self._cuda_stream),
         )
@@ -915,14 +985,16 @@ class Qwen3Runtime:
     def shutdown(self) -> None:
         """严格按契约 §6 逆序幂等释放流水线、阶段、适配器池、模型、编码器与 CUDA 流。
 
-        若当前仍有未关闭的活动流式请求，先向其发出取消信号并立即抛出 ``RuntimeError``，
+        若当前仍有未关闭的活动流式请求，先向其发出请求级与段级双重取消信号并立即抛出 ``RuntimeError``，
         不置 ``_closed`` 也不释放任何原生句柄，杜绝跨线程/同线程 use-after-free。
         """
         if self._closed:
             return
-        active_token = self._active_cancel_token
-        if active_token is not None:
-            active_token.cancel()
+        with self._active_token_lock:
+            if self._active_request_cancel is not None:
+                self._active_request_cancel.set()
+            if self._active_cancel_token is not None:
+                self._active_cancel_token.cancel()
         if not self._request_lock.acquire(blocking=False):
             raise RuntimeError("Qwen3Runtime 当前仍有活动流式请求，请先关闭音频生成器再调用 shutdown()。")
         try:

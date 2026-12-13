@@ -152,7 +152,10 @@ class Qwen3Vocoder:
         opts.add_run_config_entry("disable_synchronize_execution_providers", "1")
         self._cuda_run_options = opts
         self._valid_pinned = self._cuda_stream.allocate_host((1,), np.int64)
-        self._wav_pinned = self._cuda_stream.allocate_host((self.chunk_size * SAMPLES_PER_FRAME,), self.dtype)
+        # 预留 chunk_size + LOOKAHEAD_FRAMES 采样容量，避免 warmup/is_final=True 时发生二次锁页分配。
+        self._wav_pinned = self._cuda_stream.allocate_host(
+            ((self.chunk_size + LOOKAHEAD_FRAMES) * SAMPLES_PER_FRAME,), self.dtype
+        )
 
     @staticmethod
     def _detect_float_dtype(runner: OrtGraphRunner) -> np.dtype:
@@ -386,7 +389,11 @@ class Qwen3Vocoder:
         """将当前 19 组循环状态与 ``skip_samples`` 导出为主机独立副本（仅用于 ``create_voice`` 预热）。"""
         self._require_ready()
         if self._cuda_stream is not None:
-            self._cuda_stream.synchronize()
+            try:
+                self._cuda_stream.synchronize()
+            except BaseException:
+                self._failed = True
+                raise
         snapshot = {name: _to_host_array(self._state_values[name]) for name in STATE_INPUT_NAMES}
         snapshot[SKIP_SAMPLES_KEY] = np.asarray([self._skip_samples], dtype=np.int64)
         return snapshot
