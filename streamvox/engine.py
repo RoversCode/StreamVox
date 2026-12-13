@@ -107,6 +107,7 @@ class TTSEngine:
         self.registry = default_registry if registry is None else registry
         self.last_telemetry = None
         self._closed = False
+        self._defer_fallback_shutdown = False
 
         resolved_model_name, resolved_model_dir = self._resolve_model_init(model=model)
         self.model = resolved_model_name
@@ -154,8 +155,11 @@ class TTSEngine:
             self.runtime_info = self.runtime.runtime_info
             self._verify_requested_backends()
         except BaseException:
-            self.runtime.shutdown()
-            self._closed = True
+            if not self._closed:
+                try:
+                    self.shutdown()
+                except Exception:
+                    pass
             raise
         logger.info("✅ [StreamVox] Initialization successful (model=%s)", self.model)
 
@@ -171,19 +175,68 @@ class TTSEngine:
             return status.to_public_dict()
         return BackendStatus().to_public_dict()
 
-    def _verify_requested_backends(self) -> None:
-        """按静态 ``BackendStatus`` 核验显式请求的后端，禁止静默回退到 CPU。
-
-        Raises:
-            RuntimeError: 任一显式请求的后端与运行时实际后端不一致时释放运行时并抛出含 ``回退`` 的异常。
-        """
+    def _find_backend_fallback_error(self) -> str | None:
+        """只读核验静态 ``BackendStatus`` 是否满足显式请求后端，不执行关停副作用。"""
         actual = self.actual_backends
         requested = {"llama": self.llama_backend, "onnx": self.onnx_provider}
         for family_name, backend in requested.items():
             if backend is None or family_name not in actual or actual[family_name] == backend:
                 continue
-            self.runtime.shutdown()
-            raise RuntimeError(f"{family_name} 后端发生回退：请求 {backend}，实际 {actual[family_name]}")
+            return f"{family_name} 后端发生回退：请求 {backend}，实际 {actual[family_name]}"
+        return None
+
+    def _verify_requested_backends(self) -> None:
+        """按静态 ``BackendStatus`` 核验显式请求的后端，禁止静默回退到 CPU。
+
+        Raises:
+            RuntimeError: 任一显式请求的后端与运行时实际后端不一致时释放引擎并抛出含 ``回退`` 的异常。
+        """
+        error_msg = self._find_backend_fallback_error()
+        if error_msg is None:
+            return
+        if not self._defer_fallback_shutdown:
+            self.shutdown()
+        raise RuntimeError(error_msg)
+
+    def _verify_stream_backend(self) -> RuntimeError | None:
+        """流内单次静态后端校验：命中回退时暂缓关停，待底层生成器关闭释放请求锁后再执行 shutdown。"""
+        self._defer_fallback_shutdown = True
+        try:
+            self._verify_requested_backends()
+            return None
+        except RuntimeError as exc:
+            if "回退" in str(exc):
+                return exc
+            raise
+        finally:
+            self._defer_fallback_shutdown = False
+
+    def _close_stream_and_handle_fallback(self, chunks: object, fallback_error: RuntimeError | None) -> None:
+        """先关闭底层音频生成器释放运行时请求锁，再在检测到回退时安全关闭引擎。"""
+        close = getattr(chunks, "close", None)
+        if callable(close):
+            close()
+        if fallback_error is None:
+            return
+        try:
+            self.shutdown()
+        except Exception as shutdown_error:
+            fallback_error.add_note(f"检测到后端回退后关闭运行时失败：{shutdown_error}")
+
+    def _log_telemetry(self, telemetry: StreamTelemetry) -> None:
+        """在开启 ``track_performance`` 时输出结构化流式合成遥测日志。"""
+        logger.info(
+            "[StreamVox][Telemetry] model=%s prefill_ms=%.1f first_chunk_ms=%.1f "
+            "total_ms=%.1f audio_s=%.2f rtf=%.3f chunks=%d prefix_hit=%s",
+            self.model,
+            telemetry.prefill_ms,
+            telemetry.first_chunk_ms,
+            telemetry.total_ms,
+            telemetry.audio_seconds,
+            telemetry.rtf,
+            telemetry.chunks_emitted,
+            telemetry.prefix_cache_hit,
+        )
 
     def create_voice(
         self,
@@ -276,6 +329,15 @@ class TTSEngine:
         """
         self._ensure_open()
         expected_fp = getattr(self.runtime_info, "compat_fingerprint", "") or None
+        # 落盘注册前先零哈希预检阶段合法性，避免非法 stage_id 污染受管目录或外部注册索引。
+        preview = load_voice_bundle(
+            bundle_dir,
+            expected_model=self.model,
+            expected_compat_fingerprint=expected_fp,
+            verify_sha256=False,
+            include_references=False,
+        )
+        self._validate_adapter_stages(preview.adapters)
         profile = self.voices.register_bundle(
             bundle_dir,
             voice_id=voice_id,
@@ -284,7 +346,6 @@ class TTSEngine:
             copy_to_store=copy_to_store,
             overwrite=overwrite,
         )
-        self._validate_adapter_stages(profile.adapters)
         if preload_adapters and profile.adapters:
             self.preload_voice(profile)
         return profile
@@ -343,7 +404,7 @@ class TTSEngine:
         return self.voices.get(cleaned_id, include_references=include_references)
 
     def delete_voices(self, voice_ids: str | list[str]) -> list[str]:
-        """删除一个或多个受管音色（外部注册音色仅解除索引），并驱逐运行时残留适配器缓存。
+        """先驱逐运行时残留适配器缓存，再删除受管音色或解除外部音色索引。
 
         Args:
             voice_ids: 单个音色标识或标识列表。
@@ -351,12 +412,20 @@ class TTSEngine:
         Returns:
             实际删除或解除注册的音色标识列表。
         """
-        deleted = self.voices.delete(voice_ids)
+        if isinstance(voice_ids, str):
+            normalized = [validate_voice_id(voice_ids)]
+        elif isinstance(voice_ids, list):
+            normalized = [validate_voice_id(item) for item in voice_ids]
+        else:
+            raise TypeError("voice_ids 必须是字符串或字符串列表")
+
         evict = getattr(self.runtime, "evict_adapter", None)
         if callable(evict) and not self._closed:
-            for vid in deleted:
-                evict(vid)
-        return deleted
+            # 先驱逐运行时适配器句柄再删磁盘，避免活动流持锁拒驱逐时误删磁盘资产。
+            for vid in normalized:
+                if self.voices.exists(vid):
+                    evict(vid)
+        return self.voices.delete(normalized)
 
     def stream(
         self,
@@ -431,43 +500,37 @@ class TTSEngine:
             **normalized_kwargs,
         )
         # 仅在首个音频块产出前（或空流结束前）执行一次 O(1) 静态后端核验：
-        # 既保证首块产出前发现回退时关闭已启动的底层生成器，又彻底消除逐块热路径开销。
+        # 命中回退时先在 finally 中关闭底层生成器释放非重入请求锁，再执行 self.shutdown() 并上抛回退异常。
+        fallback_error: RuntimeError | None = None
         verified = False
         try:
             for chunk in chunks:
                 if not verified:
-                    self._verify_requested_backends()
                     verified = True
+                    fallback_error = self._verify_stream_backend()
+                    if fallback_error is not None:
+                        break
                 yield np.asarray(chunk, dtype=np.float32)
             if not verified:
-                self._verify_requested_backends()
+                fallback_error = self._verify_stream_backend()
         finally:
-            close = getattr(chunks, "close", None)
-            if callable(close):
-                close()
+            self._close_stream_and_handle_fallback(chunks, fallback_error)
             if track_performance:
-                logger.info(
-                    "[StreamVox][Telemetry] model=%s prefill_ms=%.1f first_chunk_ms=%.1f "
-                    "total_ms=%.1f audio_s=%.2f rtf=%.3f chunks=%d prefix_hit=%s",
-                    self.model,
-                    telemetry.prefill_ms,
-                    telemetry.first_chunk_ms,
-                    telemetry.total_ms,
-                    telemetry.audio_seconds,
-                    telemetry.rtf,
-                    telemetry.chunks_emitted,
-                    telemetry.prefix_cache_hit,
-                )
+                self._log_telemetry(telemetry)
+        if fallback_error is not None:
+            raise fallback_error
 
     def shutdown(self) -> None:
-        """幂等关闭底层模型运行时并释放音色热缓存。"""
+        """幂等关闭底层模型运行时并释放音色热缓存。
+
+        仅在底层 ``runtime.shutdown()`` 成功释放后才标记引擎为已关闭，
+        避免活动流持锁拒关后导致重试 ``shutdown()`` 被提前短路而泄漏显存与原生句柄。
+        """
         if self._closed:
             return
+        self.runtime.shutdown()
         self._closed = True
-        try:
-            self.runtime.shutdown()
-        finally:
-            self.voices.clear_memory_cache()
+        self.voices.clear_memory_cache()
 
     def __enter__(self) -> "TTSEngine":
         """支持上下文管理器入口。"""
