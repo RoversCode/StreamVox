@@ -1291,27 +1291,10 @@ def test_multi_reference_early_close_concurrency_and_strict_shutdown_order(
         first_chunk = next(stream)
         assert first_chunk.size == 21 * 16
 
-    # 并发安全验证：两线程同时调用 synthesize 应串行化而无数据竞争或异常。
-    results: list[int] = []
-    errors: list[Exception] = []
-
-    def _worker() -> None:
-        try:
-            fakes["slow_model"].reset_script([sem0 + 1, sem0 + 2, im_end])
-            pcm = list(family.synthesize(runtime, text="hello", voice=multi_voice, temperature=0.0))
-            results.append(sum(c.size for c in pcm))
-        except Exception as exc:
-            errors.append(exc)
-
-    t_a = threading.Thread(target=_worker)
-    t_b = threading.Thread(target=_worker)
-    t_a.start()
-    time.sleep(0.01)
-    t_b.start()
-    t_a.join()
-    t_b.join()
-    assert not errors
-    assert len(results) == 2
+    # 关流后串行续发新请求应正常完成。
+    fakes["slow_model"].reset_script([sem0 + 1, sem0 + 2, im_end])
+    pcm_after_close = list(family.synthesize(runtime, text="hello", voice=multi_voice, temperature=0.0))
+    assert sum(c.size for c in pcm_after_close) == 2 * 16
 
     # 严格逆序关闭契约 §6：vocoder -> slow/fast ctx -> adapter pools -> models/encoder -> cuda_stream（最后）。
     fakes["event_log"].clear()
@@ -1325,6 +1308,383 @@ def test_multi_reference_early_close_concurrency_and_strict_shutdown_order(
     assert log.index("slow_pool:clear") < log.index("slow_model:close")
     assert log.index("fast_pool:clear") < log.index("fast_model:close")
     assert log[-1] == "cuda_stream:close"
+
+
+def test_active_stream_rejects_reentry_lora_mutation_and_shutdown_without_freeing(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """验证活动流期间非阻塞拒绝重入合成、LoRA 修改/驱逐与 shutdown，且绝不污染或提前释放资源。"""
+    bundle_root, tok_meta = _create_fake_s2pro_bundle(tmp_path)
+    sem0 = tok_meta["semantic_begin_id"]
+    im_end = tok_meta["im_end_id"]
+    long_script = [sem0 + (i % 16) for i in range(60)] + [im_end]
+    fakes = _patch_s2pro_backends(
+        monkeypatch,
+        tok_meta=tok_meta,
+        slow_script=long_script,
+        onnx_backend="cuda",
+        llama_backend="cuda",
+    )
+
+    lora_a_path = tmp_path / "alice_slow.lora.gguf"
+    lora_b_path = tmp_path / "bob_slow.lora.gguf"
+    lora_a_path.write_bytes(b"slow-lora-a")
+    lora_b_path.write_bytes(b"slow-lora-b")
+
+    mount_a = MountedAdapter(
+        adapter_id="alice:slow",
+        stage_id="slow",
+        format="gguf_lora",
+        path=lora_a_path,
+        sha256=hashlib.sha256(b"slow-lora-a").hexdigest(),
+        scale=1.0,
+    )
+    mount_b = MountedAdapter(
+        adapter_id="bob:slow",
+        stage_id="slow",
+        format="gguf_lora",
+        path=lora_b_path,
+        sha256=hashlib.sha256(b"slow-lora-b").hexdigest(),
+        scale=1.0,
+    )
+
+    family = S2Pro4BGGUFFamily()
+    plan = build_execution_plan("gpu", families=("llama", "onnx"), precision=PrecisionPolicy.LOSSLESS)
+    runtime = family.load_runtime(RuntimeRequest(model_dir=bundle_root, execution_plan=plan))
+    voice_a = VoiceProfile(
+        voice_id="alice",
+        model=family.model_name,
+        kind="lora",
+        sample_rate=44100,
+        adapters=(mount_a,),
+    )
+    voice_b = VoiceProfile(
+        voice_id="bob",
+        model=family.model_name,
+        kind="lora",
+        sample_rate=44100,
+        adapters=(mount_b,),
+    )
+
+    slow_ctx = fakes["slow_model"].contexts[0]
+    stream_a = family.synthesize(runtime, text="hello", voice=voice_a, temperature=0.0)
+    try:
+        # 拉出首块使流 A 进入活跃暂停态（持 _request_lock 且已登记取消令牌）。
+        first_chunk = next(stream_a)
+        assert first_chunk.size == 21 * 16
+        expected_adapters = tuple((h.key.adapter_id, s) for h, s in slow_ctx.active_adapters)
+        assert expected_adapters == (("alice:slow", 1.0),)
+
+        # 1. 同线程重入合成带不同 LoRA B：必须立即抛错，且绝不改写流 A 的 LoRA。
+        with pytest.raises(RuntimeError, match="活动合成请求"):
+            next(family.synthesize(runtime, text="world", voice=voice_b, temperature=0.0))
+        assert tuple((h.key.adapter_id, s) for h, s in slow_ctx.active_adapters) == expected_adapters
+
+        # 2. 跨线程并发合成：必须快速失败而非阻塞卡死，且零污染流 A 的 LoRA。
+        thread_error: list[BaseException] = []
+
+        def _concurrent_call() -> None:
+            try:
+                next(family.synthesize(runtime, text="world", voice=voice_b, temperature=0.0))
+            except BaseException as exc:
+                thread_error.append(exc)
+
+        worker = threading.Thread(target=_concurrent_call)
+        worker.start()
+        worker.join(timeout=2.0)
+        assert not worker.is_alive()
+        assert len(thread_error) == 1 and isinstance(thread_error[0], RuntimeError)
+        assert tuple((h.key.adapter_id, s) for h, s in slow_ctx.active_adapters) == expected_adapters
+
+        # 3. 活动流期间调用 mount_adapters / evict_adapter / encode / prewarm 均被立即拒绝。
+        with pytest.raises(RuntimeError, match="mount_adapters"):
+            runtime.mount_adapters((mount_b,))
+        assert tuple((h.key.adapter_id, s) for h, s in slow_ctx.active_adapters) == expected_adapters
+
+        with pytest.raises(RuntimeError, match="evict_adapter"):
+            runtime.evict_adapter("alice")
+        assert tuple((h.key.adapter_id, s) for h, s in slow_ctx.active_adapters) == expected_adapters
+        assert len(fakes["slow_pool"].entries) == 1
+
+        with pytest.raises(RuntimeError, match="encode_reference_audio"):
+            runtime.encode_reference_audio(np.zeros((16,), dtype=np.float32))
+
+        with pytest.raises(RuntimeError, match="prewarm_vocoder_for_reference"):
+            runtime.prewarm_vocoder_for_reference(np.zeros((10, 21), dtype=np.int64))
+
+        # 4. 活动流期间调用 shutdown()：触发取消令牌、拒绝关闭、不置 _closed 且零释放底层句柄。
+        with pytest.raises(RuntimeError, match="活动合成请求"):
+            runtime.shutdown()
+        assert runtime._closed is False
+        assert runtime.pipeline is not None
+        assert runtime.vocoder is not None and runtime.vocoder.closed is False
+        assert slow_ctx.closed is False
+        assert fakes["fast_model"].contexts[0].closed is False
+        assert fakes["slow_model"].closed is False
+        assert fakes["fast_model"].closed is False
+        assert runtime.codec_encoder is not None and runtime.codec_encoder.closed is False
+        assert runtime.vocoder_stream is not None and runtime.vocoder_stream.closed is False
+
+        # shutdown() 已向活跃令牌发送取消信号，后续继续迭代流 A 会迅速安全退出并释放锁与前缀状态。
+        remaining = list(stream_a)
+        assert len(remaining) <= 1
+    finally:
+        stream_a.close()
+
+    assert runtime.slow_stage is not None
+    assert runtime.slow_stage.prefix_cache._in_request is False
+
+    # 流结束后所有管理操作与新请求均可正常恢复，随后 shutdown 完整逆序释放。
+    runtime.mount_adapters((mount_b,))
+    assert tuple((h.key.adapter_id, s) for h, s in slow_ctx.active_adapters) == (("bob:slow", 1.0),)
+    runtime.evict_adapter("alice")
+    assert len(fakes["slow_pool"].entries) == 1
+
+    fakes["slow_model"].reset_script([sem0 + 1, sem0 + 2, im_end])
+    pcm_ok = list(family.synthesize(runtime, text="world", voice=voice_b, temperature=0.0))
+    assert sum(c.size for c in pcm_ok) == 2 * 16
+
+    runtime.shutdown()
+    assert runtime._closed is True
+    assert fakes["slow_model"].closed is True
+    assert fakes["fast_model"].closed is True
+
+
+def test_suffix_prefill_failure_releases_prefix_cache_and_lock(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """验证 turn 后缀预填充抛错后 PrefixKVCache 与请求锁均正确复位，后续请求不卡死。"""
+    bundle_root, tok_meta = _create_fake_s2pro_bundle(tmp_path)
+    sem0 = tok_meta["semantic_begin_id"]
+    im_end = tok_meta["im_end_id"]
+    fakes = _patch_s2pro_backends(monkeypatch, tok_meta=tok_meta, slow_script=[sem0 + 1, sem0 + 2, im_end])
+
+    family = S2Pro4BGGUFFamily()
+    plan = build_execution_plan("cpu", families=("llama", "onnx"), precision=PrecisionPolicy.LOSSLESS)
+    runtime = family.load_runtime(RuntimeRequest(model_dir=bundle_root, execution_plan=plan))
+    try:
+        ref_audio = np.zeros((21 * 16,), dtype=np.float32)
+        voice = family.create_voice(runtime, voice_id="err", sample_rate=44100, audio_data=ref_audio, prompt_text="hello")
+        assert runtime.slow_stage is not None
+
+        orig_prefill = runtime.slow_stage.prefill_embeddings
+        fail_once = {"armed": True}
+
+        def _flaky_prefill(*args: Any, **kwargs: Any) -> Any:
+            if kwargs.get("extract_logits") and fail_once["armed"]:
+                fail_once["armed"] = False
+                raise RuntimeError("模拟 turn prefill 显存不足")
+            return orig_prefill(*args, **kwargs)
+
+        monkeypatch.setattr(runtime.slow_stage, "prefill_embeddings", _flaky_prefill)
+        with pytest.raises(RuntimeError, match="模拟 turn prefill"):
+            list(family.synthesize(runtime, text="hello", voice=voice, temperature=0.0))
+
+        # 异常后前缀缓存绝不能卡在 _in_request=True，下一次正常请求应顺利执行。
+        assert runtime.slow_stage.prefix_cache._in_request is False
+        fakes["slow_model"].reset_script([sem0 + 1, sem0 + 2, im_end])
+        chunks = list(family.synthesize(runtime, text="hello", voice=voice, temperature=0.0))
+        assert sum(c.size for c in chunks) == 2 * 16
+    finally:
+        runtime.shutdown()
+
+
+def test_subset_head_only_bundle_boots_without_default_slow_gguf(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """验证仅携带 *_subset_head.gguf（移除默认全词表 slow GGUF）的 ModelBundle v2 可正常启动合成。"""
+    bundle_root, tok_meta = _create_fake_s2pro_bundle(tmp_path, with_subset_head=True)
+    ckpt = bundle_root / "ckpt"
+    (ckpt / "slow_hf_q8_0.gguf").unlink()
+    remaining_assets = [path for path in ckpt.rglob("*") if path.is_file()]
+    write_local_manifest(
+        model=S2_PRO_4B_GGUF_SPEC.model_name,
+        root_dir=bundle_root,
+        asset_paths=remaining_assets,
+        adapter="S2Pro4BGGUFFamily",
+    )
+
+    fakes = _patch_s2pro_backends(monkeypatch, tok_meta=tok_meta, slow_script=[1, 2, 0])
+    family = S2Pro4BGGUFFamily()
+    plan = build_execution_plan("cpu", families=("llama", "onnx"), precision=PrecisionPolicy.LOSSLESS)
+    runtime = family.load_runtime(RuntimeRequest(model_dir=bundle_root, execution_plan=plan))
+    try:
+        assert runtime.subset_variant is not None
+        assert fakes["slow_model"].path.name == "slow_hf_q8_0_subset_head.gguf"
+        ref_audio = np.zeros((21 * 16,), dtype=np.float32)
+        voice = family.create_voice(runtime, voice_id="slim", sample_rate=44100, audio_data=ref_audio, prompt_text="hello")
+        chunks = list(family.synthesize(runtime, text="hello", voice=voice, temperature=0.0))
+        assert sum(c.size for c in chunks) == 2 * 16
+    finally:
+        runtime.shutdown()
+
+
+def test_cuda_vocoder_failure_drains_stream_and_poisons_on_sync_error(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """验证 CUDA 双槽乒乓声码器在入队/执行异常时排空流，并在 synchronize 失败后毒化禁止复用。"""
+    import sys
+    import types
+    import streamvox.families.s2_pro.vocoder as vocoder_mod
+
+    class _FakePinned:
+        def __init__(self, shape: tuple[int, ...], dtype: np.dtype) -> None:
+            self.array = np.zeros(shape, dtype=dtype)
+            self.data_ptr = int(self.array.ctypes.data)
+            self.nbytes = int(self.array.nbytes)
+
+    class _FakeOrtValue:
+        def __init__(self, ptr: int) -> None:
+            self._ptr = ptr
+
+        def data_ptr(self) -> int:
+            return self._ptr
+
+    class _FakeRunOptions:
+        def __init__(self) -> None:
+            self.entries: dict[str, str] = {}
+
+        def add_run_config_entry(self, key: str, value: str) -> None:
+            self.entries[key] = value
+
+    class _FakeBinding:
+        def bind_ortvalue_input(self, name: str, val: object) -> None:
+            _ = (name, val)
+
+        def bind_ortvalue_output(self, name: str, val: object) -> None:
+            _ = (name, val)
+
+    class _FakeOutMeta:
+        def __init__(self, name: str, type_name: str) -> None:
+            self.name = name
+            self.type = type_name
+
+    state_flags = {
+        "fail_run": False,
+        "fail_h2d": False,
+        "fail_sync": False,
+        "sync_count": 0,
+    }
+
+    class _FakeSession:
+        def get_providers(self) -> list[str]:
+            return ["CUDAExecutionProvider"]
+
+        def get_outputs(self) -> list[_FakeOutMeta]:
+            return [
+                _FakeOutMeta("audio_chunk", "tensor(float)"),
+                _FakeOutMeta("valid_samples", "tensor(int64)"),
+                _FakeOutMeta("s0_out", "tensor(float)"),
+            ]
+
+        def io_binding(self) -> _FakeBinding:
+            return _FakeBinding()
+
+        def run_with_iobinding(self, binding: object, run_options: object) -> None:
+            _ = (binding, run_options)
+            if state_flags["fail_run"]:
+                state_flags["fail_run"] = False
+                raise RuntimeError("模拟 CUDA 内核执行失败")
+
+    class _FakeStream:
+        device_id = 0
+        address = 0xDEADBEEF
+
+        def activate(self) -> None:
+            pass
+
+        def allocate_host(self, shape: tuple[int, ...], dtype: Any) -> _FakePinned:
+            return _FakePinned(shape, np.dtype(dtype))
+
+        def memset_async(self, dst_ptr: int, value: int, nbytes: int) -> None:
+            _ = (dst_ptr, value, nbytes)
+
+        def copy_h2d_async(self, dst_ptr: int, src_ptr: int, nbytes: int) -> None:
+            _ = (dst_ptr, src_ptr, nbytes)
+            if state_flags["fail_h2d"]:
+                state_flags["fail_h2d"] = False
+                raise RuntimeError("模拟 H2D 异步传输失败")
+
+        def copy_d2h_async(self, dst_ptr: int, src_ptr: int, nbytes: int) -> None:
+            _ = (dst_ptr, src_ptr, nbytes)
+
+        def synchronize(self) -> None:
+            state_flags["sync_count"] += 1
+            if state_flags["fail_sync"]:
+                raise RuntimeError("模拟 cudaStreamSynchronize 失败")
+
+    fake_ort = types.ModuleType("onnxruntime")
+    ptr_counter = {"next": 4096}
+
+    class _FakeOrtValueCls:
+        @staticmethod
+        def ortvalue_from_shape_and_type(shape: list[int], dtype: Any, device: str, dev_id: int) -> _FakeOrtValue:
+            _ = (shape, dtype, device, dev_id)
+            ptr_counter["next"] += 64
+            return _FakeOrtValue(ptr_counter["next"])
+
+    fake_ort.OrtValue = _FakeOrtValueCls  # type: ignore[attr-defined]
+    fake_ort.RunOptions = _FakeRunOptions  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "onnxruntime", fake_ort)
+    monkeypatch.setattr(vocoder_mod.OrtSessionFactory, "create", staticmethod(lambda path, cfg: _FakeSession()))
+
+    meta = CodecMetaConfig(
+        sample_rate=44100,
+        frame_length=16,
+        hop_length=4,
+        num_codebooks=10,
+        stream_code_frames=21,
+        state_specs=(StateTensorSpec("s0", "s0_out", (1, 2), np.dtype(np.float32)),),
+    )
+    stream = _FakeStream()
+    vocoder = S2ProStreamingVocoder(
+        tmp_path / "decode.onnx",
+        meta,
+        backend="cuda",
+        device_id=0,
+        precision=PrecisionPolicy.LOSSLESS,
+        stream=stream,  # type: ignore[arg-type]
+    )
+
+    # 1. _load_cuda_states 中 H2D 失败时必须排空 CUDA 流，排空成功后声码器仍可恢复复用。
+    state_flags["fail_h2d"] = True
+    sync_before = state_flags["sync_count"]
+    with pytest.raises(RuntimeError, match="H2D"):
+        vocoder.reset({"s0": np.zeros((1, 2), dtype=np.float32)})
+    assert state_flags["sync_count"] == sync_before + 1
+    assert vocoder._failed is False
+
+    # 2. _run_cuda_window 中 run_with_iobinding 失败时必须排空 CUDA 流。
+    state_flags["fail_run"] = True
+    sync_before = state_flags["sync_count"]
+    chunk = np.zeros((21, 10), dtype=np.int64)
+    with pytest.raises(RuntimeError, match="CUDA 内核"):
+        vocoder.decode_chunk(chunk, frame_offset=0, is_final=False)
+    assert state_flags["sync_count"] == sync_before + 1
+    assert vocoder._failed is False
+
+    # 3. synchronize() 失败时必须将声码器置为毒化态，阻断一切后续复用，且 close() 不再二次同步。
+    state_flags["fail_sync"] = True
+    with pytest.raises(RuntimeError, match="cudaStreamSynchronize"):
+        vocoder.decode_chunk(chunk, frame_offset=0, is_final=False)
+    assert vocoder._failed is True
+
+    with pytest.raises(RuntimeError, match="禁止复用"):
+        vocoder.reset(None)
+    with pytest.raises(RuntimeError, match="禁止复用"):
+        vocoder.decode_chunk(chunk, frame_offset=0, is_final=False)
+    with pytest.raises(RuntimeError, match="禁止复用"):
+        vocoder.snapshot_state()
+    with pytest.raises(RuntimeError, match="禁止复用"):
+        vocoder.warmup()
+
+    sync_before_close = state_flags["sync_count"]
+    vocoder.close()
+    assert state_flags["sync_count"] == sync_before_close
 
 
 def test_multi_batch_context_reset_uses_vram_seq_rm(

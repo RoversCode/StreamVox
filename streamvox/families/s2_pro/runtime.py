@@ -130,7 +130,10 @@ class S2ProRuntime:
             request.n_ctx if request.n_ctx is not None else self.config.n_ctx,
         )
 
-        self._synthesize_lock = threading.RLock()
+        self._request_lock = threading.Lock()
+        self._active_token_lock = threading.Lock()
+        self._active_cancel_token: CancellationToken | None = None
+        self._active_shutdown_flag: threading.Event | None = None
         self._closed = False
         self._init_warmed = False
         self._active_adapters: tuple[MountedAdapter, ...] = ()
@@ -186,7 +189,8 @@ class S2ProRuntime:
             "codec_decode": self.ckpt_root / self.config.codec_decode_filename,
             "codec_meta": self.ckpt_root / self.config.codec_meta_filename,
         }
-        missing = [name for name, path in self.paths.items() if not path.exists()]
+        core_required = ("fast_gguf", "tokenizer", "codec_encode", "codec_decode", "codec_meta")
+        missing = [name for name in core_required if not self.paths[name].exists()]
         if missing:
             raise FileNotFoundError(f"S2-Pro 模型目录 {self.bundle_root} 缺少运行期资产：{missing}")
 
@@ -206,6 +210,10 @@ class S2ProRuntime:
             im_end_id=self.im_end_id,
             variants=bundle_result.variants,
         )
+        if self.subset_variant is None and not self.paths["slow_gguf"].is_file():
+            raise FileNotFoundError(
+                f"S2-Pro 模型目录 {self.bundle_root} 缺少默认 Slow 模型：{self.paths['slow_gguf']}"
+            )
         self.assets = S2ProAssets(
             self.ckpt_root,
             num_codebooks=self.num_codebooks,
@@ -391,8 +399,13 @@ class S2ProRuntime:
 
     def _configure_slow_logit_mapping(self) -> None:
         """配置 Slow 紧凑 logits 切片（存量包）或 4,097 行子集头直出索引映射。"""
-        assert self.slow_model is not None
+        assert self.slow_model is not None and self.slow_stage is not None
         if self.subset_variant is not None:
+            expected_rows = int(self.subset_variant.row_indices.size)
+            if self.slow_stage.subset_head is None and self.slow_model.vocab_size != expected_rows:
+                raise RuntimeError(
+                    f"Slow 子集头 GGUF 词表数 {self.slow_model.vocab_size} 与映射行数 {expected_rows} 不一致。"
+                )
             self._subset_row_indices: np.ndarray | None = self.subset_variant.row_indices
             self._slow_logit_slice: tuple[int, int] | None = None
             self._slow_slice_offset = 0
@@ -401,7 +414,7 @@ class S2ProRuntime:
             self._slow_allowed_extras: tuple[int, ...] = ()
             logger.info(
                 "[s2-pro] 已启用 Slow 子集音频头加速（%d 行专属 output.weight）",
-                int(self.subset_variant.row_indices.size),
+                expected_rows,
             )
             return
 
@@ -428,6 +441,31 @@ class S2ProRuntime:
         if self._closed:
             raise RuntimeError("S2ProRuntime 已关闭。")
 
+    def _acquire_request_lock(self, action: str) -> None:
+        """非阻塞获取请求级独占互斥锁，杜绝活动流期间同线程重入污染与跨线程卡死。"""
+        if not self._request_lock.acquire(blocking=False):
+            raise RuntimeError(f"S2ProRuntime 仍有活动合成请求，禁止并发执行 {action}。")
+
+    def _set_active_stream_cancel(
+        self,
+        token: CancellationToken | None,
+        shutdown_flag: threading.Event | None,
+    ) -> None:
+        """在细粒度锁保护下登记或清除当前活跃流式请求的取消令牌与关闭标记。"""
+        with self._active_token_lock:
+            self._active_cancel_token = token
+            self._active_shutdown_flag = shutdown_flag
+
+    def _cancel_active_stream(self) -> None:
+        """向当前正在运行的流式请求发送取消信号（若存在）。"""
+        with self._active_token_lock:
+            token = self._active_cancel_token
+            flag = self._active_shutdown_flag
+        if flag is not None:
+            flag.set()
+        if token is not None:
+            token.cancel()
+
     def _validate_adapter_mounts(self, mounts: Sequence[MountedAdapter]) -> None:
         """校验全部适配器挂载项的 stage 与格式是否受 S2-Pro 支持。"""
         for mount in mounts:
@@ -446,28 +484,42 @@ class S2ProRuntime:
             self._known_adapter_keys.setdefault(mount.adapter_id, set()).add(key)
             self._known_adapter_keys.setdefault(owner_voice, set()).add(key)
 
+    def _mount_adapters_locked(self, mounts: Sequence[MountedAdapter]) -> None:
+        """在已持有 ``_request_lock`` 的前提下热切换 Slow/Fast GGUF LoRA 适配器。"""
+        assert self.slow_stage is not None and self.fast_stage is not None
+        self._validate_adapter_mounts(mounts)
+        self._record_adapter_keys(mounts)
+        self.slow_stage.mount_adapters(mounts)
+        self.fast_stage.mount_adapters(mounts)
+        self._active_adapters = tuple(mounts)
+
     def mount_adapters(self, mounts: Sequence[MountedAdapter]) -> None:
         """热切换 Slow 与可选 Fast 阶段的 GGUF LoRA 适配器组合，底座零重载。
 
         Args:
             mounts: 目标激活的适配器挂载序列；空序列表示卸载全部 LoRA 回到纯底座。
+
+        Raises:
+            RuntimeError: 运行时已关闭或存在活动流式请求时抛出。
         """
-        with self._synthesize_lock:
+        self._acquire_request_lock("mount_adapters")
+        try:
             self._ensure_open()
-            assert self.slow_stage is not None and self.fast_stage is not None
-            self._validate_adapter_mounts(mounts)
-            self._record_adapter_keys(mounts)
-            self.slow_stage.mount_adapters(mounts)
-            self.fast_stage.mount_adapters(mounts)
-            self._active_adapters = tuple(mounts)
+            self._mount_adapters_locked(mounts)
+        finally:
+            self._request_lock.release()
 
     def preload_adapters(self, mounts: Sequence[MountedAdapter]) -> None:
         """将指定 LoRA 权重提前载入 Slow/Fast LRU 句柄池，不改变当前激活适配器。
 
         Args:
             mounts: 待预热的适配器挂载序列。
+
+        Raises:
+            RuntimeError: 运行时已关闭或存在活动流式请求时抛出。
         """
-        with self._synthesize_lock:
+        self._acquire_request_lock("preload_adapters")
+        try:
             self._ensure_open()
             assert self.slow_adapter_pool is not None and self.fast_adapter_pool is not None
             self._validate_adapter_mounts(mounts)
@@ -476,6 +528,8 @@ class S2ProRuntime:
                 key = AdapterKey(stage_id=mount.stage_id, adapter_id=mount.adapter_id, sha256=mount.sha256)
                 pool = self.slow_adapter_pool if mount.stage_id == "slow" else self.fast_adapter_pool
                 pool.get_or_load(key, mount.path)
+        finally:
+            self._request_lock.release()
 
     def evict_adapter(self, voice_id: str) -> None:
         """从 Slow/Fast 适配器池中安全驱逐指定音色关联的 LoRA 句柄。
@@ -484,11 +538,14 @@ class S2ProRuntime:
 
         Args:
             voice_id: 音色标识或适配器标识。
+
+        Raises:
+            RuntimeError: 存在活动流式请求时抛出，防止推理中途释放正在使用的原生句柄。
         """
-        with self._synthesize_lock:
+        self._acquire_request_lock("evict_adapter")
+        try:
             if self._closed:
                 return
-            assert self.slow_stage is not None and self.fast_stage is not None
             assert self.slow_adapter_pool is not None and self.fast_adapter_pool is not None
 
             keys = self._known_adapter_keys.pop(voice_id, set())
@@ -503,13 +560,13 @@ class S2ProRuntime:
                 remaining = tuple(
                     m for m in self._active_adapters if AdapterKey(m.stage_id, m.adapter_id, m.sha256) not in keys
                 )
-                self.slow_stage.mount_adapters(remaining)
-                self.fast_stage.mount_adapters(remaining)
-                self._active_adapters = remaining
+                self._mount_adapters_locked(remaining)
 
             for key in keys:
                 pool = self.slow_adapter_pool if key.stage_id == "slow" else self.fast_adapter_pool
                 pool.evict(key)
+        finally:
+            self._request_lock.release()
 
     def encode_reference_audio(self, audio_mono_44k: np.ndarray) -> np.ndarray:
         """将单声道 44.1kHz 参考音频编码为 ``(num_codebooks, T)`` 离散码本矩阵。
@@ -520,11 +577,14 @@ class S2ProRuntime:
         Returns:
             形状为 ``(num_codebooks, T)`` 的 ``int64`` 码本数组。
         """
-        with self._synthesize_lock:
+        self._acquire_request_lock("encode_reference_audio")
+        try:
             self._ensure_open()
             assert self.codec_encoder is not None
             encoded = self.codec_encoder.encode_audio(audio_mono_44k)
             return np.ascontiguousarray(encoded[0], dtype=np.int64)
+        finally:
+            self._request_lock.release()
 
     def prewarm_vocoder_for_reference(self, prompt_codes: np.ndarray) -> tuple[dict[str, np.ndarray], np.ndarray]:
         """在持久 Vocoder 线程上使用单条参考码本预热声码器状态并切出不足一窗的尾帧。
@@ -536,7 +596,8 @@ class S2ProRuntime:
             ``(decoder_state, decoder_tail_codes)`` 二元组；当参考不足一个流式窗口时
             ``decoder_state`` 为空字典、全部参考帧落入 ``decoder_tail_codes``。
         """
-        with self._synthesize_lock:
+        self._acquire_request_lock("prewarm_vocoder_for_reference")
+        try:
             self._ensure_open()
             assert self.pipeline is not None
             codes = np.asarray(prompt_codes, dtype=np.int64)
@@ -552,10 +613,13 @@ class S2ProRuntime:
             full_codes_tc = np.ascontiguousarray(codes[:, :full_frames].T, dtype=np.int64)
             _audio, state = self.pipeline.prewarm_vocoder(full_codes_tc, initial_state=None, is_final=False)
             return state, tail_codes
+        finally:
+            self._request_lock.release()
 
     def warmup_for_init(self) -> None:
         """执行最小合法全链路预热（Encoder + 持久线程 Vocoder + Slow/Fast GGUF），失败即清理。"""
-        with self._synthesize_lock:
+        self._acquire_request_lock("warmup_for_init")
+        try:
             self._ensure_open()
             if self._init_warmed:
                 return
@@ -613,11 +677,13 @@ class S2ProRuntime:
                     self.slow_stage.prefix_cache.invalidate_all()
                     self.fast_stage.reset_frame()
             except BaseException:
-                self.shutdown()
+                self._shutdown_locked()
                 raise
 
             self._init_warmed = True
             logger.info("[s2-pro] 初始化预热完成")
+        finally:
+            self._request_lock.release()
 
     def _sample_semantic_token(
         self,
@@ -793,9 +859,11 @@ class S2ProRuntime:
             非空一维连续 ``float32`` PCM 音频块数组。
         """
         stream_started_at = time.perf_counter()
-        self._synthesize_lock.acquire()
+        self._acquire_request_lock("stream_synthesis")
         prefix_prepared = False
         succeeded = False
+        shutdown_flag = threading.Event()
+        self._set_active_stream_cancel(None, shutdown_flag)
 
         try:
             self._ensure_open()
@@ -819,8 +887,8 @@ class S2ProRuntime:
             if not batches:
                 raise ValueError("文本预处理未产出可合成片段。")
 
-            # 1. 先切换 LoRA 适配器，再按新的 adapter_fingerprint 访问 L2 PrefixKVCache，彻底杜绝跨音色 KV 污染。
-            self.mount_adapters(effective_adapters)
+            # 1. 在持锁后切换 LoRA 适配器，再按新的 adapter_fingerprint 访问 L2 PrefixKVCache，彻底杜绝跨音色 KV 污染。
+            self._mount_adapters_locked(effective_adapters)
             if telemetry is not None:
                 telemetry.active_adapters = tuple(
                     m.adapter_id for m in effective_adapters if round(float(m.scale), 4) != 0.0
@@ -912,9 +980,15 @@ class S2ProRuntime:
             )
 
             producer_cancelled = False
+            producer_completed = False
 
             def _produce_frames(token: CancellationToken) -> Iterator[np.ndarray]:
-                nonlocal producer_cancelled
+                nonlocal producer_cancelled, producer_completed
+                self._set_active_stream_cancel(token, shutdown_flag)
+                if shutdown_flag.is_set():
+                    token.cancel()
+                    producer_cancelled = True
+                    return
                 assert self.slow_stage is not None
                 sampler = UnifiedSampler(seed=seed)
                 prefix_pos = role_prefix_len
@@ -1039,6 +1113,9 @@ class S2ProRuntime:
                         )
                         prefix_pos += end_len
 
+                if not producer_cancelled and not token.is_cancelled:
+                    producer_completed = True
+
             yield from self.pipeline.run_stream(
                 frame_producer=_produce_frames,
                 chunk_policy=chunk_policy,
@@ -1047,55 +1124,78 @@ class S2ProRuntime:
                 emit_empty_final_flush=False,
                 stream_started_at=stream_started_at,
             )
-            succeeded = not producer_cancelled
+            succeeded = producer_completed and not shutdown_flag.is_set()
         finally:
+            self._set_active_stream_cancel(None, None)
             try:
                 if prefix_prepared and self.slow_stage is not None and not self._closed:
                     self.slow_stage.prefix_cache.finish_request(succeeded=succeeded, target_seq_ids=(0,))
             finally:
-                self._synthesize_lock.release()
+                self._request_lock.release()
 
     def shutdown(self) -> None:
-        """按契约 §6 严格逆序幂等释放全部原生资源与 CUDA 流，支持部分初始化失败后安全调用。"""
-        with self._synthesize_lock:
-            if self._closed:
-                return
-            self._closed = True
-            self._init_warmed = False
-            self._active_adapters = ()
-            self._known_adapter_keys.clear()
+        """按契约 §6 严格逆序幂等释放全部原生资源与 CUDA 流，支持部分初始化失败后安全调用。
 
-            # 严格逆序：Pipeline(含 Vocoder) -> Stages(含 PrefixKVCache & Context) -> AdapterPool -> Models/Encoder -> CudaStream。
-            cleanup_targets = (
-                ("pipeline", self.pipeline, "close"),
-                ("vocoder", self.vocoder, "close"),
-                ("slow_stage", self.slow_stage, "close"),
-                ("fast_stage", self.fast_stage, "close"),
-                ("slow_adapter_pool", self.slow_adapter_pool, "clear"),
-                ("fast_adapter_pool", self.fast_adapter_pool, "clear"),
-                ("slow_model", self.slow_model, "close"),
-                ("fast_model", self.fast_model, "close"),
-                ("codec_encoder", self.codec_encoder, "close"),
-                ("vocoder_stream", self.vocoder_stream, "close"),
-            )
-            for name, obj, method in cleanup_targets:
-                if obj is None:
-                    continue
-                try:
-                    getattr(obj, method)()
-                except Exception as exc:
-                    logger.warning("[s2-pro] 关闭 %s 时发生异常：%s", name, exc)
+        若仍有活动流式请求，先向活跃取消令牌发取消信号并拒绝关闭（不置 ``_closed``、
+        不释放任何底层句柄），防止原生 use-after-free。
 
+        Raises:
+            RuntimeError: 存在尚未关闭的活动合成请求时抛出。
+        """
+        if self._closed:
+            return
+        self._cancel_active_stream()
+        if not self._request_lock.acquire(blocking=False):
+            raise RuntimeError("S2ProRuntime 仍有活动合成请求，请先关闭音频生成器再关闭运行时。")
+        try:
+            self._shutdown_locked()
+        finally:
+            self._request_lock.release()
+
+    def _shutdown_locked(self) -> None:
+        """在已持有 ``_request_lock`` 的前提下按契约 §6 严格逆序幂等释放全部资源。"""
+        if self._closed:
+            return
+        # 必须先关闭流水线并确保无活动请求；严禁吞掉 pipeline.close() 异常后继续销毁底层句柄。
+        if self.pipeline is not None:
+            self.pipeline.close()
             self.pipeline = None
-            self.vocoder = None
-            self.slow_stage = None
-            self.fast_stage = None
-            self.slow_adapter_pool = None
-            self.fast_adapter_pool = None
-            self.slow_model = None
-            self.fast_model = None
-            self.codec_encoder = None
-            self.vocoder_stream = None
+
+        self._closed = True
+        self._init_warmed = False
+        self._active_adapters = ()
+        self._known_adapter_keys.clear()
+        self._set_active_stream_cancel(None, None)
+
+        # 严格逆序：Vocoder -> Stages(含 PrefixKVCache & Context) -> AdapterPool -> Models/Encoder -> CudaStream。
+        cleanup_targets = (
+            ("vocoder", self.vocoder, "close"),
+            ("slow_stage", self.slow_stage, "close"),
+            ("fast_stage", self.fast_stage, "close"),
+            ("slow_adapter_pool", self.slow_adapter_pool, "clear"),
+            ("fast_adapter_pool", self.fast_adapter_pool, "clear"),
+            ("slow_model", self.slow_model, "close"),
+            ("fast_model", self.fast_model, "close"),
+            ("codec_encoder", self.codec_encoder, "close"),
+            ("vocoder_stream", self.vocoder_stream, "close"),
+        )
+        for name, obj, method in cleanup_targets:
+            if obj is None:
+                continue
+            try:
+                getattr(obj, method)()
+            except Exception as exc:
+                logger.warning("[s2-pro] 关闭 %s 时发生异常：%s", name, exc)
+
+        self.vocoder = None
+        self.slow_stage = None
+        self.fast_stage = None
+        self.slow_adapter_pool = None
+        self.fast_adapter_pool = None
+        self.slow_model = None
+        self.fast_model = None
+        self.codec_encoder = None
+        self.vocoder_stream = None
 
 
 __all__ = [

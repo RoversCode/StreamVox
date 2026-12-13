@@ -285,6 +285,7 @@ class S2ProStreamingVocoder:
         self._stream = stream if backend == "cuda" else None
         self._use_cuda_pingpong = backend == "cuda" and self._stream is not None
         self._closed = False
+        self._failed = False
         self._warmed_up = False
 
         self.session_config = build_decoder_session_config(
@@ -439,15 +440,36 @@ class S2ProStreamingVocoder:
             binding.bind_ortvalue_output(spec.output_name, dst_states[spec.input_name])
         return binding
 
+    def _guard_ready(self) -> None:
+        """卫语句校验声码器未关闭且未进入流同步故障毒化态。"""
+        if self._closed:
+            raise RuntimeError("S2ProStreamingVocoder 已关闭。")
+        if self._failed:
+            raise RuntimeError("S2ProStreamingVocoder 曾发生 CUDA 流同步失败，禁止复用残留缓冲。")
+
+    def _drain_after_failure(self, error: BaseException) -> None:
+        """入队或前向异常后排空独立 CUDA 流，防止在途 DMA 与下次请求锁页缓冲冲突。"""
+        if self._stream is None:
+            return
+        try:
+            self._stream.synchronize()
+        except BaseException as cleanup_error:
+            self._failed = True
+            error.add_note(f"S2-Pro 声码器故障后排空 CUDA 流失败，已毒化禁止复用：{cleanup_error}")
+
     def _reset_cuda_states_zero(self) -> None:
         """在 GPU 端通过 ``cudaMemsetAsync`` 零拷贝清零 24 个状态槽位 A。"""
         assert self._stream is not None
         self._stream.activate()
-        for spec in self._state_specs:
-            pinned = self._host_states[spec.input_name]
-            if pinned.nbytes > 0:
-                dst_ptr = int(self._state_slot_a[spec.input_name].data_ptr())  # type: ignore[attr-defined]
-                self._stream.memset_async(dst_ptr, 0, pinned.nbytes)
+        try:
+            for spec in self._state_specs:
+                pinned = self._host_states[spec.input_name]
+                if pinned.nbytes > 0:
+                    dst_ptr = int(self._state_slot_a[spec.input_name].data_ptr())  # type: ignore[attr-defined]
+                    self._stream.memset_async(dst_ptr, 0, pinned.nbytes)
+        except BaseException as error:
+            self._drain_after_failure(error)
+            raise
         self._active_slot = 0
 
     def _load_cuda_states(self, host_states: dict[str, np.ndarray]) -> None:
@@ -457,18 +479,32 @@ class S2ProStreamingVocoder:
         if missing:
             raise ValueError(f"声码器初始状态缺少张量：{missing}")
 
-        self._stream.activate()
+        prepared: list[tuple[StateTensorSpec, np.ndarray]] = []
         for spec in self._state_specs:
             arr = np.asarray(host_states[spec.input_name], dtype=spec.dtype)
             if tuple(arr.shape) != spec.shape:
                 raise ValueError(
                     f"声码器状态 {spec.input_name} 形状不匹配：期望 {spec.shape}，实际 {tuple(arr.shape)}。"
                 )
-            pinned = self._host_states[spec.input_name]
-            np.copyto(pinned.array, arr)
-            dst_ptr = int(self._state_slot_a[spec.input_name].data_ptr())  # type: ignore[attr-defined]
-            self._stream.copy_h2d_async(dst_ptr, pinned.data_ptr, pinned.nbytes)
-        self._stream.synchronize()
+            prepared.append((spec, arr))
+
+        self._stream.activate()
+        try:
+            for spec, arr in prepared:
+                pinned = self._host_states[spec.input_name]
+                np.copyto(pinned.array, arr)
+                dst_ptr = int(self._state_slot_a[spec.input_name].data_ptr())  # type: ignore[attr-defined]
+                self._stream.copy_h2d_async(dst_ptr, pinned.data_ptr, pinned.nbytes)
+        except BaseException as error:
+            self._drain_after_failure(error)
+            raise
+
+        try:
+            self._stream.synchronize()
+        except BaseException:
+            # 同步失败无法确认设备是否仍在读取锁页缓冲，必须置毒化位阻断后续复用。
+            self._failed = True
+            raise
         self._active_slot = 0
 
     def _reset_cpu_states_zero(self) -> None:
@@ -525,8 +561,7 @@ class S2ProStreamingVocoder:
 
     def warmup(self) -> None:
         """在唯一持久 Vocoder 线程中预热声码器与双槽绑定，消除首包算法探测抖动。"""
-        if self._closed:
-            raise RuntimeError("S2ProStreamingVocoder 已关闭。")
+        self._guard_ready()
         if self._warmed_up:
             return
         self.reset(None)
@@ -545,8 +580,7 @@ class S2ProStreamingVocoder:
             initial_state: 可选状态映射；除 24 项循环状态张量外，支持携带
                 ``DECODER_TAIL_CODES_KEY`` 注入参考音频预热残留尾帧。
         """
-        if self._closed:
-            raise RuntimeError("S2ProStreamingVocoder 已关闭。")
+        self._guard_ready()
 
         tail_codes: np.ndarray | None = None
         state_tensors: dict[str, np.ndarray] = {}
@@ -569,26 +603,23 @@ class S2ProStreamingVocoder:
         self._pending_codes = normalized_tail.copy()
         self._discard_frames = int(normalized_tail.shape[-1])
 
-    def _run_single_window(self, window_codes: np.ndarray, valid_frames: int) -> np.ndarray:
-        """执行单次固定窗口（<= ``stream_code_frames``）流式声码器前向。"""
+    def _run_cuda_window(self, window_codes: np.ndarray, valid_frames: int) -> np.ndarray:
+        """在独立非阻塞 CUDA 流上执行单窗双槽乒乓解码，并做好故障排空与毒化保护。"""
+        assert (
+            self._stream is not None
+            and self._session is not None
+            and self._host_indices is not None
+            and self._host_valid_frames is not None
+            and self._host_audio is not None
+            and self._host_valid_samples is not None
+            and self._dev_indices is not None
+            and self._dev_valid_frames is not None
+            and self._dev_audio is not None
+            and self._dev_valid_samples is not None
+        )
         chunk_frames = int(window_codes.shape[-1])
-        if chunk_frames > self.stream_code_frames:
-            raise ValueError(f"单窗帧数 {chunk_frames} 超过 stream_code_frames={self.stream_code_frames}。")
-
-        if self._use_cuda_pingpong:
-            assert (
-                self._stream is not None
-                and self._session is not None
-                and self._host_indices is not None
-                and self._host_valid_frames is not None
-                and self._host_audio is not None
-                and self._host_valid_samples is not None
-                and self._dev_indices is not None
-                and self._dev_valid_frames is not None
-                and self._dev_audio is not None
-                and self._dev_valid_samples is not None
-            )
-            self._stream.activate()
+        self._stream.activate()
+        try:
             if chunk_frames < self.stream_code_frames:
                 self._host_indices.array.fill(0)
             self._host_indices.array[..., :chunk_frames] = window_codes
@@ -618,11 +649,29 @@ class S2ProStreamingVocoder:
                 int(self._dev_valid_samples.data_ptr()),  # type: ignore[attr-defined]
                 self._host_valid_samples.nbytes,
             )
-            self._stream.synchronize()
-            self._active_slot ^= 1
+        except BaseException as error:
+            self._drain_after_failure(error)
+            raise
 
-            valid_samples = int(self._host_valid_samples.array[0])
-            return np.array(self._host_audio.array[..., :valid_samples].reshape(-1), dtype=np.float32, copy=True)
+        try:
+            self._stream.synchronize()
+        except BaseException:
+            # 同步失败无法确认设备是否仍在写锁页输出缓冲，必须置毒化位阻断后续复用。
+            self._failed = True
+            raise
+
+        self._active_slot ^= 1
+        valid_samples = int(self._host_valid_samples.array[0])
+        return np.array(self._host_audio.array[..., :valid_samples].reshape(-1), dtype=np.float32, copy=True)
+
+    def _run_single_window(self, window_codes: np.ndarray, valid_frames: int) -> np.ndarray:
+        """执行单次固定窗口（<= ``stream_code_frames``）流式声码器前向。"""
+        chunk_frames = int(window_codes.shape[-1])
+        if chunk_frames > self.stream_code_frames:
+            raise ValueError(f"单窗帧数 {chunk_frames} 超过 stream_code_frames={self.stream_code_frames}。")
+
+        if self._use_cuda_pingpong:
+            return self._run_cuda_window(window_codes, valid_frames)
 
         assert self._cpu_runner is not None
         if chunk_frames < self.stream_code_frames:
@@ -664,8 +713,7 @@ class S2ProStreamingVocoder:
             一维连续 ``float32`` PCM 音频数组。
         """
         _ = frame_offset
-        if self._closed:
-            raise RuntimeError("S2ProStreamingVocoder 已关闭。")
+        self._guard_ready()
 
         incoming = self._normalize_chunk_codes(codes_or_latent)
         if incoming.shape[-1] > 0:
@@ -700,18 +748,26 @@ class S2ProStreamingVocoder:
 
     def snapshot_state(self) -> dict[str, np.ndarray]:
         """导出当前 24 个声码器循环状态的主机独立副本（仅用于 ``create_voice`` 预热）。"""
-        if self._closed:
-            raise RuntimeError("S2ProStreamingVocoder 已关闭。")
+        self._guard_ready()
 
         if self._use_cuda_pingpong:
             assert self._stream is not None
             active_bank = self._state_slot_a if self._active_slot == 0 else self._state_slot_b
             self._stream.activate()
-            for spec in self._state_specs:
-                pinned = self._host_states[spec.input_name]
-                src_ptr = int(active_bank[spec.input_name].data_ptr())  # type: ignore[attr-defined]
-                self._stream.copy_d2h_async(pinned.data_ptr, src_ptr, pinned.nbytes)
-            self._stream.synchronize()
+            try:
+                for spec in self._state_specs:
+                    pinned = self._host_states[spec.input_name]
+                    src_ptr = int(active_bank[spec.input_name].data_ptr())  # type: ignore[attr-defined]
+                    self._stream.copy_d2h_async(pinned.data_ptr, src_ptr, pinned.nbytes)
+            except BaseException as error:
+                self._drain_after_failure(error)
+                raise
+
+            try:
+                self._stream.synchronize()
+            except BaseException:
+                self._failed = True
+                raise
             return {spec.input_name: self._host_states[spec.input_name].array.copy() for spec in self._state_specs}
 
         return {spec.input_name: self._cpu_states[spec.input_name].copy() for spec in self._state_specs}
@@ -722,7 +778,7 @@ class S2ProStreamingVocoder:
             return
         self._closed = True
 
-        if self._stream is not None:
+        if self._stream is not None and not self._failed:
             try:
                 self._stream.synchronize()
             except Exception:
