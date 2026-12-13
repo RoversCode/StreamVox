@@ -47,6 +47,13 @@ _ALLOWED_SYNTHESIZE_KEYS: frozenset[str] = frozenset({
     "max_new_tokens",
 })
 
+# 显式允许传入 None 以表示取消默认种子或关闭首块单独切分的可空合成参数键。
+_NULLABLE_SYNTHESIZE_KEYS: frozenset[str] = frozenset({
+    "first_chunk_frames",
+    "seed",
+    "sub_seed",
+})
+
 
 def _validate_positive_int(name: str, value: object) -> int:
     """校验参数为正整数（排除布尔值）。"""
@@ -251,8 +258,11 @@ class Qwen3TTSCloneFamily:
         Raises:
             ValueError: 任一参数类型、取值或上下界关系非法时抛出。
         """
+        # 过滤未知参数；除显式可空键外忽略值为 None 的项，避免上层默认占位覆盖运行时配置。
         normalized: dict[str, object] = {
-            key: value for key, value in model_kwargs.items() if key in _ALLOWED_SYNTHESIZE_KEYS
+            key: value
+            for key, value in model_kwargs.items()
+            if key in _ALLOWED_SYNTHESIZE_KEYS and (value is not None or key in _NULLABLE_SYNTHESIZE_KEYS)
         }
 
         if normalized.get("language") is not None:

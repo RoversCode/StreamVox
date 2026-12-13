@@ -684,12 +684,15 @@ class Qwen3Runtime:
             非空连续 1D ``float32`` PCM 音频块。
         """
         opts = options or {}
-        language = str(opts.get("language", "auto"))
-        icl = bool(opts.get("icl", False))
-        stream_mode = bool(opts.get("stream", True))
-        remove_meaningless = bool(opts.get("remove_meaningless_chars", False))
-        max_length = int(opts.get("max_length", self.config.max_length))
-        min_length = int(opts.get("min_length", self.config.min_length))
+        # 对非可空覆盖参数统一做显式 None 兜底，防止绕过归一化或透传 None 导致强转异常与语义漂移。
+        language = "auto" if opts.get("language") is None else str(opts["language"])
+        icl = False if opts.get("icl") is None else bool(opts["icl"])
+        stream_mode = True if opts.get("stream") is None else bool(opts["stream"])
+        remove_meaningless = (
+            False if opts.get("remove_meaningless_chars") is None else bool(opts["remove_meaningless_chars"])
+        )
+        max_length = self.config.max_length if opts.get("max_length") is None else int(opts["max_length"])
+        min_length = self.config.min_length if opts.get("min_length") is None else int(opts["min_length"])
         first_chunk_frames = opts.get("first_chunk_frames")
 
         if (
@@ -863,24 +866,33 @@ class Qwen3Runtime:
         """单段文本的自回归帧生产循环：Talker + Code Predictor 逐帧生成 ``[16]`` 码本。"""
         assert self.talker is not None and self.predictor is not None
         sc = self.config.sample_config
+        max_ctx_steps = self.talker.n_ctx - prompt_data.total_prompt_tokens - 1
 
+        # 采样与生成上限参数统一对 None 回落默认配置；seed 与 sub_seed 保留显式 None 表示关闭固定种子。
         talker_params = build_talker_sampling_params(
-            temperature=float(options.get("temperature", sc.temperature)),
-            top_p=float(options.get("top_p", sc.top_p)),
-            top_k=int(options.get("top_k", sc.top_k)),
-            min_p=float(options.get("min_p", sc.min_p)),
-            repeat_penalty=float(options.get("repeat_penalty", sc.repeat_penalty)),
+            temperature=sc.temperature if options.get("temperature") is None else float(options["temperature"]),
+            top_p=sc.top_p if options.get("top_p") is None else float(options["top_p"]),
+            top_k=sc.top_k if options.get("top_k") is None else int(options["top_k"]),
+            min_p=sc.min_p if options.get("min_p") is None else float(options["min_p"]),
+            repeat_penalty=(
+                sc.repeat_penalty if options.get("repeat_penalty") is None else float(options["repeat_penalty"])
+            ),
         )
         pred_params = build_predictor_sampling_params(
-            temperature=float(options.get("sub_temperature", sc.sub_temperature)),
-            top_p=float(options.get("sub_top_p", sc.sub_top_p)),
-            top_k=int(options.get("sub_top_k", sc.sub_top_k)),
+            temperature=(
+                sc.sub_temperature if options.get("sub_temperature") is None else float(options["sub_temperature"])
+            ),
+            top_p=sc.sub_top_p if options.get("sub_top_p") is None else float(options["sub_top_p"]),
+            top_k=sc.sub_top_k if options.get("sub_top_k") is None else int(options["sub_top_k"]),
         )
-        penalty_last_n = int(options.get("penalty_last_n", sc.penalty_last_n))
+        penalty_last_n = (
+            sc.penalty_last_n if options.get("penalty_last_n") is None else int(options["penalty_last_n"])
+        )
         seed = options.get("seed", sc.seed)
         sub_seed = options.get("sub_seed", sc.sub_seed)
-        max_steps = int(options.get("max_new_tokens", self.talker.n_ctx - prompt_data.total_prompt_tokens - 1))
-        max_steps = max(0, min(max_steps, self.talker.n_ctx - prompt_data.total_prompt_tokens - 1))
+        raw_max_steps = options.get("max_new_tokens")
+        max_steps = max_ctx_steps if raw_max_steps is None else int(raw_max_steps)
+        max_steps = max(0, min(max_steps, max_ctx_steps))
 
         talker_sampler = UnifiedSampler(seed=None if seed is None else int(seed))
         predictor_sampler = UnifiedSampler(seed=None if sub_seed is None else int(sub_seed))

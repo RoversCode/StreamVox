@@ -470,3 +470,183 @@ def test_delete_voices_evicts_before_deleting_disk_when_stream_active(tmp_path: 
         assert engine.list_voices() == []
         assert "evict_ok:bob" in state.events
 
+
+def test_engine_stream_qwen3_default_none_kwargs_and_explicit_none_overrides(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """经由 TTSEngine.stream() 透传默认 max_length/min_length=None 及显式 language/stream=None 时，Qwen3 必须保默认值并产出音频。"""
+    import threading
+    from streamvox.backends.device import build_execution_plan
+    from streamvox.backends.llama.runtime import LlamaContextConfig
+    from streamvox.backends.ort.session import OrtSessionConfig
+    from streamvox.families.qwen3 import (
+        CODEBOOK_VOCAB_SIZE,
+        LANGUAGE_MAP,
+        QWEN3_CLONE_06B_SPEC,
+        SPECIAL_TOKENS,
+        Qwen3Assets,
+        Qwen3CodePredictor,
+        Qwen3PromptBuilder,
+        Qwen3Runtime,
+        Qwen3TTSClone06BFamily,
+        Qwen3Talker,
+        Qwen3Vocoder,
+        load_qwen3_config,
+        preprocess_qwen3_text,
+    )
+    from streamvox.pipeline.scheduler import UnifiedStreamingPipeline
+    from streamvox.stages.gpu_ops import GpuLinearOps
+    from tests.test_family_qwen3 import (
+        _FakeAdapterPool,
+        _FakeLlamaModel,
+        _FakeVocoderRunner,
+        _StubTokenizer,
+        _create_fake_qwen3_core_dir,
+    )
+
+    model_dir = tmp_path / "qwen3_model"
+    model_dir.mkdir(parents=True, exist_ok=True)
+    (model_dir / "manifest.json").write_text(
+        json.dumps({"model": QWEN3_CLONE_06B_SPEC.model_name, "assets": []}),
+        encoding="utf-8",
+    )
+
+    core_06 = _create_fake_qwen3_core_dir(tmp_path, hidden_dim=16)
+    assets = Qwen3Assets(core_06)
+    fake_runner = _FakeVocoderRunner(backend="cpu", float_dtype=np.dtype(np.float32))
+    monkeypatch.setattr("streamvox.families.qwen3.vocoder.OrtGraphRunner", lambda *a, **kw: fake_runner)
+
+    family = Qwen3TTSClone06BFamily()
+    talker_model = _FakeLlamaModel(n_embd=16, vocab_size=3072)
+    pred_model = _FakeLlamaModel(n_embd=16, vocab_size=15 * CODEBOOK_VOCAB_SIZE)
+    vocoder = Qwen3Vocoder(tmp_path / "decoder.onnx", OrtSessionConfig(backend="cpu"), chunk_size=2)
+    pipeline = UnifiedStreamingPipeline(vocoder, max_inflight_chunks=2)
+
+    runtime = Qwen3Runtime.__new__(Qwen3Runtime)
+    runtime.model_dir = model_dir
+    runtime.model_spec = QWEN3_CLONE_06B_SPEC
+    runtime.model_name = QWEN3_CLONE_06B_SPEC.model_name
+    runtime.execution_plan = build_execution_plan("cpu", families=("llama", "onnx"), precision=PrecisionPolicy.LOSSLESS)
+    runtime.precision = PrecisionPolicy.LOSSLESS
+    runtime.text_preprocess_config = family.get_text_preprocess_config()
+    runtime.config = load_qwen3_config(QWEN3_CLONE_06B_SPEC)
+    runtime.config.chunk_size = 2
+    runtime.sample_rate = 24000
+    runtime._closed = False
+    runtime._init_warmed = True
+    runtime._request_lock = threading.Lock()
+    runtime._active_token_lock = threading.Lock()
+    runtime._active_cancel_token = None
+    runtime._active_request_cancel = None
+    runtime._active_mounts = ()
+    runtime._loaded_talker_keys = set()
+    runtime._loaded_predictor_keys = set()
+    runtime.gpu_ops = GpuLinearOps(backend="cpu")
+    runtime.tokenizer = _StubTokenizer()  # type: ignore[assignment]
+    runtime.assets = assets
+    runtime.prompt_builder = Qwen3PromptBuilder(runtime.tokenizer, assets)
+    runtime.codec_encoder = None
+    runtime.speaker_encoder = None
+    runtime.talker_model = talker_model  # type: ignore[assignment]
+    runtime.predictor_model = pred_model  # type: ignore[assignment]
+    runtime.talker_adapter_pool = _FakeAdapterPool()  # type: ignore[assignment]
+    runtime.predictor_adapter_pool = _FakeAdapterPool()  # type: ignore[assignment]
+    runtime.talker = Qwen3Talker(
+        model_id=runtime.model_name,
+        model=talker_model,  # type: ignore[arg-type]
+        assets=assets,
+        context_config=LlamaContextConfig(n_ctx=128, n_batch=64, n_ubatch=64, embeddings=True),
+    )
+    runtime.predictor = Qwen3CodePredictor(
+        model=pred_model,  # type: ignore[arg-type]
+        assets=assets,
+        context_config=LlamaContextConfig(n_ctx=64, n_batch=2, n_ubatch=2, embeddings=False),
+    )
+    runtime._cuda_stream = None
+    runtime.vocoder = vocoder
+    runtime.pipeline = pipeline
+    runtime.backend_status = BackendStatus(llama_backend="cpu", onnx_backend="cpu", onnx_sessions={})
+    runtime.runtime_info = RuntimeInfo(
+        model=runtime.model_name,
+        family="Qwen3TTSClone06BFamily",
+        bundle_loaded=True,
+        asset_count=1,
+        compat_fingerprint="fp-qwen3-engine-stream",
+    )
+
+    monkeypatch.setattr(family, "load_runtime", lambda _req: runtime)
+
+    preprocess_calls: list[dict[str, object]] = []
+    prompt_calls: list[dict[str, object]] = []
+    orig_preprocess = preprocess_qwen3_text
+    orig_build_prompt = runtime.prompt_builder.build_prompt
+
+    def _spy_preprocess(text: str, **kwargs: object):
+        preprocess_calls.append(dict(kwargs))
+        return orig_preprocess(text, **kwargs)
+
+    def _spy_build_prompt(*args: object, **kwargs: object):
+        prompt_calls.append(dict(kwargs))
+        return orig_build_prompt(*args, **kwargs)
+
+    monkeypatch.setattr("streamvox.families.qwen3.runtime.preprocess_qwen3_text", _spy_preprocess)
+    runtime.prompt_builder.build_prompt = _spy_build_prompt  # type: ignore[method-assign]
+
+    frame_logits = np.full((3072,), -100.0, dtype=np.float32)
+    frame_logits[5] = 100.0
+    eos_logits = np.full((3072,), -100.0, dtype=np.float32)
+    eos_logits[SPECIAL_TOKENS["EOS"]] = 100.0
+
+    voice = VoiceProfile(
+        voice_id="ref1",
+        model=runtime.model_name,
+        kind="prompt",
+        sample_rate=24000,
+        prompt_arrays={"speaker_embedding": np.full((16,), 0.25, dtype=np.float32)},
+        base_compat_fingerprint="fp-qwen3-engine-stream",
+    )
+
+    registry = FamilyRegistry({QWEN3_CLONE_06B_SPEC.model_name: family})
+    with TTSEngine(
+        str(model_dir),
+        device="cpu",
+        llama_backend="cpu",
+        onnx_provider="cpu",
+        voice_store_dir=tmp_path / "voices",
+        registry=registry,
+    ) as engine:
+        # 场景 1：复现公开默认入口（TTSEngine.stream 固定透传 max_length=None, min_length=None）。
+        talker_model.contexts[0].next_logits_queue.extend([frame_logits] * 6 + [eos_logits])
+        chunks_default = list(engine.stream("你好世界，默认流式参数测试。", voice=voice, icl=False, language="chinese"))
+        assert len(chunks_default) >= 1
+        assert all(chunk.dtype == np.float32 and chunk.size > 0 for chunk in chunks_default)
+        assert preprocess_calls[-1]["max_length"] == runtime.config.max_length
+        assert preprocess_calls[-1]["min_length"] == runtime.config.min_length
+        assert preprocess_calls[-1]["language"] == "chinese"
+        assert prompt_calls[-1]["stream"] is True
+        assert prompt_calls[-1]["lang_id"] == LANGUAGE_MAP["chinese"]
+
+        # 场景 2：显式传入 language=None / stream=None 及采样 None，不得把 stream 静默关成 False 或语言变成 "None"。
+        talker_model.contexts[0].next_logits_queue.extend([frame_logits] * 6 + [eos_logits])
+        chunks_none = list(
+            engine.stream(
+                "显式空参数回落测试。",
+                voice=voice,
+                language=None,
+                stream=None,
+                max_length=None,
+                min_length=None,
+                temperature=None,
+                top_k=None,
+                seed=None,
+                sub_seed=None,
+            )
+        )
+        assert len(chunks_none) >= 1
+        assert all(chunk.dtype == np.float32 and chunk.size > 0 for chunk in chunks_none)
+        assert preprocess_calls[-1]["language"] == "auto"
+        assert preprocess_calls[-1]["max_length"] == runtime.config.max_length
+        assert preprocess_calls[-1]["min_length"] == runtime.config.min_length
+        assert prompt_calls[-1]["stream"] is True
+
+

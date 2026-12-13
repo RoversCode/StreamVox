@@ -1311,4 +1311,198 @@ def test_review_regressions_multiseg_cancel_create_voice_lock_adapter_validation
         slim_rt.shutdown()
 
 
+def test_qwen3_none_kwargs_filtered_and_runtime_fallback(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """验证归一化过滤非可空 None 参数，且运行时直传 None 仍能安全回落默认配置并正常产出音频。"""
+    import threading
+    from streamvox.backends.ort.session import OrtSessionConfig
+
+    family = Qwen3TTSClone06BFamily()
+    normalized = family.normalize_synthesize_kwargs(
+        icl=None,
+        stream=None,
+        language=None,
+        max_length=None,
+        min_length=None,
+        remove_meaningless_chars=None,
+        first_chunk_frames=None,
+        temperature=None,
+        top_p=None,
+        top_k=None,
+        min_p=None,
+        repeat_penalty=None,
+        penalty_last_n=None,
+        seed=None,
+        sub_temperature=None,
+        sub_top_p=None,
+        sub_top_k=None,
+        sub_seed=None,
+        max_new_tokens=None,
+    )
+    # 仅显式可空键保留 None，其余非可空参数均应被过滤以避免覆盖运行时默认值。
+    assert normalized == {"first_chunk_frames": None, "seed": None, "sub_seed": None}
+
+    core_06 = _create_fake_qwen3_core_dir(tmp_path, hidden_dim=16)
+    assets = Qwen3Assets(core_06)
+    fake_runner = _FakeVocoderRunner(backend="cpu", float_dtype=np.dtype(np.float32))
+    monkeypatch.setattr("streamvox.families.qwen3.vocoder.OrtGraphRunner", lambda *a, **kw: fake_runner)
+
+    vocoder = Qwen3Vocoder(tmp_path / "decoder.onnx", OrtSessionConfig(backend="cpu"), chunk_size=2)
+    pipeline = UnifiedStreamingPipeline(vocoder, max_inflight_chunks=2)
+    talker_model = _FakeLlamaModel(n_embd=16, vocab_size=3072)
+    pred_model = _FakeLlamaModel(n_embd=16, vocab_size=15 * CODEBOOK_VOCAB_SIZE)
+
+    runtime = Qwen3Runtime.__new__(Qwen3Runtime)
+    runtime.model_dir = tmp_path
+    runtime.model_spec = QWEN3_CLONE_06B_SPEC
+    runtime.model_name = QWEN3_CLONE_06B_SPEC.model_name
+    runtime.execution_plan = build_execution_plan("cpu", families=("llama", "onnx"), precision=PrecisionPolicy.LOSSLESS)
+    runtime.precision = PrecisionPolicy.LOSSLESS
+    runtime.text_preprocess_config = family.get_text_preprocess_config()
+    runtime.config = load_qwen3_config(QWEN3_CLONE_06B_SPEC)
+    runtime.config.chunk_size = 2
+    runtime.sample_rate = 24000
+    runtime._closed = False
+    runtime._init_warmed = True
+    runtime._request_lock = threading.Lock()
+    runtime._active_token_lock = threading.Lock()
+    runtime._active_cancel_token = None
+    runtime._active_request_cancel = None
+    runtime._active_mounts = ()
+    runtime._loaded_talker_keys = set()
+    runtime._loaded_predictor_keys = set()
+    runtime.gpu_ops = GpuLinearOps(backend="cpu")
+    runtime.tokenizer = _StubTokenizer()  # type: ignore[assignment]
+    runtime.assets = assets
+    runtime.prompt_builder = Qwen3PromptBuilder(runtime.tokenizer, assets)
+    runtime.codec_encoder = None
+    runtime.speaker_encoder = None
+    runtime.talker_model = talker_model  # type: ignore[assignment]
+    runtime.predictor_model = pred_model  # type: ignore[assignment]
+    runtime.talker_adapter_pool = _FakeAdapterPool()  # type: ignore[assignment]
+    runtime.predictor_adapter_pool = _FakeAdapterPool()  # type: ignore[assignment]
+    runtime.talker = Qwen3Talker(
+        model_id=runtime.model_name,
+        model=talker_model,  # type: ignore[arg-type]
+        assets=assets,
+        context_config=LlamaContextConfig(n_ctx=128, n_batch=64, n_ubatch=64, embeddings=True),
+    )
+    runtime.predictor = Qwen3CodePredictor(
+        model=pred_model,  # type: ignore[arg-type]
+        assets=assets,
+        context_config=LlamaContextConfig(n_ctx=64, n_batch=2, n_ubatch=2, embeddings=False),
+    )
+    runtime._cuda_stream = None
+    runtime.vocoder = vocoder
+    runtime.pipeline = pipeline
+    runtime.backend_status = BackendStatus(llama_backend="cpu", onnx_backend="cpu", onnx_sessions={})
+    runtime.runtime_info = RuntimeInfo(
+        model=runtime.model_name,
+        family="Qwen3TTSClone06BFamily",
+        bundle_loaded=True,
+        asset_count=1,
+        compat_fingerprint="fp-qwen3-none-fallback",
+    )
+
+    # 注入 6 步高置信度有效帧与第 7 步 EOS，确保 max_new_tokens=None 时按 EOS 收敛并越过 lookahead 产出音频。
+    frame_logits = np.full((3072,), -100.0, dtype=np.float32)
+    frame_logits[5] = 100.0
+    eos_logits = np.full((3072,), -100.0, dtype=np.float32)
+    eos_logits[SPECIAL_TOKENS["EOS"]] = 100.0
+    talker_model.contexts[0].next_logits_queue.extend([frame_logits] * 6 + [eos_logits])
+
+    captured_preprocess: dict[str, Any] = {}
+    captured_prompt: dict[str, Any] = {}
+    captured_talker_sampling: dict[str, Any] = {}
+    captured_pred_sampling: dict[str, Any] = {}
+
+    orig_preprocess = preprocess_qwen3_text
+    orig_build_prompt = runtime.prompt_builder.build_prompt
+    orig_talker_params = build_talker_sampling_params
+    orig_pred_params = build_predictor_sampling_params
+
+    def _spy_preprocess(text: str, **kwargs: Any) -> Any:
+        captured_preprocess.update(kwargs)
+        return orig_preprocess(text, **kwargs)
+
+    def _spy_build_prompt(*args: Any, **kwargs: Any) -> Any:
+        captured_prompt.update(kwargs)
+        return orig_build_prompt(*args, **kwargs)
+
+    def _spy_talker_params(**kwargs: Any) -> Any:
+        captured_talker_sampling.update(kwargs)
+        return orig_talker_params(**kwargs)
+
+    def _spy_pred_params(**kwargs: Any) -> Any:
+        captured_pred_sampling.update(kwargs)
+        return orig_pred_params(**kwargs)
+
+    monkeypatch.setattr("streamvox.families.qwen3.runtime.preprocess_qwen3_text", _spy_preprocess)
+    monkeypatch.setattr("streamvox.families.qwen3.runtime.build_talker_sampling_params", _spy_talker_params)
+    monkeypatch.setattr("streamvox.families.qwen3.runtime.build_predictor_sampling_params", _spy_pred_params)
+    runtime.prompt_builder.build_prompt = _spy_build_prompt  # type: ignore[method-assign]
+
+    voice = VoiceProfile(
+        voice_id="ref_none",
+        model=runtime.model_name,
+        kind="prompt",
+        sample_rate=24000,
+        prompt_arrays={"speaker_embedding": np.full((16,), 0.2, dtype=np.float32)},
+    )
+    try:
+        # 绕过归一化直接传入全 None 选项，验证 runtime 侧双重兜底不崩溃且默认值不被破坏。
+        chunks = list(
+            runtime.synthesize_stream(
+                text="你好，空值参数兜底验证。",
+                voice=voice,
+                options={
+                    "language": None,
+                    "icl": None,
+                    "stream": None,
+                    "remove_meaningless_chars": None,
+                    "max_length": None,
+                    "min_length": None,
+                    "first_chunk_frames": None,
+                    "temperature": None,
+                    "top_p": None,
+                    "top_k": None,
+                    "min_p": None,
+                    "repeat_penalty": None,
+                    "penalty_last_n": None,
+                    "seed": None,
+                    "sub_temperature": None,
+                    "sub_top_p": None,
+                    "sub_top_k": None,
+                    "sub_seed": None,
+                    "max_new_tokens": None,
+                },
+            )
+        )
+        assert len(chunks) >= 1
+        assert sum(chunk.size for chunk in chunks) > 0
+        assert captured_preprocess["language"] == "auto"
+        assert captured_preprocess["max_length"] == runtime.config.max_length
+        assert captured_preprocess["min_length"] == runtime.config.min_length
+        assert captured_preprocess["remove_meaningless_chars"] is False
+        assert captured_prompt["stream"] is True
+        assert captured_prompt["icl"] is False
+        sc = runtime.config.sample_config
+        assert captured_talker_sampling == {
+            "temperature": sc.temperature,
+            "top_p": sc.top_p,
+            "top_k": sc.top_k,
+            "min_p": sc.min_p,
+            "repeat_penalty": sc.repeat_penalty,
+        }
+        assert captured_pred_sampling == {
+            "temperature": sc.sub_temperature,
+            "top_p": sc.sub_top_p,
+            "top_k": sc.sub_top_k,
+        }
+    finally:
+        runtime.shutdown()
+
+
+
 
