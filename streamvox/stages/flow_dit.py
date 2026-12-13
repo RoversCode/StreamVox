@@ -235,6 +235,11 @@ class FlowDiTStage:
             raise RuntimeError(f"FlowDiTStage({self.stage_id}) 未配置 OrtLoraManager，无法挂载 ONNX LoRA。")
 
         formats = {mount.format for mount in stage_mounts if round(mount.scale, 4) != 0.0}
+        if not formats:
+            self._active_mode = "base"
+            self._active_run_options = None
+            self._adapter_fingerprint = "base"
+            return
         if len(formats) > 1:
             raise ValueError("同一 FlowDiTStage 不能同时混挂 onnx_adapter 与 onnx_fixed_slot。")
         active_format = next(iter(formats))

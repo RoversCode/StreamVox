@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from contextlib import closing
 from dataclasses import dataclass
+import hashlib
+import json
 from pathlib import Path
 import sys
 import threading
@@ -512,6 +514,32 @@ def test_flow_dit_stage_switches_cleanly_between_base_and_fixed_slot(stub_backen
     assert base_runner.closed and slot_runner.closed
 
 
+def test_adapter_fingerprint_canonical_json_parity_and_flow_dit_zero_scale_guard() -> None:
+    """验证指纹公式与 Layer 5 json.dumps 逐字节一致，且全零 scale 挂载安全回切 base。"""
+    mount_a = MountedAdapter("a", "locdit", "onnx_fixed_slot", Path("a.safetensors"), "a" * 64, scale=1.0)
+    mount_zero = MountedAdapter("z", "locdit", "onnx_fixed_slot", Path("z.safetensors"), "z" * 64, scale=0.0)
+    mount_neg_zero = MountedAdapter("nz", "locdit", "onnx_fixed_slot", Path("nz.safetensors"), "n" * 64, scale=-0.0)
+
+    assert compute_adapter_fingerprint([mount_zero]) == "base"
+    assert compute_adapter_fingerprint([mount_neg_zero]) == "base"
+    assert compute_adapter_fingerprint([mount_a, mount_zero]) == compute_adapter_fingerprint([mount_a])
+
+    expected_payload = json.dumps([["locdit", "a" * 64, "1.0000"]], separators=(",", ":"), ensure_ascii=True).encode("ascii")
+    assert compute_adapter_fingerprint([mount_a]) == hashlib.sha256(expected_payload).hexdigest()
+
+    base_runner = FakeDiTRunner(scale_factor=1.0)
+    stage = FlowDiTStage(
+        stage_id="locdit",
+        estimator_path=Path("locdit_base.onnx"),
+        base_runner=base_runner,
+    )
+    # 即使未配置 lora_manager，仅含 scale=0.0 的挂载也应安全保持 base 且零崩溃。
+    stage.mount_adapters([mount_zero, mount_neg_zero])
+    assert stage.adapter_fingerprint == "base"
+    assert stage.active_execution_mode == "base"
+    stage.close()
+
+
 # ---------------------------------------------------------------------------
 # 4. UnifiedSampler（Standard / CFG / Slice / RAS）测试
 # ---------------------------------------------------------------------------
@@ -600,6 +628,32 @@ def test_unified_sampler_slice_cfg_and_ras_reuse() -> None:
     assert sampler.sample_with_ras(ras_logits, primary, fallback, recent_window=[0, 0], eos_token=0) == 0
 
 
+def test_unified_sampler_topk_tie_breaking_matches_full_stable_sort() -> None:
+    """验证 _select_and_sort_topk 在阈值处存在大量并列分数时，与全量 stable argsort 逐位一致。"""
+    # 构造阈值（5.0）与上方（8.0）均含大量并列分数及 -inf 的极端数组。
+    tied_scores = np.array(
+        [5.0, 2.0, 8.0, 5.0, -np.inf, 8.0, 5.0, 5.0, 1.0, 5.0, 8.0, 5.0],
+        dtype=np.float32,
+    )
+    for k in (1, 2, 3, 4, 5, 6, 8, 10):
+        got_idx, got_scores = UnifiedSampler._select_and_sort_topk(tied_scores, k)
+        ref_order = np.argsort(-tied_scores, kind="stable")[:k]
+        assert np.array_equal(got_idx, ref_order)
+        assert np.array_equal(got_scores, tied_scores[ref_order])
+
+    # float64 概率分布（Breeze cfg_depth_order 路径）同样严格一致。
+    tied_probs = np.array([0.1, 0.25, 0.1, 0.25, 0.1, 0.1, 0.1], dtype=np.float64)
+    got_idx64, got_p64 = UnifiedSampler._select_and_sort_topk(tied_probs, 4)
+    ref_order64 = np.argsort(-tied_probs, kind="stable")[:4]
+    assert np.array_equal(got_idx64, ref_order64)
+    assert np.array_equal(got_p64, tied_probs[ref_order64])
+
+    # NaN 必须立即显式报错而非静默截断。
+    nan_scores = np.array([1.0, np.nan, 2.0, 3.0], dtype=np.float32)
+    with pytest.raises(RuntimeError, match="NaN"):
+        UnifiedSampler._select_and_sort_topk(nan_scores, 2)
+
+
 # ---------------------------------------------------------------------------
 # 5. PrefixKVCache LoRA 防污染与热/温命中测试
 # ---------------------------------------------------------------------------
@@ -683,6 +737,43 @@ def test_prefix_kv_cache_lora_fingerprint_isolation_and_vram_reuse() -> None:
     assert prefill_calls == ["base:0", "a10:0", "a05:0"]
     cache.finish_request(succeeded=False, target_seq_ids=(0,))
     assert cache.active_key is None
+
+
+def test_prefix_kv_cache_evicts_corrupt_host_snapshot_on_restore_failure() -> None:
+    """验证主机温态快照恢复返回 <=0 时立即驱逐坏条目并释放字节预算，防止重复踩坑。"""
+
+    class CorruptRestoreContext(FakeLlamaContext):
+        def import_seq_state(self, seq_id: int, data: bytes | bytearray | memoryview) -> int:
+            self.memory_ops.append(("import_fail", seq_id, len(data)))
+            return 0
+
+    ctx = CorruptRestoreContext(FakeContextConfig(n_ctx=128))
+    cache = PrefixKVCache(ctx, stage_id="backbone", model_id="breeze", max_host_bytes=1024)
+    key = PrefixCacheKey("breeze", "backbone", "base", "corrupt_ref", 128, 1)
+    cache.put_host_snapshot(key, prefix_length=12, snapshot=b"corrupt_bytes")
+    assert cache.host_cached_bytes == len(b"corrupt_bytes")
+
+    prefill_runs = 0
+
+    def _prefill(_seq: int) -> int:
+        nonlocal prefill_runs
+        prefill_runs += 1
+        return 12
+
+    # 首次尝试恢复失败：自动驱逐坏快照、释放字节预算并安全回落到 prefill_fn。
+    plen, hit = cache.prepare_for_request(key, target_seq_ids=(0,), prefill_fn=_prefill)
+    assert (plen, hit) == (12, False)
+    assert prefill_runs == 1
+    assert cache.host_cached_bytes == 0
+    cache.finish_request(succeeded=False, target_seq_ids=(0,))
+
+    # 坏快照已被驱逐，下次请求不再重复调用 import_seq_state。
+    import_fail_count_before = sum(1 for op in ctx.memory_ops if op[0] == "import_fail")
+    assert import_fail_count_before == 1
+    cache.prepare_for_request(key, target_seq_ids=(0,), prefill_fn=_prefill)
+    import_fail_count_after = sum(1 for op in ctx.memory_ops if op[0] == "import_fail")
+    assert import_fail_count_after == 1
+    cache.finish_request(succeeded=True, target_seq_ids=(0,))
 
 
 # ---------------------------------------------------------------------------
@@ -868,6 +959,63 @@ def test_unified_pipeline_bounded_backpressure() -> None:
     for emitted_idx, seen_produced in enumerate(produced_chunks_at_yield, start=1):
         assert seen_produced <= emitted_idx + 2
     pipeline.close()
+
+
+def test_unified_pipeline_reset_failure_blocks_dirty_decode_and_cancel_skips_queued_jobs() -> None:
+    """验证 reset 失败绝不在脏状态上跑 decode_chunk，且早停取消跳过未开始的排队解码任务。"""
+
+    class ResetFailingVocoder(FakeStreamingVocoder):
+        def reset(self, initial_state: dict[str, np.ndarray] | None = None) -> None:
+            time.sleep(0.02)
+            super().reset(initial_state)
+            raise RuntimeError("reset_boom")
+
+    bad_vocoder = ResetFailingVocoder()
+    bad_pipeline = UnifiedStreamingPipeline(bad_vocoder, max_inflight_chunks=2)
+    with pytest.raises(RuntimeError, match="reset_boom"):
+        list(
+            bad_pipeline.run_stream(
+                frame_producer=lambda _tok: (np.zeros((2,), dtype=np.int64) for _ in range(4)),
+                chunk_policy=ChunkPolicy(steady_frames=1),
+            )
+        )
+    # 即使主线程在 reset 尚未完成前已排入首块 decode_job，也不得在脏 Vocoder 上执行 decode_chunk。
+    assert bad_vocoder.decode_calls == []
+    bad_pipeline.close()
+
+    # 取消跳过测试：当第一个块正在耗时解码且后续块已在队列排队时提前关闭，排队块不得继续跑 decode_chunk。
+    first_started = threading.Event()
+    release_first = threading.Event()
+
+    class BlockingFirstChunkVocoder(FakeStreamingVocoder):
+        def decode_chunk(self, codes_or_latent: np.ndarray, *, frame_offset: int, is_final: bool = False) -> np.ndarray:
+            if frame_offset == 1:
+                first_started.set()
+                release_first.wait(timeout=1.0)
+            return super().decode_chunk(codes_or_latent, frame_offset=frame_offset, is_final=is_final)
+
+    slow_vocoder = BlockingFirstChunkVocoder()
+    slow_pipeline = UnifiedStreamingPipeline(slow_vocoder, max_inflight_chunks=4)
+    gen = slow_pipeline.run_stream(
+        frame_producer=lambda _tok: (np.full((2,), i, dtype=np.int64) for i in range(6)),
+        chunk_policy=ChunkPolicy(steady_frames=1),
+    )
+    # 取走首块（offset=0），再推进到第 2 块开始阻塞且队列中已有后续排队块时关闭生成器。
+    _first = next(gen)
+
+    def _release_soon() -> None:
+        first_started.wait(timeout=1.0)
+        time.sleep(0.01)
+        release_first.set()
+
+    releaser = threading.Thread(target=_release_soon, daemon=True)
+    releaser.start()
+    _second = next(gen)
+    gen.close()
+    releaser.join(timeout=1.0)
+    # 队列里未被消费的块在 cancel 后应直接跳过，绝不会把全部 6 块都解码完。
+    assert len(slow_vocoder.decode_calls) < 6
+    slow_pipeline.close()
 
 
 # ---------------------------------------------------------------------------

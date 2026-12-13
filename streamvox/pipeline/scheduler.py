@@ -155,8 +155,17 @@ class UnifiedStreamingPipeline:
         try:
             self._ensure_open()
             assert self._executor is not None
-            # 单线程执行器严格 FIFO：先排入 reset，再排入首个 decode_chunk，零额外同步等待。
-            reset_future: Future[None] = self._executor.submit(self.vocoder.reset, initial_vocoder_state)
+            reset_failed = threading.Event()
+
+            def _reset_job() -> None:
+                try:
+                    self.vocoder.reset(initial_vocoder_state)
+                except BaseException:
+                    reset_failed.set()
+                    raise
+
+            # 单线程执行器严格 FIFO：先排入 reset，再排入首个 decode_chunk；若 reset 失败则后续 decode 自动跳过。
+            reset_future: Future[None] = self._executor.submit(_reset_job)
             producer_iter = iter(frame_producer(token))
             submitted_frame_offset = 0
             last_frame_shape: tuple[int, ...] | None = None
@@ -168,6 +177,8 @@ class UnifiedStreamingPipeline:
                 payload = np.array(chunk_arr, copy=True, order="C")
 
                 def _decode_job() -> tuple[np.ndarray, float]:
+                    if reset_failed.is_set() or token.is_cancelled:
+                        return np.empty((0,), dtype=np.float32), 0.0
                     t0 = time.perf_counter()
                     pcm = self.vocoder.decode_chunk(payload, frame_offset=offset, is_final=is_final)
                     dt = time.perf_counter() - t0
@@ -177,9 +188,8 @@ class UnifiedStreamingPipeline:
 
             def _harvest_one() -> np.ndarray | None:
                 nonlocal first_chunk_recorded, total_samples, total_vocoder_s, chunks_emitted
-                # 先确保初始化 reset 异常不会被吞掉。
-                if reset_future.done():
-                    reset_future.result()
+                # reset 在单线程 FIFO 中必先于一切 decode_job 完成，直接检验可确保 reset 异常绝不被吞或误解码。
+                reset_future.result()
                 pcm, dt = inflight.popleft().result()
                 total_vocoder_s += dt
                 if pcm.size == 0:
@@ -223,13 +233,16 @@ class UnifiedStreamingPipeline:
 
             # 正常结束且未取消：刷出剩余尾帧或按需发送空尾部 flush 触发 lookahead 输出。
             if not token.is_cancelled:
-                tail = scheduler.flush()
-                if tail is not None:
-                    _submit_decode(tail, submitted_frame_offset, True)
-                    submitted_frame_offset += int(tail.shape[0])
-                elif emit_empty_final_flush and frames_generated > 0 and last_frame_shape is not None and last_frame_dtype is not None:
-                    empty_tail = np.empty((0, *last_frame_shape), dtype=last_frame_dtype)
-                    _submit_decode(empty_tail, submitted_frame_offset, True)
+                final_chunk = self._build_final_chunk(
+                    scheduler=scheduler,
+                    emit_empty_final_flush=emit_empty_final_flush,
+                    frames_generated=frames_generated,
+                    last_frame_shape=last_frame_shape,
+                    last_frame_dtype=last_frame_dtype,
+                )
+                if final_chunk is not None:
+                    _submit_decode(final_chunk, submitted_frame_offset, True)
+                    submitted_frame_offset += int(final_chunk.shape[0])
 
                 # 确保 reset 阶段异常即使在零帧情况下也会正确上抛。
                 reset_future.result()
@@ -246,10 +259,13 @@ class UnifiedStreamingPipeline:
                         close_producer()
                     except Exception:
                         pass
-            # 无论正常退出、提前 .close() 还是异常中止，必须排空在途 Vocoder 任务才允许释放锁。
-            pending_futures = list(inflight)
+            # 先尝试取消尚未开始执行的排队解码任务，避免早停浪费重型 Vocoder 算力，再等待在途任务排空。
+            pending_futures = []
             if "reset_future" in locals():
-                pending_futures.insert(0, reset_future)
+                pending_futures.append(reset_future)
+            for fut in inflight:
+                fut.cancel()
+                pending_futures.append(fut)
             if pending_futures:
                 wait(pending_futures)
             inflight.clear()
@@ -263,6 +279,25 @@ class UnifiedStreamingPipeline:
                 telemetry.audio_seconds = total_samples / float(sample_rate)
 
             self._stream_lock.release()
+
+    @staticmethod
+    def _build_final_chunk(
+        *,
+        scheduler: ChunkScheduler,
+        emit_empty_final_flush: bool,
+        frames_generated: int,
+        last_frame_shape: tuple[int, ...] | None,
+        last_frame_dtype: np.dtype | None,
+    ) -> np.ndarray | None:
+        """汇总流末尾剩余尾帧，或在启用 lookahead 刷新时构造零帧终结块。"""
+        tail = scheduler.flush()
+        if tail is not None:
+            return tail
+        if not emit_empty_final_flush or frames_generated <= 0:
+            return None
+        if last_frame_shape is None or last_frame_dtype is None:
+            return None
+        return np.empty((0, *last_frame_shape), dtype=last_frame_dtype)
 
     def close(self) -> None:
         """幂等关闭流水线：等待在途任务结束后在持久 Vocoder 线程关闭声码器并退出线程池。"""

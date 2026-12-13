@@ -172,16 +172,18 @@ class PrefixKVCache:
         # 3. 主机温态快照命中：通过 seq 级状态 API 恢复，避免全上下文拷贝。
         host_entry = self._host_lru.get(key)
         if host_entry is not None and host_entry.host_snapshot is not None:
-            self._host_lru.move_to_end(key)
             self._clear_work_sequences(seq_ids)
             restored = self._context.import_seq_state(primary_seq, host_entry.host_snapshot)
             if restored > 0:
+                self._host_lru.move_to_end(key)
                 prefix_len = host_entry.prefix_length
                 self._fan_out_prefix(primary_seq, aux_seqs, prefix_len)
                 self._active_entry = PrefixSlotEntry(key=key, prefix_length=prefix_len, vram_seq_id=primary_seq)
                 self._promote_to_vram_slot(key, primary_seq, prefix_len)
                 self._in_request = True
                 return prefix_len, True
+            # 快照已损坏或与底层状态不兼容：立刻驱逐并归还主机缓存预算，防止后续同键重复踩坑。
+            self._evict_host_entry(key)
 
         # 4. 全部未命中（包括 LoRA 切换或 scale 变动导致指纹不匹配）：清理工作序列并执行回调现算。
         self._active_entry = None
@@ -314,14 +316,18 @@ class PrefixKVCache:
         snapshot = self._context.export_seq_state(entry.vram_seq_id)
         self._store_host_snapshot(entry.key, entry.prefix_length, snapshot)
 
+    def _evict_host_entry(self, key: PrefixCacheKey) -> None:
+        """从主机温态 LRU 缓存移除指定条目并扣减已占用字节数。"""
+        removed = self._host_lru.pop(key, None)
+        if removed is not None and removed.host_snapshot is not None:
+            self._host_bytes -= len(removed.host_snapshot)
+
     def _store_host_snapshot(self, key: PrefixCacheKey, prefix_length: int, snapshot: bytearray) -> None:
         """按字节预算写入主机 LRU 缓存，超限时淘汰最久未用条目。"""
         size = len(snapshot)
         if self.max_host_bytes <= 0 or size == 0 or size > self.max_host_bytes:
             return
-        existing = self._host_lru.pop(key, None)
-        if existing is not None and existing.host_snapshot is not None:
-            self._host_bytes -= len(existing.host_snapshot)
+        self._evict_host_entry(key)
         while self._host_lru and self._host_bytes + size > self.max_host_bytes:
             _old_key, old_entry = self._host_lru.popitem(last=False)
             if old_entry.host_snapshot is not None:

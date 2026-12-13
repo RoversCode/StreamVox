@@ -285,30 +285,16 @@ def segment_text(
             if current:
                 segments.append(current)
                 current = ""
-            sentence_ranges = _find_ranges_with_pattern(sentence, special_pattern)
-            clauses = _split_by_pattern(sentence, clause_pattern, protected_ranges=sentence_ranges)
-            clause_buffer = ""
-            for clause in clauses:
-                if measure(clause) > max_length:
-                    if clause_buffer:
-                        segments.append(clause_buffer)
-                        clause_buffer = ""
-                    segments.extend(
-                        _force_split(
-                            clause,
-                            max_length,
-                            measure,
-                            tokenizer,
-                            special_pattern=special_pattern,
-                        )
-                    )
-                elif clause_buffer and measure(clause_buffer + clause) > max_length:
-                    segments.append(clause_buffer)
-                    clause_buffer = clause
-                else:
-                    clause_buffer += clause
-            if clause_buffer:
-                segments.append(clause_buffer)
+            segments.extend(
+                _split_long_sentence(
+                    sentence,
+                    max_length=max_length,
+                    measure=measure,
+                    tokenizer=tokenizer,
+                    clause_pattern=clause_pattern,
+                    special_pattern=special_pattern,
+                )
+            )
             continue
 
         if current and measure(current + sentence) > max_length:
@@ -322,6 +308,39 @@ def segment_text(
 
     merged_segments = _merge_short_segments(segments, min_length, max_length, measure)
     return [segment.strip() for segment in merged_segments if segment.strip()]
+
+
+def _split_long_sentence(
+    sentence: str,
+    *,
+    max_length: int,
+    measure: Callable[[str], int],
+    tokenizer: Any | None,
+    clause_pattern: re.Pattern[str],
+    special_pattern: re.Pattern[str] | None,
+) -> list[str]:
+    """将超过长度上限的单句按子句优先、必要时强制截断为若干片段。"""
+    sentence_ranges = _find_ranges_with_pattern(sentence, special_pattern)
+    clauses = _split_by_pattern(sentence, clause_pattern, protected_ranges=sentence_ranges)
+    parts: list[str] = []
+    clause_buffer = ""
+
+    for clause in clauses:
+        if measure(clause) > max_length:
+            if clause_buffer:
+                parts.append(clause_buffer)
+                clause_buffer = ""
+            parts.extend(_force_split(clause, max_length, measure, tokenizer, special_pattern=special_pattern))
+            continue
+        if clause_buffer and measure(clause_buffer + clause) > max_length:
+            parts.append(clause_buffer)
+            clause_buffer = clause
+            continue
+        clause_buffer += clause
+
+    if clause_buffer:
+        parts.append(clause_buffer)
+    return parts
 
 
 def _clean_regular_text(text: str) -> str:

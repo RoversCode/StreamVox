@@ -305,16 +305,37 @@ class UnifiedSampler:
 
     @staticmethod
     def _select_and_sort_topk(scores: np.ndarray, top_k: int) -> tuple[np.ndarray, np.ndarray]:
-        """仅在 top_k 候选子集上执行降序稳定排序。"""
+        """以 O(V + K log K) 选出并降序稳定排序 top_k 候选，保证并列分数严格按原词表索引升序。"""
+        if np.isnan(scores).any():
+            raise RuntimeError("采样分数包含 NaN，请检查模型数值。")
         size = scores.size
-        if 0 < top_k < size:
-            part_indices = np.argpartition(scores, size - top_k)[size - top_k :]
-            part_scores = scores[part_indices]
-            # 对负分数做稳定排序，保持并列分数按原词表序号升序。
-            sub_order = np.argsort(-part_scores, kind="stable")
-            return part_indices[sub_order], part_scores[sub_order]
-        order = np.argsort(-scores, kind="stable")
-        return order, scores[order]
+        if not (0 < top_k < size):
+            order = np.argsort(-scores, kind="stable")
+            return order, scores[order]
+
+        # 使用阈值切分取代直接 argpartition 下标截取，杜绝阈值处并列分数的分区随机顺序破坏等价性。
+        threshold = np.partition(scores, size - top_k)[size - top_k]
+        above = np.flatnonzero(scores > threshold)
+        if above.size > 0:
+            above_scores = scores[above]
+            sub_order = np.argsort(-above_scores, kind="stable")
+            sorted_above_idx = above[sub_order]
+            sorted_above_scores = above_scores[sub_order]
+        else:
+            sorted_above_idx = np.empty(0, dtype=np.intp)
+            sorted_above_scores = np.empty(0, dtype=scores.dtype)
+
+        need = top_k - sorted_above_idx.size
+        if need <= 0:
+            return sorted_above_idx[:top_k], sorted_above_scores[:top_k]
+
+        # flatnonzero 天然按原词表下标严格升序返回，直接取前 need 项即可与全量 stable argsort 逐位一致。
+        tied = np.flatnonzero(scores == threshold)[:need]
+        tied_scores = np.full(tied.size, threshold, dtype=scores.dtype)
+        return (
+            np.concatenate((sorted_above_idx, tied)),
+            np.concatenate((sorted_above_scores, tied_scores)),
+        )
 
     def _sample_from_sorted_scores(
         self,

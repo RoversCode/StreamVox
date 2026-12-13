@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import hashlib
+import json
 import math
 from pathlib import Path
 from typing import Literal, Protocol, Sequence
@@ -55,22 +56,17 @@ except ImportError:
             mounts: 当前阶段或模型激活的适配器序列。
 
         Returns:
-            无激活适配器时固定返回 ``"base"``；否则返回规范化元组对应的 SHA256 十六进制摘要。
+            无激活适配器时固定返回 ``"base"``；否则返回与 Layer 5 权威实现逐字节一致的 SHA256 摘要。
         """
-        items: list[tuple[str, str, float]] = []
-        for mount in mounts:
-            quantized_scale = round(float(mount.scale), 4)
-            # scale 为 0 时对线性层输出零增量，等价于未激活该适配器。
-            if quantized_scale == 0.0:
-                continue
-            items.append((mount.stage_id, mount.sha256, quantized_scale))
-        if not items:
+        canonical = sorted(
+            (mount.stage_id, mount.sha256, f"{round(float(mount.scale), 4):.4f}")
+            for mount in mounts
+            if round(float(mount.scale), 4) != 0.0
+        )
+        if not canonical:
             return "base"
-        items.sort()
-        digest = hashlib.sha256()
-        for stage_id, sha256_hex, scale_q in items:
-            digest.update(f"{stage_id}:{sha256_hex}:{scale_q:.4f};".encode("utf-8"))
-        return digest.hexdigest()
+        payload = json.dumps(canonical, separators=(",", ":"), ensure_ascii=True).encode("ascii")
+        return hashlib.sha256(payload).hexdigest()
 
 
 class AdapterAwareStage(Protocol):
