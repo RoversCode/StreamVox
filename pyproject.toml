@@ -44,7 +44,8 @@ streamvox-release-plan = "streamvox.build_release:main"
 streamvox-release-artifacts = "streamvox.release_artifacts:main"
 streamvox-release-matrix = "streamvox.release_matrix:main"
 streamvox-package-release = "streamvox.package_release:main"
-streamvox-model-manifest = "streamvox.model_bundle:main"
+streamvox-model-manifest = "streamvox.assets.model_bundle:main"
+streamvox-voice = "streamvox.assets.voice_bundle:main"
 streamvox-native-assets = "streamvox.native_assets:main"
 
 [project.optional-dependencies]
@@ -90,5 +91,5 @@ include = ["streamvox", "streamvox.*", "streamvox_runtime", "streamvox_runtime.*
 "streamvox" = [
     "bin/*.so", "bin/*.so.*", "bin/*.dll", "bin/*.dylib",
     "bin/native-manifest.json",
-    "models/config/*.yaml", "models/config/*.yml",
+    "families/config/*.yaml", "families/config/*.yml",
 ]

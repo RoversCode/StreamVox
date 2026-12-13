@@ -1,6 +1,7 @@
+"""验证参考音频规整哈希、VoiceStore 热冷资产分离、TTSEngine.get_voice 与模型家族 create_voice 契约。"""
+
 from __future__ import annotations
 
-from dataclasses import dataclass
 from pathlib import Path
 import tempfile
 import types
@@ -9,61 +10,54 @@ from unittest.mock import patch
 
 import numpy as np
 
+from streamvox.assets.prompt_audio import (
+    build_voice_reference,
+    compute_prompt_audio_sha256,
+    normalize_prompt_audio,
+)
+from streamvox.assets.voice_bundle import VoiceProfile
+from streamvox.assets.voice_store import VoiceStore
 from streamvox.engine import TTSEngine
-from streamvox.models.base import BasePromptAsset, PromptCacheRecord, PromptReference, SerializedPromptAsset
-from streamvox.models.s2_pro.adapter import S2Pro4BGGUFAdapter
-from streamvox.models.voxcpm2.adapter import VoxCPM2GGUFAdapter
-from streamvox.models.voxcpm2.runtime import VoxCPM2PromptAsset, serialize_prompt_asset
-from streamvox.prompt_audio import build_prompt_reference, compute_prompt_audio_sha256, normalize_prompt_audio
-from streamvox.prompt_cache import PromptCache
+from streamvox.families.base import RuntimeInfo
+from streamvox.families.s2_pro import S2Pro4BGGUFFamily, S2ProRuntime
+from streamvox.families.voxcpm2 import VoxCPM2Family, VoxCPM2GGUFRuntime
 
 
-@dataclass(slots=True)
-class FakePromptAsset(BasePromptAsset):
-    marker: str = "fake"
+class _FakeS2Tokenizer:
+    """最小 S2-Pro 分词器替身，供单测构建前缀长度检查。"""
+
+    semantic_begin_id = 1000
+
+    def encode(self, text: str) -> list[int]:
+        return [1, 2, max(3, len(text))]
 
 
-class FakeAdapter:
-    model_name = "fake-model"
+class _FakeS2Runtime(S2ProRuntime):
+    """绕过真实模型加载，仅验证 S2Pro4BGGUFFamily.create_voice 的多参考对齐语义。"""
 
-    def serialize_prompt_asset(self, asset: BasePromptAsset) -> SerializedPromptAsset:
-        return SerializedPromptAsset(
-            role_name=asset.role_name,
-            model=asset.model,
-            sample_rate=asset.sample_rate,
-            metadata=dict(asset.metadata),
-            arrays={"codes": np.asarray([1, 2, 3], dtype=np.int64)},
-            json_data={"adapter_text": "模型私有文本"},
+    def __init__(self) -> None:
+        self.model_name = "s2-pro-4b-gguf"
+        self.sample_rate = 24000
+        self.num_codebooks = 10
+        self.tokenizer = _FakeS2Tokenizer()
+        self.config = types.SimpleNamespace(n_ctx=2048)
+        self.runtime_info = RuntimeInfo(
+            model="s2-pro-4b-gguf",
+            family="S2Pro4BGGUFFamily",
+            bundle_loaded=True,
+            asset_count=0,
+            compat_fingerprint="s2pro-fp",
         )
 
-    def deserialize_prompt_asset(self, payload: SerializedPromptAsset) -> BasePromptAsset:
-        return FakePromptAsset(
-            role_name=payload.role_name,
-            model=payload.model,
-            sample_rate=payload.sample_rate,
-            metadata=dict(payload.metadata),
-        )
-
-
-class FakeCodecEncoder:
-    def encode_audio(self, audio: np.ndarray) -> list[np.ndarray]:
+    def encode_reference_audio(self, audio: np.ndarray) -> np.ndarray:
         frames = max(1, int(audio.shape[-1]))
-        return [np.ones((10, frames), dtype=np.int64)]
+        return np.ones((self.num_codebooks, frames), dtype=np.int64)
+
+    def prewarm_vocoder_for_reference(self, prompt_codes: np.ndarray) -> tuple[dict[str, np.ndarray], np.ndarray]:
+        return {"state_0": np.asarray([prompt_codes.shape[1]], dtype=np.float32)}, np.zeros((self.num_codebooks, 0), dtype=np.int64)
 
 
-class FakeS2Decoder:
-    def prewarm_decoder_state(self, _encoded: np.ndarray, task_id: str) -> tuple[dict[str, np.ndarray], np.ndarray]:
-        return {"task": np.asarray([len(task_id)], dtype=np.int64)}, np.zeros((0, 0), dtype=np.int64)
-
-
-class FakeS2Runtime:
-    sample_rate = 24000
-    codec_encoder = FakeCodecEncoder()
-    decoder = FakeS2Decoder()
-    num_codebooks = 10
-
-
-class FakeVoxInputBuilder:
+class _FakeVoxInputBuilder:
     def prepare_prompt_source_features(
         self,
         wav_path: str | None,
@@ -80,18 +74,33 @@ class FakeVoxInputBuilder:
         return feat, hidden
 
 
-class FakeVoxRuntime:
-    sample_rate = 16000
-    input_builder = FakeVoxInputBuilder()
+class _FakeVoxRuntime(VoxCPM2GGUFRuntime):
+    """绕过真实模型加载，仅验证 VoxCPM2Family.create_voice 的热特征与冷参考隔离语义。"""
+
+    def __init__(self) -> None:
+        self.model_name = "voxcpm2-gguf"
+        self.assets = types.SimpleNamespace(audio_encode_sample_rate=16000, audio_output_sample_rate=16000)
+        self.input_builder = _FakeVoxInputBuilder()
+        self.runtime_info = RuntimeInfo(
+            model="voxcpm2-gguf",
+            family="VoxCPM2Family",
+            bundle_loaded=True,
+            asset_count=0,
+            compat_fingerprint="vox-fp",
+        )
+
+    @property
+    def sample_rate(self) -> int:
+        return 16000
 
 
-class PromptReferenceTests(unittest.TestCase):
-    def test_build_prompt_reference_uses_target_sample_rate_for_hash_only(self) -> None:
+class VoiceReferenceTests(unittest.TestCase):
+    def test_build_voice_reference_uses_target_sample_rate_for_hash_only(self) -> None:
         audio = np.asarray([[0.2, -0.2], [0.4, -0.4]], dtype=np.float32)
 
-        reference = build_prompt_reference(audio=audio, sample_rate=24000, index=3)
-        same = build_prompt_reference(audio=audio.copy(), sample_rate=24000, index=3)
-        different_rate = build_prompt_reference(audio=audio.copy(), sample_rate=48000, index=3)
+        reference = build_voice_reference(audio=audio, sample_rate=24000, index=3)
+        same = build_voice_reference(audio=audio.copy(), sample_rate=24000, index=3)
+        different_rate = build_voice_reference(audio=audio.copy(), sample_rate=48000, index=3)
 
         self.assertEqual(reference.index, 3)
         self.assertEqual(reference.audio.dtype, np.float32)
@@ -122,236 +131,179 @@ class PromptReferenceTests(unittest.TestCase):
         np.testing.assert_allclose(last, np.asarray([0.5, 0.7, 0.9], dtype=np.float32))
 
 
-class PromptCachePromptDataTests(unittest.TestCase):
-    def test_store_keeps_public_prompt_data_separate_from_model_asset(self) -> None:
+class VoiceStoreIsolationTests(unittest.TestCase):
+    def test_store_keeps_cold_references_separate_from_hot_prompt_cache(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
-            with patch("streamvox.prompt_cache.get_streamvox_home", return_value=Path(temp_dir)):
-                cache = PromptCache(model="fake-model")
-                prompt = FakePromptAsset(
-                    role_name="demo",
+            with patch("streamvox.assets.voice_store.get_streamvox_home", return_value=Path(temp_dir)):
+                store = VoiceStore(model="fake-model")
+                profile = VoiceProfile(
+                    voice_id="demo",
                     model="fake-model",
+                    kind="prompt",
                     sample_rate=24000,
+                    prompt_arrays={"codes": np.asarray([1, 2, 3], dtype=np.int64)},
+                    prompt_meta={"prompt_text": ["第一句", "第二句"], "adapter_text": "模型私有文本"},
                     metadata={"speaker": "demo"},
-                )
-                record = PromptCacheRecord(
-                    prompt_text=["第一句", "第二句"],
                     references=(
-                        build_prompt_reference(audio=np.asarray([0.1, -0.2], dtype=np.float32), sample_rate=24000, index=0),
-                        build_prompt_reference(audio=np.asarray([0.3, -0.4], dtype=np.float32), sample_rate=24000, index=1),
+                        build_voice_reference(
+                            audio=np.asarray([0.1, -0.2], dtype=np.float32),
+                            sample_rate=24000,
+                            index=0,
+                            prompt_text="第一句",
+                        ),
+                        build_voice_reference(
+                            audio=np.asarray([0.3, -0.4], dtype=np.float32),
+                            sample_rate=24000,
+                            index=1,
+                            prompt_text="第二句",
+                        ),
                     ),
                 )
 
-                cache.store(FakeAdapter(), prompt, record)
-                serialized = cache.load_serialized("fake-model", "demo")
-                restored_prompt = cache.load(FakeAdapter(), "fake-model", "demo")
-                restored_record = cache.load_prompt_data_record("fake-model", "demo")
+                store.save_profile(profile)
+                hot = store.get("demo", include_references=False)
+                full = store.get("demo", include_references=True)
 
-        self.assertIsNotNone(serialized)
-        assert serialized is not None
-        self.assertEqual(serialized.json_data["adapter_text"], "模型私有文本")
-        self.assertFalse(hasattr(serialized, "prompt_references"))
-        self.assertIsNotNone(restored_prompt)
-        assert restored_prompt is not None
-        self.assertFalse(hasattr(restored_prompt, "prompt_references"))
-        self.assertIsNotNone(restored_record)
-        assert restored_record is not None
-        self.assertEqual(restored_record.prompt_text, ["第一句", "第二句"])
-        self.assertEqual(len(restored_record.references), 2)
-        np.testing.assert_allclose(restored_record.references[0].audio, np.asarray([0.1, -0.2], dtype=np.float32))
+        self.assertIsNotNone(hot)
+        assert hot is not None
+        self.assertEqual(hot.prompt_meta["adapter_text"], "模型私有文本")
+        self.assertEqual(hot.references, ())
+        np.testing.assert_array_equal(hot.prompt_arrays["codes"], np.asarray([1, 2, 3], dtype=np.int64))
 
-    def test_store_preserves_none_prompt_text_as_position_placeholder(self) -> None:
+        self.assertIsNotNone(full)
+        assert full is not None
+        self.assertEqual(len(full.references), 2)
+        self.assertEqual([ref.prompt_text for ref in full.references], ["第一句", "第二句"])
+        np.testing.assert_allclose(full.references[0].audio, np.asarray([0.1, -0.2], dtype=np.float32))
+
+    def test_store_preserves_none_prompt_text_placeholder(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
-            with patch("streamvox.prompt_cache.get_streamvox_home", return_value=Path(temp_dir)):
-                cache = PromptCache(model="fake-model")
-                prompt = FakePromptAsset(role_name="audio-only", model="fake-model", sample_rate=24000)
-                record = PromptCacheRecord(
-                    prompt_text=[None],
-                    references=(
-                        build_prompt_reference(audio=np.asarray([0.1, -0.2], dtype=np.float32), sample_rate=24000, index=0),
-                    ),
-                )
-
-                cache.store(FakeAdapter(), prompt, record)
-                restored_record = cache.load_prompt_data_record("fake-model", "audio-only")
-
-        self.assertIsNotNone(restored_record)
-        assert restored_record is not None
-        self.assertEqual(restored_record.prompt_text, [None])
-        self.assertEqual(len(restored_record.references), 1)
-
-    def test_load_prompt_data_record_falls_back_to_legacy_prompt_text(self) -> None:
-        with tempfile.TemporaryDirectory() as temp_dir:
-            with patch("streamvox.prompt_cache.get_streamvox_home", return_value=Path(temp_dir)):
-                cache = PromptCache(model="fake-model")
-                target = cache._path_for("fake-model", "legacy")
-                np.savez(
-                    target,
-                    role_name="legacy",
+            with patch("streamvox.assets.voice_store.get_streamvox_home", return_value=Path(temp_dir)):
+                store = VoiceStore(model="fake-model")
+                profile = VoiceProfile(
+                    voice_id="audio-only",
                     model="fake-model",
+                    kind="prompt",
                     sample_rate=24000,
-                    metadata="{}",
-                    json_data='{"prompt_text": "旧文本"}',
-                    payload_index="[]",
-                )
-
-                record = cache.load_prompt_data_record("fake-model", "legacy")
-
-        self.assertIsNotNone(record)
-        assert record is not None
-        self.assertEqual(record.prompt_text, [])
-        self.assertEqual(record.references, ())
-
-    def test_load_prompt_data_record_drops_mismatched_public_record(self) -> None:
-        with tempfile.TemporaryDirectory() as temp_dir:
-            with patch("streamvox.prompt_cache.get_streamvox_home", return_value=Path(temp_dir)):
-                cache = PromptCache(model="fake-model")
-                prompt = FakePromptAsset(role_name="bad", model="fake-model", sample_rate=24000)
-                record = PromptCacheRecord(
-                    prompt_text=["只有文本"],
+                    prompt_arrays={"feat": np.asarray([0.5], dtype=np.float32)},
+                    prompt_meta={"prompt_text": None},
                     references=(
-                        build_prompt_reference(audio=np.asarray([0.1], dtype=np.float32), sample_rate=24000, index=0),
+                        build_voice_reference(
+                            audio=np.asarray([0.1, -0.2], dtype=np.float32),
+                            sample_rate=24000,
+                            index=0,
+                            prompt_text=None,
+                        ),
                     ),
                 )
-                target = cache.store(FakeAdapter(), prompt, record)
-                with np.load(target, allow_pickle=False) as existing:
-                    archive = {key: existing[key] for key in existing.files}
-                archive["prompt_text_index"] = np.asarray('["只有文本", "多余文本"]')
-                np.savez(target, **archive)
-
-                restored = cache.load_prompt_data_record("fake-model", "bad")
+                store.save_profile(profile)
+                restored = store.get("audio-only", include_references=True)
 
         self.assertIsNotNone(restored)
         assert restored is not None
-        self.assertEqual(restored.prompt_text, [])
-        self.assertEqual(restored.references, ())
+        self.assertEqual(len(restored.references), 1)
+        self.assertIsNone(restored.references[0].prompt_text)
 
 
-class TTSEnginePromptDataTests(unittest.TestCase):
-    def test_get_prompt_data_returns_none_for_missing_role(self) -> None:
+class TTSEngineVoiceQueryTests(unittest.TestCase):
+    def test_get_voice_returns_none_for_missing_voice(self) -> None:
         engine = TTSEngine.__new__(TTSEngine)
         engine.model = "fake-model"
-        engine.adapter = FakeAdapter()
-        engine.prompt_cache = types.SimpleNamespace(load_serialized=lambda *_args: None)
+        engine.voices = types.SimpleNamespace(get=lambda *_args, **_kwargs: None)
 
-        self.assertIsNone(engine.get_prompt_data("missing"))
+        self.assertIsNone(engine.get_voice("missing"))
 
-    def test_get_prompt_data_returns_public_view_without_polluting_prompt_asset(self) -> None:
-        serialized = SerializedPromptAsset(
-            role_name="demo",
-            model="fake-model",
-            sample_rate=24000,
-            metadata={"speaker": "demo"},
-            arrays={"codes": np.asarray([1], dtype=np.int64)},
-            json_data={"adapter_text": "模型私有文本"},
-        )
-        record = PromptCacheRecord(
-            prompt_text=["参考文本"],
-            references=(build_prompt_reference(audio=np.asarray([0.1], dtype=np.float32), sample_rate=24000, index=0),),
-        )
-        engine = TTSEngine.__new__(TTSEngine)
-        engine.model = "fake-model"
-        engine.adapter = FakeAdapter()
-        engine.prompt_cache = types.SimpleNamespace(
-            load_serialized=lambda *_args: serialized,
-            load_prompt_data_record=lambda *_args: record,
-        )
-
-        prompt_data = engine.get_prompt_data("demo")
-
-        self.assertIsNotNone(prompt_data)
-        assert prompt_data is not None
-        self.assertEqual(prompt_data.role_name, "demo")
-        self.assertEqual(prompt_data.prompt_text, ["参考文本"])
-        self.assertEqual(len(prompt_data.references), 1)
-        self.assertIsInstance(prompt_data.prompt, FakePromptAsset)
-        self.assertFalse(hasattr(prompt_data.prompt, "prompt_references"))
-
-
-class VoxCPM2PromptAssetShapeTests(unittest.TestCase):
-    def test_voxcpm2_prompt_asset_no_longer_serializes_paths_or_audio_waveforms(self) -> None:
-        self.assertFalse(hasattr(VoxCPM2PromptAsset, "prompt_wav_path"))
-        self.assertFalse(hasattr(VoxCPM2PromptAsset, "prompt_audio"))
-        self.assertFalse(hasattr(VoxCPM2PromptAsset, "reference_wav_path"))
-        self.assertFalse(hasattr(VoxCPM2PromptAsset, "reference_audio"))
-
-        asset = VoxCPM2PromptAsset(
-            role_name="demo",
-            model="voxcpm2-gguf",
-            sample_rate=24000,
-            prompt_audio_feat=np.ones((2, 3), dtype=np.float32),
-            prompt_locenc_hidden=np.ones((2, 3), dtype=np.float32),
-            prompt_text="提示文本",
-            reference_audio_feat=np.ones((2, 3), dtype=np.float32),
-            reference_locenc_hidden=np.ones((2, 3), dtype=np.float32),
-        )
-
-        serialized = serialize_prompt_asset(asset)
-
-        self.assertNotIn("prompt_audio", serialized.arrays)
-        self.assertNotIn("reference_audio", serialized.arrays)
-        self.assertNotIn("prompt_wav_path", serialized.json_data)
-        self.assertNotIn("reference_wav_path", serialized.json_data)
-        self.assertIn("prompt_audio_feat", serialized.arrays)
-        self.assertIn("reference_audio_feat", serialized.arrays)
-
-
-class AdapterPromptCacheRecordTests(unittest.TestCase):
-    def test_s2_pro_preserves_model_text_semantics_while_aligning_public_record(self) -> None:
-        adapter = S2Pro4BGGUFAdapter()
-
-        with patch("streamvox.models.s2_pro.runtime.build_s2_pro_role_prefix_state", return_value=(b"state", 12)):
-            prompt = adapter.make_prompt(
-                FakeS2Runtime(),
-                role_name="demo",
-                sample_rate=[24000, 24000],
-                audio_data=[
-                    np.asarray([0.1, 0.2], dtype=np.float32),
-                    np.asarray([0.3, 0.4], dtype=np.float32),
-                ],
-                prompt_text="单条文本",
+    def test_get_voice_returns_profile_with_references_by_default(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            store = VoiceStore(model="fake-model", root_dir=Path(temp_dir))
+            ref = build_voice_reference(
+                audio=np.asarray([0.1, -0.1], dtype=np.float32),
+                sample_rate=24000,
+                index=0,
+                prompt_text="参考文本",
             )
+            store.save_profile(
+                VoiceProfile(
+                    voice_id="demo",
+                    model="fake-model",
+                    kind="prompt",
+                    sample_rate=24000,
+                    prompt_arrays={"codes": np.asarray([1], dtype=np.int64)},
+                    prompt_meta={"adapter_text": "模型私有文本"},
+                    references=(ref,),
+                )
+            )
+            engine = TTSEngine.__new__(TTSEngine)
+            engine.model = "fake-model"
+            engine.voices = store
 
-        self.assertIsNotNone(prompt.prompt_cache_record)
-        assert prompt.prompt_cache_record is not None
-        self.assertEqual(prompt.prompt_text, "单条文本")
-        self.assertEqual(prompt.prompt_cache_record.prompt_text, ["单条文本", None])
-        self.assertEqual(len(prompt.prompt_cache_record.references), 2)
+            voice = engine.get_voice("demo")
+            hot_only = engine.get_voice("demo", include_references=False)
 
-    def test_voxcpm2_make_prompt_attaches_public_prompt_cache_record(self) -> None:
-        adapter = VoxCPM2GGUFAdapter()
+        self.assertIsNotNone(voice)
+        assert voice is not None
+        self.assertEqual(voice.voice_id, "demo")
+        self.assertEqual(len(voice.references), 1)
+        self.assertEqual(voice.references[0].prompt_text, "参考文本")
+        assert hot_only is not None
+        self.assertEqual(hot_only.references, ())
+
+
+class FamilyCreateVoiceReferenceTests(unittest.TestCase):
+    def test_s2_pro_preserves_multi_reference_alignment(self) -> None:
+        family = S2Pro4BGGUFFamily()
+        voice = family.create_voice(
+            _FakeS2Runtime(),
+            voice_id="demo",
+            sample_rate=[24000, 24000],
+            audio_data=[
+                np.asarray([0.1, 0.2], dtype=np.float32),
+                np.asarray([0.3, 0.4], dtype=np.float32),
+            ],
+            prompt_text="单条文本",
+        )
+
+        self.assertEqual(voice.model, "s2-pro-4b-gguf")
+        self.assertEqual(voice.prompt_meta["prompt_text"], ["单条文本"])
+        self.assertEqual(len(voice.references), 2)
+        self.assertEqual([ref.prompt_text for ref in voice.references], ["单条文本", None])
+
+    def test_voxcpm2_create_voice_separates_hot_features_from_cold_references(self) -> None:
+        family = VoxCPM2Family()
         audio = np.asarray([0.0, 0.5, -0.5], dtype=np.float32)
 
-        prompt = adapter.make_prompt(
-            FakeVoxRuntime(),
-            role_name="demo",
+        voice = family.create_voice(
+            _FakeVoxRuntime(),
+            voice_id="demo",
             sample_rate=16000,
             audio_data=audio,
             prompt_text="提示文本",
         )
 
-        self.assertIsInstance(prompt, VoxCPM2PromptAsset)
-        self.assertIsNotNone(prompt.prompt_cache_record)
-        assert prompt.prompt_cache_record is not None
-        self.assertEqual(prompt.prompt_cache_record.prompt_text, ["提示文本"])
-        self.assertEqual(len(prompt.prompt_cache_record.references), 1)
-        np.testing.assert_allclose(prompt.prompt_cache_record.references[0].audio, audio)
+        self.assertIn("prompt_audio_feat", voice.prompt_arrays)
+        self.assertIn("reference_audio_feat", voice.prompt_arrays)
+        self.assertNotIn("prompt_audio", voice.prompt_arrays)
+        self.assertNotIn("reference_audio", voice.prompt_arrays)
+        self.assertNotIn("prompt_wav_path", voice.prompt_meta)
+        self.assertNotIn("reference_wav_path", voice.prompt_meta)
+        self.assertEqual(len(voice.references), 1)
+        self.assertEqual(voice.references[0].prompt_text, "提示文本")
+        np.testing.assert_allclose(voice.references[0].audio, audio)
 
-    def test_voxcpm2_make_prompt_uses_none_text_placeholder_when_model_allows_audio_only(self) -> None:
-        adapter = VoxCPM2GGUFAdapter()
+    def test_voxcpm2_create_voice_allows_audio_only_with_none_prompt_text(self) -> None:
+        family = VoxCPM2Family()
         audio = np.asarray([0.0, 0.5, -0.5], dtype=np.float32)
 
-        prompt = adapter.make_prompt(
-            FakeVoxRuntime(),
-            role_name="audio-only",
+        voice = family.create_voice(
+            _FakeVoxRuntime(),
+            voice_id="audio-only",
             sample_rate=16000,
             audio_data=audio,
             prompt_text=None,
         )
 
-        self.assertIsNotNone(prompt.prompt_cache_record)
-        assert prompt.prompt_cache_record is not None
-        self.assertEqual(prompt.prompt_cache_record.prompt_text, [None])
-        self.assertEqual(len(prompt.prompt_cache_record.references), 1)
+        self.assertEqual(len(voice.references), 1)
+        self.assertIsNone(voice.references[0].prompt_text)
 
 
 if __name__ == "__main__":

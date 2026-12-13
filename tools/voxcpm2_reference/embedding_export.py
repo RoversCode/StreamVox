@@ -3,7 +3,7 @@ from pathlib import Path
 import json
 import numpy as np
 import torch
-from streamvox.models.voxcpm2.embedding_runtime import EmbeddingResourceMetadata, MMapEmbeddingTable
+from streamvox.families.voxcpm2.assets import EmbeddingResourceMetadata, MMapEmbeddingTable
 
 def save_embedding_metadata(metadata: EmbeddingResourceMetadata, metadata_path: str | Path) -> None:
     """把 embedding 元数据写到 JSON 文件。"""

@@ -9,7 +9,7 @@ from typing import Any
 
 import numpy as np
 
-from streamvox.models.breeze.llama import LlamaDecoder
+from .llama_replay import LlamaDecoder
 
 from .numerics import BF16_POLICY, FP32_POLICY, compare_bf16, compare_fp32
 

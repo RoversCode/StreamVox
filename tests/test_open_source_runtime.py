@@ -14,9 +14,9 @@ from urllib import request
 import numpy as np
 import pytest
 
-from streamvox import TTSEngine
-from streamvox.models.base import BasePromptAsset, ExecutionPlan, ModelAdapter
-from streamvox.models.registry import ModelRegistry
+from streamvox import TTSEngine, VoiceProfile
+from streamvox.backends.device import BackendStatus
+from streamvox.families import BaseModelFamily, FamilyRegistry, RuntimeInfo
 from streamvox.paths import get_default_model_root, get_streamvox_home
 
 
@@ -32,7 +32,7 @@ def test_parameter_normalization_protocol_matches_engine_call():
         "remove_meaningless_chars": True,
         "seed": 42,
     }
-    signature = inspect.signature(ModelAdapter.normalize_synthesize_kwargs)
+    signature = inspect.signature(BaseModelFamily.normalize_synthesize_kwargs)
 
     bound = signature.bind(object(), **parameters)
 
@@ -46,6 +46,7 @@ def local_runtime(tmp_path, monkeypatch):
     Args:
         tmp_path: 当前用例的隔离文件目录。
         monkeypatch: 环境与联网入口的隔离工具。
+
     Returns:
         引擎、用户目录和用于观察分块与关闭行为的状态。
     """
@@ -65,8 +66,20 @@ def local_runtime(tmp_path, monkeypatch):
     monkeypatch.setattr(request, "urlopen", reject_network)
     state = SimpleNamespace(chunks=[], closed=0, started=0, error=None)
     runtime = SimpleNamespace(
+        model_name="fixture",
         sample_rate=24000,
-        runtime_info=SimpleNamespace(model="fixture"),
+        backend_status=BackendStatus(llama_backend="cpu", onnx_backend="cpu"),
+        runtime_info=RuntimeInfo(
+            model="fixture",
+            family="FixtureFamily",
+            bundle_loaded=True,
+            asset_count=0,
+            compat_fingerprint="fixture-fp",
+        ),
+        warmup_for_init=lambda: None,
+        mount_adapters=lambda _mounts: None,
+        preload_adapters=lambda _mounts: None,
+        evict_adapter=lambda _vid: None,
         shutdown=lambda: None,
     )
 
@@ -80,30 +93,34 @@ def local_runtime(tmp_path, monkeypatch):
         finally:
             state.closed += 1
 
-    adapter = SimpleNamespace(
+    family = SimpleNamespace(
         model_name="fixture",
+        required_backends=("llama", "onnx"),
+        supported_adapter_stages=(),
         get_hardware_profile=lambda: None,
-        resolve_execution_plan=lambda device, **_kwargs: ExecutionPlan(raw_device=device, targets={}),
         load_runtime=lambda _request: runtime,
         get_text_preprocess_config=lambda: None,
-        make_default_prompt=lambda _runtime: BasePromptAsset(
-            role_name="default", model="fixture", sample_rate=24000
+        create_default_voice=lambda _runtime: VoiceProfile(
+            voice_id="default",
+            model="fixture",
+            kind="prompt",
+            sample_rate=24000,
         ),
         normalize_synthesize_kwargs=lambda **kwargs: kwargs,
         synthesize=synthesize,
     )
-    engine = TTSEngine(str(model_dir), device="cpu", registry=ModelRegistry({"fixture": adapter}))
+    engine = TTSEngine(str(model_dir), device="cpu", registry=FamilyRegistry({"fixture": family}))
     yield SimpleNamespace(engine=engine, state=state, home=home)
     engine.shutdown()
 
 
 def test_local_engine_streams_offline_without_activation_files(local_runtime):
-    """离线合成只创建正常缓存目录，不产生设备或令牌缓存。"""
+    """离线合成只创建正常音色目录，不产生设备或令牌缓存。"""
     local_runtime.state.chunks = [np.array([0.25, -0.25], dtype=np.float32)]
     chunks = list(local_runtime.engine.stream("离线语音"))
 
     np.testing.assert_array_equal(chunks[0], local_runtime.state.chunks[0])
-    assert (local_runtime.home / "prompts" / "fixture").is_dir()
+    assert (local_runtime.home / "voices" / "fixture").is_dir()
     assert not (local_runtime.home / "device_id").exists()
     assert not (local_runtime.home / "online_tokens").exists()
 
@@ -197,8 +214,17 @@ def test_model_failure_closes_generator_and_propagates(local_runtime):
 
 
 def test_backend_check_failure_closes_generator(local_runtime, monkeypatch):
-    """输出前发现后端错误时，也应关闭已启动的模型生成器。"""
-    local_runtime.state.chunks = [np.ones(2, dtype=np.float32)]
+    """输出前发现后端错误时，也应关闭已启动的模型生成器；且正常流只校验一次。"""
+    local_runtime.state.chunks = [np.ones(2, dtype=np.float32)] * 4
+    calls = 0
+
+    def count_backend_check():
+        nonlocal calls
+        calls += 1
+
+    monkeypatch.setattr(local_runtime.engine, "_verify_requested_backends", count_backend_check)
+    assert len(list(local_runtime.engine.stream("单次校验"))) == 4
+    assert calls == 1
 
     def fail_backend_check():
         """模拟实际后端与调用方要求不一致。"""
@@ -209,7 +235,7 @@ def test_backend_check_failure_closes_generator(local_runtime, monkeypatch):
     with pytest.raises(RuntimeError, match="后端不一致"):
         next(local_runtime.engine.stream("后端异常"))
 
-    assert local_runtime.state.closed == 1
+    assert local_runtime.state.closed == 2
 
 
 def test_unstarted_stream_does_not_open_model_session(local_runtime):

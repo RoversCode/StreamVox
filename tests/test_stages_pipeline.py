@@ -589,27 +589,26 @@ def test_unified_sampler_slice_cfg_and_ras_reuse() -> None:
         suppressed_tokens=suppressed,
         cfg_depth_order=True,
     )
-    allowed_set: set[int] | None = None
-    try:
-        from streamvox.models.breeze.sampling import sampling_probabilities as legacy_breeze_probs
-    except ImportError:
-        legacy_breeze_probs = None
-    if legacy_breeze_probs is not None:
-        legacy_p = legacy_breeze_probs(
-            depth_logits,
-            temperature=0.9,
-            top_k=50,
-            top_p=0.95,
-            suppressed=suppressed,
-            cfg_depth=True,
-        )
-        allowed_set = set(np.flatnonzero(legacy_p > 0.0).tolist())
+    # 计算独立稳定排序参考分布，确认 cfg_depth_order 采样候选严格落在非零概率集合内。
+    ref_scores = depth_logits.astype(np.float32, copy=True)
+    ref_scores[list(suppressed)] = -np.inf
+    ref_scores /= np.float32(0.9)
+    ref_p = np.exp(ref_scores.astype(np.float64) - float(ref_scores.max()))
+    ref_p /= ref_p.sum()
+    top_idx = np.argsort(-ref_p, kind="stable")[:50]
+    filtered = np.zeros_like(ref_p)
+    filtered[top_idx] = ref_p[top_idx]
+    filtered /= filtered.sum()
+    order = np.argsort(-filtered, kind="stable")
+    cumulative = np.cumsum(filtered[order])
+    remove = np.concatenate(([False], cumulative[:-1] > 0.95))
+    filtered[order[remove]] = 0.0
+    allowed_set = set(np.flatnonzero(filtered > 0.0).tolist())
 
     for _ in range(20):
         drawn = sampler.sample(depth_logits, depth_params)
         assert drawn not in suppressed
-        if allowed_set is not None:
-            assert drawn in allowed_set
+        assert drawn in allowed_set
 
     # 5. RAS：常规抽样命中近期重复 token 时触发回退重采；命中 EOS 不触发回退
     ras_logits = np.array([10.0, 9.0, 1.0, -5.0], dtype=np.float32)
@@ -1088,39 +1087,9 @@ def test_text_processing_precompiled_equivalence_against_legacy() -> None:
     assert any("<|im_start|>" in seg for seg in segments_2)
     assert "".join(segments_2) == sample_texts[2]
 
-    try:
-        from streamvox.models import text_processing as legacy_text_processing
-    except ImportError:
-        legacy_text_processing = None
-
-    if legacy_text_processing is not None:
-        for text in sample_texts:
-            assert remove_escape_chars(text, keep_escape_chars=["\\n"]) == legacy_text_processing.remove_escape_chars(
-                text, keep_escape_chars=["\\n"]
-            )
-            assert clean_text(text, special_tokens, wrappers) == legacy_text_processing.clean_text(
-                text, special_tokens, wrappers
-            )
-            assert clean_text_by_allowed_pattern(
-                text, allowed_pattern, special_tokens, wrappers
-            ) == legacy_text_processing.clean_text_by_allowed_pattern(
-                text, allowed_pattern, special_tokens, wrappers
-            )
-            assert segment_text(
-                text,
-                tokenizer=None,
-                max_length=25,
-                min_length=6,
-                special_tokens=special_tokens,
-                special_token_wrappers=wrappers,
-            ) == legacy_text_processing.segment_text(
-                text,
-                tokenizer=None,
-                max_length=25,
-                min_length=6,
-                special_tokens=special_tokens,
-                special_token_wrappers=wrappers,
-            )
+    assert remove_escape_chars("a\nb\tc", keep_escape_chars=["\\n"]) == "a\nbc"
+    assert clean_text(sample_texts[0], special_tokens, wrappers)
+    assert clean_text_by_allowed_pattern(sample_texts[1], allowed_pattern, special_tokens, wrappers)
 
     cfg = TextPreprocessConfig(special_tokens=special_tokens, special_token_wrappers=wrappers)
     assert cfg.special_tokens == special_tokens

@@ -1,106 +1,99 @@
-"""验证三套模型绑定在加载成功或失败后都恢复调用方工作目录。"""
+"""验证统一 Layer 1 llama.cpp 绑定永不调用 os.chdir 也不破坏调用方工作目录。"""
 
 from __future__ import annotations
 
-import importlib
+import ast
+import ctypes as ct
 import os
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
+from streamvox.backends.llama import native as llama_native
+from streamvox.backends.llama import runtime as llama_runtime
 
-@pytest.fixture(params=("qwen3", "s2_pro", "voxcpm2"))
-def native_binding(request, tmp_path, monkeypatch):
-    """隔离工作目录和原生接口，避免测试加载实际动态库。
 
-    Args:
-        request: 当前参数化模型绑定。
-        tmp_path: 用例独占的文件目录。
-        monkeypatch: 模块属性、环境与工作目录的恢复工具。
-    Returns:
-        绑定模块、调用方目录、动态库目录和可观察的加载状态。
-    """
-    binding = importlib.import_module(f"streamvox.models.{request.param}.llama")
-    package = tmp_path / "package"
-    lib_dir = package / "bin"
-    lib_dir.mkdir(parents=True)
+def test_backends_llama_source_never_calls_chdir_or_os_exit() -> None:
+    """静态 AST 审计：Layer 1 llama 绑定彻底杜绝 os.chdir 与 os._exit 强杀钩子。"""
+    llama_dir = Path(__file__).resolve().parents[1] / "streamvox" / "backends" / "llama"
+    forbidden = {"chdir", "_exit"}
+    violations: list[str] = []
+    for py_file in sorted(llama_dir.glob("*.py")):
+        tree = ast.parse(py_file.read_text(encoding="utf-8-sig"))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Attribute) and node.attr in forbidden:
+                violations.append(f"{py_file.name}:{node.lineno}: .{node.attr}")
+    assert not violations, violations
+
+
+def test_llama_model_load_never_changes_working_directory(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """无论加载成功还是原生层失败，LlamaModel 初始化全程不修改进程当前工作目录。"""
     caller_dir = tmp_path / "caller"
     caller_dir.mkdir()
-    (caller_dir / "model.gguf").write_bytes(b"fixture")
+    model_path = caller_dir / "tiny.gguf"
+    model_path.write_bytes(b"fixture")
     monkeypatch.chdir(caller_dir)
-    monkeypatch.setenv("PATH", os.environ.get("PATH", ""))
-    monkeypatch.setattr(binding, "__file__", str(package / "models" / request.param / "llama.py"))
-    monkeypatch.setattr(binding.os, "add_dll_directory", lambda _path: None, raising=False)
-    state = SimpleNamespace(result=object(), params=SimpleNamespace(), calls=[])
 
-    def initialize(*, requested_backend):
-        """确认初始化仍在库目录中执行，并保留调用方选择的后端。"""
-        assert Path.cwd() == lib_dir
-        assert requested_backend == "cuda"
+    def forbid_chdir(_path: object) -> None:
+        pytest.fail("统一 backends/llama 禁止调用 os.chdir()")
 
-    def load_from_file(model_path, params):
-        """记录传入原生层的路径和参数，不接触实际动态库。"""
-        assert Path.cwd() == lib_dir
-        assert (Path.cwd() / model_path.decode("utf-8")).resolve() == caller_dir / "model.gguf"
-        state.calls.append(params)
-        return state.result
+    monkeypatch.setattr(os, "chdir", forbid_chdir)
 
-    monkeypatch.setattr(binding, "init_llama_lib", initialize)
-    monkeypatch.setattr(binding, "llama_model_default_params", lambda: state.params, raising=False)
-    monkeypatch.setattr(binding, "llama_model_load_from_file", load_from_file, raising=False)
-    if hasattr(binding, "_build_model_kv_overrides"):
-        monkeypatch.setattr(binding, "_build_model_kv_overrides", lambda _path: None)
-    return SimpleNamespace(module=binding, caller_dir=caller_dir, lib_dir=lib_dir, state=state)
-
-
-@pytest.mark.parametrize("failure_stage", ("init_llama_lib", "llama_model_default_params", "llama_model_load_from_file"))
-def test_loading_exception_restores_callers_directory(native_binding, monkeypatch, failure_stage):
-    """初始化、参数创建或原生加载抛错时必须恢复调用方目录。"""
-    error = RuntimeError("模拟模型加载失败")
-
-    def fail(*_args, **_kwargs):
-        """在切换目录后的指定阶段抛出原始异常。"""
-        assert Path.cwd() == native_binding.lib_dir
-        raise error
-
-    monkeypatch.setattr(native_binding.module, failure_stage, fail)
-
-    with pytest.raises(RuntimeError) as caught:
-        native_binding.module.load_model("model.gguf", backend="cuda")
-
-    assert caught.value is error
-    assert Path.cwd() == native_binding.caller_dir
-
-
-@pytest.mark.parametrize("has_model", (True, False))
-def test_model_result_restores_callers_directory(native_binding, has_model):
-    """加载成功和原生层返回空指针时都保持既有结果并恢复目录。"""
-    if not has_model:
-        native_binding.state.result = None
-
-    result = native_binding.module.load_model(
-        "model.gguf", n_gpu_layers=5, main_gpu=2, split_mode=0, backend="cuda"
+    fake_params = llama_native.ModelParams()
+    fake_api = SimpleNamespace(
+        device=Mock(return_value=123),
+        llama_model_default_params=Mock(return_value=fake_params),
+        llama_model_load_from_file=Mock(return_value=456),
+        llama_model_n_embd=Mock(return_value=64),
+        llama_model_n_embd_inp=Mock(return_value=64),
+        llama_model_n_embd_out=Mock(return_value=64),
+        llama_model_n_layer=Mock(return_value=2),
+        llama_model_rope_type=Mock(return_value=0),
+        llama_model_get_vocab=Mock(return_value=789),
+        llama_vocab_n_tokens=Mock(return_value=128),
+        llama_vocab_eos=Mock(return_value=2),
+        llama_vocab_bos=Mock(return_value=1),
+        llama_model_is_recurrent=Mock(return_value=False),
+        llama_model_free=Mock(),
     )
 
-    assert result is native_binding.state.result
-    assert Path.cwd() == native_binding.caller_dir
-    assert len(native_binding.state.calls) == 1
-    params = native_binding.state.calls[0]
-    assert params.n_gpu_layers == 5
-    assert params.main_gpu == 2
-    assert params.split_mode == 0
+    model = llama_runtime.LlamaModel(model_path, backend="cpu", api=fake_api)  # type: ignore[arg-type]
+    try:
+        assert Path.cwd() == caller_dir
+        called_path = fake_api.llama_model_load_from_file.call_args[0][0]
+        assert Path(called_path.decode("utf-8")) == model_path.resolve()
+    finally:
+        model.close()
+    assert Path.cwd() == caller_dir
+
+    # 模拟原生加载失败（返回空指针与抛出异常），cwd 仍保持原样。
+    fake_api.llama_model_load_from_file.return_value = None
+    with pytest.raises(RuntimeError):
+        llama_runtime.LlamaModel(model_path, backend="cpu", api=fake_api)  # type: ignore[arg-type]
+    assert Path.cwd() == caller_dir
+
+    fake_api.llama_model_load_from_file.side_effect = RuntimeError("模拟原生加载失败")
+    with pytest.raises(RuntimeError, match="模拟原生加载失败"):
+        llama_runtime.LlamaModel(model_path, backend="cpu", api=fake_api)  # type: ignore[arg-type]
+    assert Path.cwd() == caller_dir
 
 
-def test_dll_directory_failure_restores_callers_directory(native_binding, monkeypatch):
-    """注册动态库搜索目录失败时同样不能改变调用方目录。"""
-    def fail_directory_registration(_path):
-        """模拟系统拒绝注册动态库搜索目录。"""
+def test_native_library_dll_directory_failure_preserves_cwd(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """动态库目录注册失败时同样不得影响调用方当前工作目录。"""
+    caller_dir = tmp_path / "caller"
+    caller_dir.mkdir()
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    monkeypatch.chdir(caller_dir)
+
+    def fail_add_dll_dir(_path: str) -> None:
         raise OSError("模拟目录注册失败")
 
-    monkeypatch.setattr(native_binding.module.os, "add_dll_directory", fail_directory_registration)
-
+    monkeypatch.setattr(llama_native.os, "add_dll_directory", fail_add_dll_dir, raising=False)
+    monkeypatch.setattr(llama_native.os, "name", "nt")
     with pytest.raises(OSError, match="模拟目录注册失败"):
-        native_binding.module.load_model("model.gguf", backend="cuda")
-
-    assert Path.cwd() == native_binding.caller_dir
+        llama_native.NativeLibrary(bin_dir)
+    assert Path.cwd() == caller_dir
+    _ = ct  # 保留 ctypes 可用性校验

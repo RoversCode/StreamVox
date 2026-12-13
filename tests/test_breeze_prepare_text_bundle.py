@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from streamvox.model_bundle import write_local_manifest
+from streamvox.assets.model_bundle import write_local_manifest
 from tools.breeze_reference import prepare_text_bundle as bundle_preparation
 from tools.breeze_reference.prepare_text_bundle import prepare_text_bundle
 

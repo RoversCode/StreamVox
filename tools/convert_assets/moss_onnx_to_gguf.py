@@ -488,10 +488,7 @@ def _load_llama_native() -> Any:
     global _LLAMA_LIB_CACHE
     if _LLAMA_LIB_CACHE is not None:
         return _LLAMA_LIB_CACHE
-    try:
-        from streamvox.backends.llama.native import NativeLibrary, native_library
-    except ImportError:
-        from streamvox.models.llama_native import NativeLibrary, native_library
+    from streamvox.backends.llama.native import NativeLibrary, native_library
 
     try:
         _LLAMA_LIB_CACHE = native_library()
