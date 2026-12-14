@@ -1093,3 +1093,111 @@ def test_text_processing_precompiled_equivalence_against_legacy() -> None:
 
     cfg = TextPreprocessConfig(special_tokens=special_tokens, special_token_wrappers=wrappers)
     assert cfg.special_tokens == special_tokens
+
+
+def test_gpu_linear_ops_cublas_threshold_and_lifecycle(monkeypatch: pytest.MonkeyPatch) -> None:
+    """验证 GpuLinearOps 在 CUDA 下的阈值分流、常驻显存投影数值等价与严格逆序回收。"""
+    from streamvox.stages import gpu_ops as gpu_ops_mod
+
+    device_mem: dict[int, bytearray] = {}
+    pinned_mem: dict[int, np.ndarray] = {}
+    next_ptr = [1000]
+    events: list[str] = []
+
+    class FakeCudaRuntime:
+        def device_malloc(self, _device_id: int, nbytes: int) -> int:
+            ptr = next_ptr[0]
+            next_ptr[0] += 100
+            device_mem[ptr] = bytearray(nbytes)
+            return ptr
+
+        def device_free(self, _device_id: int, ptr: int) -> None:
+            events.append(f"free_dev:{ptr}")
+            device_mem.pop(ptr, None)
+
+    class FakePinned:
+        def __init__(self, shape: tuple[int, ...], dtype: Any, *, runtime: Any) -> None:
+            del runtime
+            self.array = np.zeros(shape, dtype=dtype)
+            self.data_ptr = int(self.array.ctypes.data)
+            pinned_mem[self.data_ptr] = self.array
+
+        def close(self) -> None:
+            events.append(f"free_pin:{self.data_ptr}")
+            pinned_mem.pop(self.data_ptr, None)
+
+    class FakeStream:
+        def __init__(self, device_id: int = 0, *, runtime: Any = None) -> None:
+            del device_id, runtime
+            self.address = 999
+
+        def copy_h2d_async(self, dst_ptr: int, src_ptr: int, nbytes: int) -> None:
+            import ctypes as ct
+
+            raw = ct.string_at(src_ptr, nbytes)
+            device_mem[dst_ptr][:nbytes] = raw
+
+        def copy_d2h_async(self, dst_ptr: int, src_ptr: int, nbytes: int) -> None:
+            import ctypes as ct
+
+            ct.memmove(dst_ptr, bytes(device_mem[src_ptr][:nbytes]), nbytes)
+
+        def synchronize(self) -> None:
+            events.append("sync")
+
+        def close(self) -> None:
+            events.append("close_stream")
+
+    class FakeCublas:
+        def create_handle(self, *, stream_ptr: int, use_tf32: bool = False) -> int:
+            events.append(f"create_cublas:{stream_ptr}:{use_tf32}")
+            return 777
+
+        def destroy_handle(self, handle: int) -> None:
+            events.append(f"destroy_cublas:{handle}")
+
+        def sgemm_tn(
+            self,
+            _handle: int,
+            *,
+            out_features: int,
+            batch_rows: int,
+            in_features: int,
+            weight_dev_ptr: int,
+            input_dev_ptr: int,
+            output_dev_ptr: int,
+        ) -> None:
+            w = np.frombuffer(device_mem[weight_dev_ptr], dtype=np.float32, count=out_features * in_features).reshape(
+                out_features, in_features
+            )
+            x = np.frombuffer(device_mem[input_dev_ptr], dtype=np.float32, count=batch_rows * in_features).reshape(
+                batch_rows, in_features
+            )
+            y = np.ascontiguousarray(x @ w.T, dtype=np.float32)
+            device_mem[output_dev_ptr][: y.nbytes] = y.tobytes()
+
+    monkeypatch.setattr(gpu_ops_mod.CudaRuntime, "get", classmethod(lambda _cls: FakeCudaRuntime()))
+    monkeypatch.setattr(gpu_ops_mod.CublasRuntime, "get", classmethod(lambda _cls: FakeCublas()))
+    monkeypatch.setattr(gpu_ops_mod, "CudaStream", FakeStream)
+    monkeypatch.setattr(gpu_ops_mod, "PinnedBuffer", FakePinned)
+
+    ops = GpuLinearOps(backend="cuda", device_id=0, use_tf32=False, cuda_min_elements=32)
+    w_small = np.arange(12, dtype=np.float32).reshape(3, 4)
+    w_large = np.linspace(-1.0, 1.0, 64, dtype=np.float32).reshape(8, 8)
+    b_large = np.linspace(0.1, 0.8, 8, dtype=np.float32)
+
+    ops.register_linear("small", w_small)
+    assert ops.uses_cublas is False and ops.gpu_linear_count == 0
+
+    ops.register_linear("large", w_large, bias=b_large)
+    assert ops.uses_cublas is True and ops.gpu_linear_count == 1
+
+    x_1d = np.arange(8, dtype=np.float32)
+    x_3d = np.arange(48, dtype=np.float32).reshape(2, 3, 8)
+    assert np.allclose(ops.linear("large", x_1d), x_1d @ w_large.T + b_large, atol=1e-5)
+    assert np.allclose(ops.linear("large", x_3d), x_3d @ w_large.T + b_large, atol=1e-5)
+
+    ops.close()
+    ops.close()
+    assert not device_mem and not pinned_mem
+    assert events.index("destroy_cublas:777") < events.index("close_stream")

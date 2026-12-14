@@ -530,12 +530,19 @@ class LlamaContext:
                 chunk_len = stop - start
                 chunk_targets = [idx for idx in target_set if start <= idx < stop]
 
-                # 精确只对请求输出的位置置 logits=1，绝不因 extract_embeddings=True 给整块置 1。
-                logits_mask = np.zeros(chunk_len, dtype=np.int8)
-                for idx in chunk_targets:
-                    logits_mask[idx - start] = 1
+                # 对于 vocab_size == 1 的离线拆头/纯隐态模型（如 Breeze/Qwen3 split_heads、MOSS GGUF），
+                # 保持 embeddings 模式常开并全置 logits_mask=1，避免逐帧切换 llama_set_embeddings
+                # 破坏 CUDA Graph，同时消除 b8683 对未标记 token 的重复 overriding 告警。
+                keep_steady_emb = bool(self.config.embeddings and self.model.vocab_size == 1)
+                if keep_steady_emb:
+                    logits_mask = np.ones(chunk_len, dtype=np.int8)
+                    need_emb = True
+                else:
+                    logits_mask = np.zeros(chunk_len, dtype=np.int8)
+                    for idx in chunk_targets:
+                        logits_mask[idx - start] = 1
+                    need_emb = bool(extract_embeddings and chunk_targets)
 
-                need_emb = bool(extract_embeddings and chunk_targets)
                 if need_emb != self._extract_hidden:
                     self._api.llama_set_embeddings(self.handle, need_emb)
                     self._extract_hidden = need_emb

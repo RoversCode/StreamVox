@@ -521,6 +521,88 @@ def test_llama_context_exact_logits_mask_and_idempotent_adapters() -> None:
     assert set_adapters_calls == [(1234, 1), (1234, 0)]
 
 
+def test_llama_context_vocab1_keeps_steady_embeddings_without_toggle() -> None:
+    """验证 vocab_size==1 离线拆头模型保持 embeddings 常开且不逐帧切换破坏 CUDA Graph。"""
+    captured_masks: list[np.ndarray] = []
+    set_emb_calls: list[bool] = []
+    fake_emb = np.array([1.0, 2.0, 3.0, 4.0], dtype=np.float32)
+
+    class FakeApi:
+        def llama_set_embeddings(self, _ctx: int, flag: bool) -> None:
+            set_emb_calls.append(bool(flag))
+
+        def llama_decode(self, _ctx: int, batch: object) -> int:
+            n = int(batch.n_tokens)  # type: ignore[attr-defined]
+            captured_masks.append(np.ctypeslib.as_array(batch.logits, shape=(n,)).copy())  # type: ignore[attr-defined]
+            return 0
+
+        def llama_get_embeddings_ith(self, _ctx: int, idx: int) -> ct.POINTER(ct.c_float):
+            arr = fake_emb + float(idx)
+            self._keep = arr
+            return arr.ctypes.data_as(ct.POINTER(ct.c_float))
+
+        def llama_batch_init(self, n_tokens: int, embd_dim: int, n_seq_max: int) -> object:
+            emb_buf = (ct.c_float * (n_tokens * embd_dim))()
+            pos_buf = (ct.c_int32 * n_tokens)()
+            nseq_buf = (ct.c_int32 * n_tokens)()
+            seq_flat = (ct.c_int32 * (n_tokens * n_seq_max))()
+            seq_ptrs = (ct.POINTER(ct.c_int32) * n_tokens)()
+            for idx in range(n_tokens):
+                seq_ptrs[idx] = ct.cast(ct.addressof(seq_flat) + idx * n_seq_max * 4, ct.POINTER(ct.c_int32))
+            log_buf = (ct.c_int8 * n_tokens)()
+            return SimpleNamespace(
+                n_tokens=0,
+                token=None,
+                embd=ct.cast(emb_buf, ct.POINTER(ct.c_float)),
+                pos=ct.cast(pos_buf, ct.POINTER(ct.c_int32)),
+                n_seq_id=ct.cast(nseq_buf, ct.POINTER(ct.c_int32)),
+                seq_id=seq_ptrs,
+                logits=ct.cast(log_buf, ct.POINTER(ct.c_int8)),
+                _keepalive=(emb_buf, pos_buf, nseq_buf, seq_flat, seq_ptrs, log_buf),
+            )
+
+        def llama_batch_free(self, _batch: object) -> None:
+            pass
+
+    ctx = LlamaContext.__new__(LlamaContext)
+    ctx._api = FakeApi()  # type: ignore[assignment]
+    ctx._lock = RLock()
+    ctx._closed = False
+    ctx.handle = 5678
+    ctx._batch_limit = 32
+    ctx._extract_hidden = True
+    ctx._batches = {}
+    ctx._active_adapters = ()
+    ctx._active_adapters_sig = ()
+    ctx.config = LlamaContextConfig(n_ctx=32, n_batch=32, n_ubatch=32, n_seq_max=2, embeddings=True)
+    ctx.model = SimpleNamespace(n_embd_inp=4, n_embd_out=4, vocab_size=1, is_recurrent=False)  # type: ignore[assignment]
+
+    # 1. prefill 不取输出（Breeze depth 第 0 步）：不调用 llama_set_embeddings(False)，返回值仍为 (None, None)。
+    l0, h0 = ctx.decode_embeddings(
+        np.zeros((2, 4), dtype=np.float32),
+        np.array([0, 0], dtype=np.int32),
+        np.array([0, 1], dtype=np.int32),
+        logits_indices=(),
+        extract_logits=False,
+        extract_embeddings=False,
+    )
+    assert l0 is None and h0 is None
+
+    # 2. 2-token prefill 仅取第 1 位隐态（Qwen3 predictor 拆头）：全置 mask=1 避免 overriding 告警，只抽 idx=1。
+    l1, h1 = ctx.decode_embeddings(
+        np.zeros((2, 4), dtype=np.float32),
+        np.array([0, 1], dtype=np.int32),
+        np.array([0, 0], dtype=np.int32),
+        logits_indices=(1,),
+        extract_logits=False,
+        extract_embeddings=True,
+    )
+    assert l1 is None and h1 is not None and h1.shape == (1, 4)
+    assert np.allclose(h1[0], fake_emb + 1.0)
+    assert set_emb_calls == []
+    assert all(np.all(mask == 1) for mask in captured_masks)
+
+
 def test_real_llama_b8683_decode_prefix_state_lora_and_sampler(tmp_path: Path) -> None:
     """使用真实 llama.dll b8683 验证 ISA 选型、精准解码、KV 复用、状态快照、复数 LoRA 与采样器。"""
     bin_dir = _find_llama_bin_dir()

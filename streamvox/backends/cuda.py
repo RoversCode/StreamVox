@@ -16,6 +16,11 @@ CUDA_MEMCPY_HOST_TO_DEVICE = 1
 CUDA_MEMCPY_DEVICE_TO_HOST = 2
 CUDA_MEMCPY_DEVICE_TO_DEVICE = 3
 
+CUBLAS_OP_N = 0
+CUBLAS_OP_T = 1
+CUBLAS_DEFAULT_MATH = 0
+CUBLAS_TF32_TENSOR_OP_MATH = 3
+
 _CUDA_STREAM_NON_BLOCKING = 1
 _CUDA_EVENT_DISABLE_TIMING = 2
 _CUDA_HOST_ALLOC_PORTABLE = 1
@@ -474,10 +479,169 @@ class CudaStream:
             self._runtime.stream_destroy(self.device_id, addr)
 
 
+class CublasRuntime:
+    """进程级共享的 cublas64_12 / libcublas.so.12 动态绑定。
+
+    业务意图：
+    复用 ``streamvox[llama-cuda]`` 已声明的 cuBLAS 12 运行库执行常驻显存线性投影，
+    避免拆头小输出头（如 Qwen3/Breeze 15×2,048）回落 CPU 引发 DDR5 带宽瓶颈与线程争抢。
+    """
+
+    _instance: CublasRuntime | None = None
+    _lock = RLock()
+
+    def __init__(self, library: ctypes.CDLL | None = None) -> None:
+        if library is None:
+            initialize_nvidia_runtime(consumer="llama", required=True)
+            filename = "cublas64_12.dll" if os.name == "nt" else "libcublas.so.12"
+            path = next(
+                (
+                    directory / filename
+                    for directory in nvidia_library_directories(consumer="llama")
+                    if (directory / filename).is_file()
+                ),
+                None,
+            )
+            if path is None:
+                raise RuntimeError(f"未找到 cuBLAS 运行库：{filename}")
+            if os.name == "nt":
+                library = ctypes.WinDLL(str(path), winmode=0x00000100 | 0x00000800)
+            else:
+                library = ctypes.CDLL(str(path))
+        self._lib = library
+        self._alpha_one = ctypes.c_float(1.0)
+        self._beta_zero = ctypes.c_float(0.0)
+        self._bind()
+
+    @classmethod
+    def get(cls) -> CublasRuntime:
+        """获取进程级线程安全的 ``CublasRuntime`` 单例。
+
+        Returns:
+            已完成函数签名绑定的 ``CublasRuntime`` 实例。
+        """
+        with cls._lock:
+            if cls._instance is None:
+                cls._instance = cls()
+            return cls._instance
+
+    def _bind(self) -> None:
+        """声明 cuBLAS C 函数签名，防止 64 位句柄与显存地址截断。"""
+        self._lib.cublasCreate_v2.argtypes = [ctypes.POINTER(ctypes.c_void_p)]
+        self._lib.cublasCreate_v2.restype = ctypes.c_int
+        self._lib.cublasDestroy_v2.argtypes = [ctypes.c_void_p]
+        self._lib.cublasDestroy_v2.restype = ctypes.c_int
+        self._lib.cublasSetStream_v2.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        self._lib.cublasSetStream_v2.restype = ctypes.c_int
+        self._lib.cublasSetMathMode.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        self._lib.cublasSetMathMode.restype = ctypes.c_int
+        self._lib.cublasSgemm_v2.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.POINTER(ctypes.c_float),
+            ctypes.c_void_p,
+            ctypes.c_int,
+            ctypes.c_void_p,
+            ctypes.c_int,
+            ctypes.POINTER(ctypes.c_float),
+            ctypes.c_void_p,
+            ctypes.c_int,
+        ]
+        self._lib.cublasSgemm_v2.restype = ctypes.c_int
+
+    @staticmethod
+    def _check(status: int, op: str) -> None:
+        """校验 cuBLAS 状态码，非零时抛出可读异常。"""
+        if status != 0:
+            raise RuntimeError(f"cuBLAS 调用 {op} 失败，错误码 {status}")
+
+    def create_handle(self, *, stream_ptr: int, use_tf32: bool = False) -> int:
+        """创建绑定指定 CUDA 流并设定数学精度模式的 cuBLAS 句柄。
+
+        Args:
+            stream_ptr: 目标非阻塞 CUDA 流句柄地址。
+            use_tf32: 是否启用 TF32 张量核加速；严格 FP32 必须传 False。
+
+        Returns:
+            原生 ``cublasHandle_t`` 整数指针。
+        """
+        handle = ctypes.c_void_p()
+        self._check(self._lib.cublasCreate_v2(ctypes.byref(handle)), "cublasCreate_v2")
+        addr = int(handle.value or 0)
+        try:
+            self._check(self._lib.cublasSetStream_v2(ctypes.c_void_p(addr), ctypes.c_void_p(stream_ptr)), "cublasSetStream_v2")
+            mode = CUBLAS_TF32_TENSOR_OP_MATH if use_tf32 else CUBLAS_DEFAULT_MATH
+            self._check(self._lib.cublasSetMathMode(ctypes.c_void_p(addr), int(mode)), "cublasSetMathMode")
+        except BaseException:
+            self.destroy_handle(addr)
+            raise
+        return addr
+
+    def destroy_handle(self, handle: int) -> None:
+        """销毁 cuBLAS 句柄。
+
+        Args:
+            handle: ``create_handle`` 返回的句柄整数地址。
+        """
+        if handle:
+            self._check(self._lib.cublasDestroy_v2(ctypes.c_void_p(handle)), "cublasDestroy_v2")
+
+    def sgemm_tn(
+        self,
+        handle: int,
+        *,
+        out_features: int,
+        batch_rows: int,
+        in_features: int,
+        weight_dev_ptr: int,
+        input_dev_ptr: int,
+        output_dev_ptr: int,
+    ) -> None:
+        """执行行主序 FP32 线性投影 ``Y[B, M] = X[B, K] @ W[M, K]^T``。
+
+        列主序视角下 ``Y^T[M, B] = W_col[K, M]^T @ X_col[K, B]``，无需显式转置权重。
+
+        Args:
+            handle: 已绑定流的 cuBLAS 句柄地址。
+            out_features: 输出特征维度 ``M``。
+            batch_rows: 展平后的输入批行数 ``B``。
+            in_features: 输入特征维度 ``K``。
+            weight_dev_ptr: 行主序权重矩阵 ``[M, K]`` 的设备显存地址。
+            input_dev_ptr: 行主序输入矩阵 ``[B, K]`` 的设备显存地址。
+            output_dev_ptr: 行主序输出矩阵 ``[B, M]`` 的设备显存地址。
+        """
+        status = self._lib.cublasSgemm_v2(
+            ctypes.c_void_p(handle),
+            CUBLAS_OP_T,
+            CUBLAS_OP_N,
+            int(out_features),
+            int(batch_rows),
+            int(in_features),
+            ctypes.byref(self._alpha_one),
+            ctypes.c_void_p(weight_dev_ptr),
+            int(in_features),
+            ctypes.c_void_p(input_dev_ptr),
+            int(in_features),
+            ctypes.byref(self._beta_zero),
+            ctypes.c_void_p(output_dev_ptr),
+            int(out_features),
+        )
+        self._check(status, "cublasSgemm_v2")
+
+
 __all__ = [
+    "CUBLAS_DEFAULT_MATH",
+    "CUBLAS_OP_N",
+    "CUBLAS_OP_T",
+    "CUBLAS_TF32_TENSOR_OP_MATH",
     "CUDA_MEMCPY_DEVICE_TO_DEVICE",
     "CUDA_MEMCPY_DEVICE_TO_HOST",
     "CUDA_MEMCPY_HOST_TO_DEVICE",
+    "CublasRuntime",
     "CudaEvent",
     "CudaRuntime",
     "CudaStream",
