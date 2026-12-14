@@ -4,13 +4,11 @@ from __future__ import annotations
 
 import ctypes
 from dataclasses import dataclass
-import os
-from pathlib import Path
-import sys
 from typing import Literal, Protocol
 
 import numpy as np
 
+from .core_native import NativeCoreBridge, load_native_core
 from .cuda import CudaStream, PinnedBuffer
 
 
@@ -146,68 +144,34 @@ class DeviceBufferView:
 
 
 class NativeCoreHook(Protocol):
-    """Phase 2 纯 C-ABI ``streamvox_core.dll/.so`` 预留扩展协议。"""
+    """Phase 2 纯 C-ABI ``streamvox_core.dll/.so`` 扩展协议。"""
 
     api_version: int
 
-    def run_depth_frame(self, *args: object, **kwargs: object) -> np.ndarray:
+    def bind_llama(self, llama_handle: object | int | None = None) -> None:
+        """绑定宿主机已加载的 ``llama.cpp`` 原生库句柄。"""
+        ...
+
+    def bind_cublas(
+        self,
+        cudart_handle: object | int | None = None,
+        cublas_handle: object | int | None = None,
+    ) -> None:
+        """按需绑定宿主机已加载的 CUDA/cuBLAS 原生库句柄。"""
+        ...
+
+    def run_depth_frame(self, *args: object, **kwargs: object) -> tuple[np.ndarray, np.ndarray | None, int]:
         """执行单帧原生深度码本紧循环。"""
         ...
 
-    def run_dit_patch(self, *args: object, **kwargs: object) -> DeviceBufferView:
+    def run_dit_patch(self, *args: object, **kwargs: object) -> object:
         """执行单个原生扩散步进块。"""
         ...
 
 
-class _CAbiNativeCoreHook:
-    """面向未来 ``streamvox_core`` 动态库的最小纯 C-ABI 适配壳。"""
-
-    def __init__(self, library: ctypes.CDLL, api_version: int) -> None:
-        self._lib = library
-        self.api_version = api_version
-
-    def run_depth_frame(self, *args: object, **kwargs: object) -> np.ndarray:
-        raise NotImplementedError("Phase 2 streamvox_core run_depth_frame 尚未接入")
-
-    def run_dit_patch(self, *args: object, **kwargs: object) -> DeviceBufferView:
-        raise NotImplementedError("Phase 2 streamvox_core run_dit_patch 尚未接入")
-
-
-def _native_core_filename() -> str:
-    """按当前平台返回预留原生核心动态库文件名。"""
-    if os.name == "nt":
-        return "streamvox_core.dll"
-    if sys.platform == "darwin":
-        return "libstreamvox_core.dylib"
-    return "libstreamvox_core.so"
-
-
-def load_native_core(bin_dir: Path | None = None) -> NativeCoreHook | None:
-    """探测并加载可选的 Phase 2 纯 C-ABI 原生核心库。
-
-    Args:
-        bin_dir: 可选动态库搜索目录，缺省为 ``streamvox/bin``。
-
-    Returns:
-        库存在且导出合法版本号时返回 ``NativeCoreHook``；缺失或加载失败时安全返回 None。
-    """
-    root = Path(__file__).resolve().parents[1] / "bin" if bin_dir is None else Path(bin_dir)
-    candidate = root / _native_core_filename()
-    if not candidate.is_file():
-        return None
-    try:
-        lib = ctypes.CDLL(str(candidate))
-        version_fn = lib.streamvox_core_api_version
-        version_fn.argtypes = []
-        version_fn.restype = ctypes.c_uint32
-        api_version = int(version_fn())
-    except (AttributeError, OSError):
-        return None
-    return _CAbiNativeCoreHook(lib, api_version)
-
-
 __all__ = [
     "DeviceBufferView",
+    "NativeCoreBridge",
     "NativeCoreHook",
     "load_native_core",
 ]
