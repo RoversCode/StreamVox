@@ -1,8 +1,8 @@
-# StreamVox 新模型适配指南（五层架构）
+# StreamVox 新模型接入指南
 
-[返回 README](../README.md) · [使用文档](usage.md) · [构建与验证](development.md) · [模型许可](model-licenses.md)
+[返回 README](../README.md) · [使用指南](usage.md) · [构建与测试](development.md) · [模型许可](model-licenses.md)
 
-将新的 TTS 模型接入 StreamVox，需要围绕**五层单向依赖架构**实现薄模型家族声明与运行时，并复用统一的原生后端、推理 Stage、前缀缓存、热插拔 LoRA 与同进程双流流水线。本文从 `TTSEngine` 的真实调用链路出发，说明每一层的职责边界与接入步骤。
+将新的 TTS 模型接入 StreamVox，只需在 `streamvox/families/` 下实现薄模型家族声明与运行时，并复用统一的原生后端、推理 Stage、前缀缓存、LoRA 池与同进程流式流水线。本文从 `TTSEngine` 的实际调用链路出发，说明各层职责与接入步骤。
 
 下文以假设的 `my-tts-1b-gguf` 为例展示接口契约与文件组织，文件名、采样率与具体张量维度需按目标模型替换。
 
@@ -39,7 +39,7 @@ streamvox/assets/manifests.py               # 可选：登记 ModelScope 自动�
 tests/test_family_<model_key>.py            # 契约、LoRA、缓存隔离与流式取消测试
 ```
 
-> 相比旧版架构，StreamVox 已彻底移除 `streamvox/models/`、`ModelAdapter`/`ModelRegistry`、`PromptCache` 以及跨进程 `decode_worker`（`multiprocessing(spawn)`）。新模型应全部接入 `streamvox/families/` 并通过 `UnifiedStreamingPipeline` 在单进程双线程/双 CUDA Stream 中运行。
+> 新模型统一接入 `streamvox/families/` 并通过 `UnifiedStreamingPipeline` 在单进程内运行，无需维护额外的跨进程解码 Worker。
 
 ## `TTSEngine` 真实调用链路
 

@@ -25,17 +25,17 @@ streamvox/
   bin/                       # Windows 原生 llama.cpp DLL（公开 Git 省略，由 native_assets 恢复；允许共存可选 streamvox_core）
   build_matrix.py / package_release.py / release_matrix.py / native_assets.py ...
 native/
-  streamvox_core/            # Phase 2 可选纯 C-ABI 原生紧循环库源码（CMakeLists.txt、include/、src/、tests/）
+  streamvox_core/            # 可选纯 C-ABI 原生紧循环加速库源码（CMakeLists.txt、include/、src/、tests/）
 .github/
   workflows/
     build-streamvox-core.yml # Windows/Linux streamvox_core CI 编译、导入表门禁与 Release 清单组装
 tools/
-  convert_assets/            # 零额外依赖离线最大效果资产转换 CLI（4 个子命令）
+  convert_assets/            # 零额外依赖离线资产转换 CLI（4 个子命令）
   breeze_reference/          # Breeze 独立 Torch 导出与数值对照工具
   voxcpm2_reference/         # VoxCPM2 参考导出与 LocDiT 对照工具
   benchmark_streamvox_models.py / resource_probe.py / regenerate_manifest.py
-tests/                       # 689 项分层单测、原生核心桥接、家族单测与发行契约测试
-docs/                        # 使用文档、架构指南、模型指南与 JSON 实测记录
+tests/                       # 分层单测、原生核心桥接、家族单测与发行契约测试
+docs/                        # 使用指南、模型指南、进阶优化、架构文档与实测记录
 ```
 
 ## Windows 开发环境
@@ -59,11 +59,11 @@ uv sync --locked --managed-python --extra onnx-cuda --extra llama-cuda --group d
 uv sync --locked --managed-python --extra directml --extra llama-cuda --group dev
 ```
 
-SDK 运行环境始终保持**无 PyTorch 依赖**（由 `tests/test_no_torch_runtime.py` 守卫）。上游导出与参考对照工具放在独立虚拟环境中，例如 Breeze 参考导出使用 `tools/breeze_reference/requirements.txt`。[Breeze 运行与导出环境](models/breeze-tts-2.md#准备运行与导出环境)
+SDK 运行环境始终保持**无 PyTorch 依赖**（由 `tests/test_no_torch_runtime.py` 守卫）。上游导出与参考对照工具放在独立虚拟环境中，例如 Breeze 参考导出使用 `tools/breeze_reference/requirements.txt`。[Breeze 上游导出](models/breeze-tts-2.md#6-固定来源与上游导出高级)
 
 ## Linux 源码环境
 
-Linux x86_64 使用 `uv sync --no-install-project` 安装依赖（当前 `setup.py` 仅在 Windows 构建 wheel），直接从仓库根目录导入源码。预编译 `.so` 共享库下载与 GPU 组合见 [README Linux 源码运行](../README.md#linux-源码运行)。
+Linux x86_64 使用 `uv sync --no-install-project` 安装依赖（当前 `setup.py` 仅在 Windows 构建 wheel），直接从仓库根目录导入源码。预编译 `.so` 共享库下载见 [README Linux 安装](../README.md#linux-x86_64从源码运行)。
 
 ```bash
 uv sync --locked --python 3.12 --managed-python --extra cpu --group dev --no-install-project
@@ -94,7 +94,7 @@ cp -a .artifacts/llama.cpp/build-cpu/bin/lib*.so* streamvox/bin/
 export LD_LIBRARY_PATH="$PWD/streamvox/bin${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 ```
 
-CUDA / Vulkan 构建分别在独立 `build-cuda` / `build-vulkan` 目录开启 `-DGGML_CUDA=ON` 或 `-DGGML_VULKAN=ON`，复制全部 `lib*.so*` 并保持公共库与后端库来自同一构建。[Linux 后端选择](../README.md#linux-源码运行)
+CUDA / Vulkan 构建分别在独立 `build-cuda` / `build-vulkan` 目录开启 `-DGGML_CUDA=ON` 或 `-DGGML_VULKAN=ON`，复制全部 `lib*.so*` 并保持公共库与后端库来自同一构建。[Linux 源码运行](../README.md#linux-x86_64从源码运行)
 
 ## Windows 原生运行库
 
@@ -108,16 +108,16 @@ uv run --no-sync python -m streamvox.native_assets --project-root . --cache-dir 
 
 ## 测试矩阵与验证命令
 
-当前 `dev` 分支在 Windows 开发环境全量单元测试实测为 **689 passed, 6 skipped, 0 failed**（包含 Layer 1–5 分层契约、Phase 2 `streamvox_core` 纯 C-ABI 桥接与四大离散深度家族自动接入验证、以及全部发行与资产转换门禁）。提交前应先跑改动对应的分组测试，合并前在 Windows 跑全量套件：
+提交前先跑改动对应的分组测试，合并前在 Windows 运行全量套件：
 
 ```powershell
-# 全量单测（689 passed）
+# 全量单测
 uv run --no-sync python -m pytest tests -q
 
 # 公开 API、发行标签与无 Torch 边界契约
 uv run --no-sync python -m pytest tests/test_release_contract.py tests/test_open_source_runtime.py tests/test_no_torch_runtime.py -q
 
-# 五层架构分层、可选原生核心桥接与引擎集成单测
+# 分层架构、可选原生核心桥接与引擎集成单测
 uv run --no-sync python -m pytest tests/test_backends_layer.py tests/test_core_native.py tests/test_stages_pipeline.py tests/test_assets_layer.py tests/test_engine_integration.py -q
 
 # 五大模型家族与离线资产转换工具单测
@@ -129,7 +129,7 @@ uv run --no-sync python -m pytest tests/test_family_qwen3.py tests/test_family_s
 | 测试组 | 代表文件 | 验证内容 |
 | --- | --- | --- |
 | 发行与公开契约 | `test_release_contract.py`、`test_open_source_runtime.py`、`test_release_artifacts.py`、`test_no_torch_runtime.py` | `cp312-none-win_amd64` 标签、extras 边界、`MANIFEST.in` 实证记录与 `native/streamvox_core/` 源码声明、离线流式与提前关闭释放、零 Torch 运行依赖。 |
-| Layer 1–3 与 Layer 5 | `test_backends_layer.py`、`test_core_native.py`、`test_stages_pipeline.py`、`test_assets_layer.py`、`test_explicit_backend.py` | 设备与 `PrecisionPolicy` 解析、cuBLAS `GpuLinearOps`、Phase 2 `streamvox_core` 纯 C-ABI 桥接与四大家族自动透传/降级、GGUF/ORT LoRA 池、`PrefixKVCache` 指纹防污染、`UnifiedStreamingPipeline` 取消排空、ModelBundle v2 与 VoiceBundle v2。 |
+| Layer 1–3 与 Layer 5 | `test_backends_layer.py`、`test_core_native.py`、`test_stages_pipeline.py`、`test_assets_layer.py`、`test_explicit_backend.py` | 设备与 `PrecisionPolicy` 解析、cuBLAS `GpuLinearOps`、`streamvox_core` 纯 C-ABI 桥接与自动降级、GGUF/ORT LoRA 池、`PrefixKVCache` 指纹防污染、`UnifiedStreamingPipeline` 取消排空、ModelBundle v2 与 VoiceBundle v2。 |
 | Layer 4 家族与集成 | `test_family_*.py`、`test_engine_integration.py`、`test_breeze_*.py`、`test_s2_deterministic_codec.py` | 6 个内置模型规格、参数校验、多 LoRA 叠加、Breeze `[S0..S9]`+CFG 共存、S2-Pro tail-aware 首包与确定性编解码。 |
 | 离线资产转换 | `test_convert_assets.py` | `moss-to-gguf`、`split-gguf-heads`、`onnx-cuda-bf16`、`pack-breeze` 参数解析、字节对齐与验证门禁。 |
 
@@ -144,9 +144,9 @@ uv run --no-sync python tools/benchmark_streamvox_models.py --help
 
 ## 离线资产转换与验证门禁
 
-`tools.convert_assets.cli` 的四个子命令均内建 `--verify` 数值/字节验证门禁，转换失败或未达阈值直接非零退出；所有转换均保持原始模型目录不动。详细用法见 [离线最大效果资产优化](usage.md#离线最大效果资产优化)，Phase 1 实测结果归档于 [performance-phase1.json](performance-phase1.json)。
+`tools.convert_assets.cli` 的四个子命令均内建 `--verify` 数值/字节验证门禁，转换失败或未达阈值直接非零退出；所有转换均保持原始模型目录不动。详细用法见 [离线权重优化指南](asset-optimization.md)，完整实测结果归档于 [performance-phase1.json](performance-phase1.json)。
 
-| 子命令 | 适用对象 | `--verify` 验证门禁 | Phase 1 实测通过结果 |
+| 子命令 | 适用对象 | `--verify` 验证门禁 | 实测通过结果 |
 | --- | --- | --- | --- |
 | `moss-to-gguf` | MOSS ONNX → `starcoder2` GGUF | ONNX vs llama.cpp 全局隐藏态余弦相似度（F16 `>= 0.9999`，Q8_0 `>= 0.999`）+ 局部解码检查 | F16: `0.99999996`；Q8_0: `0.999975` |
 | `onnx-cuda-bf16` | VoxCPM2 `locdit`/`locenc`、Breeze `text_encoder_trunk` | ORT 1.21.1 `CUDAExecutionProvider` FP32 vs BF16 实测余弦相似度 `>= 0.999` 且输出全有限 | LocDiT: `0.999980`；LocEnc: `0.999945`；Breeze 文本主干: `0.999901` |
@@ -180,11 +180,11 @@ uv run --no-sync python -m twine check dist/windows-py312/2.1.2/artifacts/*
 2. 准备目标模型目录与合法参考音频，在目标后端完成端到端流式合成并记录输出与资源峰值；
 3. 解包最终 sdist，在干净构建环境中运行 `python -m build --wheel`，验证重建 wheel 仍产出相同标签 `cp312-none-win_amd64` 且功能一致。
 
-## Phase 2 纯 C-ABI 原生核心分发契约
+## 可选原生核心（`streamvox_core`）分发契约
 
 当前发行包通过 `tests/test_release_contract.py` 强制守护 `cp312-none-win_amd64` 标签：所有自有逻辑以可读 Python 源码发布，不编译 CPython 扩展模块（`.pyd` / `.so` C-API 扩展）。
 
-Phase 2 可选纯 C-ABI 原生加速层已完整落地：C++17 核心源码位于 [native/streamvox_core/](../native/streamvox_core/README.md)，Python `ctypes` 桥接位于 `streamvox/backends/core_native.py`，Layer 2（`DepthPredictorStage` / `SplitHeadProjector` / `UnifiedSampler`）以及四大离散深度家族（Qwen3、Breeze、S2-Pro、MOSS-TTS-Nano）均已在初始化期自动探测可选 `load_native_core()` 并按需启用单次整帧 C 紧循环与原始 Q8_0 拆头 GEMV；Windows/Linux 双平台构建、CTest 与静态导入表门禁由 `.github/workflows/build-streamvox-core.yml` 自动化守护，并严格遵守以下分发契约：
+可选纯 C-ABI 原生加速层的 C++17 源码位于 [native/streamvox_core/](../native/streamvox_core/README.md)，Python `ctypes` 桥接位于 `streamvox/backends/core_native.py`。`DepthPredictorStage`、`SplitHeadProjector`、`UnifiedSampler` 与四个离散深度家族（Qwen3、Breeze、S2-Pro、MOSS-TTS-Nano）会在初始化时自动探测 `load_native_core()`，可用时启用单次整帧 C 紧循环与原始 Q8_0 拆头 GEMV；Windows/Linux 双平台构建、CTest 与静态导入表门禁由 `.github/workflows/build-streamvox-core.yml` 自动化守护，并严格遵守以下分发契约：
 
 1. **纯 C-ABI 边界**：所有导出符号采用稳定 `extern "C"` 接口（冻结 C-ABI v1），仅通过 `ctypes` 从 Python 加载，**严禁链接 `python312.lib`、`llama.dll`、`cudart`、`cublas` 或引入 pybind11 / Cython / CPython C-API 扩展**；
 2. **维持 `cp312-none-win_amd64` 标签**：`setup.py` 的 `StreamVoxBdistWheel` 继续保持 `none` ABI 标签，确保单份原生库不绑定 CPython 内部结构体布局；
@@ -204,6 +204,6 @@ uv run --no-sync python tools/benchmark_streamvox_models.py --model ckpts/voxcpm
 
 单元测试、安装验收、转换数值门禁、人工试听与性能测量分别回答不同问题，每类结论均须附带模型版本、精度策略、后端与输入范围：
 
-- **Phase 1 基准与转换记录**：覆盖 5 大家族共 10 项离线资产转换与 17 个隔离基准用例（RTX 4090 + i7-13700KF，Windows 11），详细记录见 [performance-phase1.json](performance-phase1.json)。
-- **Breeze Q8_0 有损任务验收**：已完成固定语料内容复核与人工试听，同时保留严格数值超限审计（`strict_numerical_gates_passed=false`、`numerical_equivalence_claimed=false`），未宣称 Q8_0 数学等价。[Breeze 验证范围](models/breeze-tts-2.md#验证与性能范围) · [原始验收记录](models/breeze-tts-2-validation.json)
+- **全家族基准与转换记录**：覆盖 5 大家族共 10 项离线资产转换与 17 个隔离基准用例（RTX 4090 + i7-13700KF，Windows 11），详细记录见 [performance-phase1.json](performance-phase1.json)。
+- **Breeze Q8_0 有损任务验收**：已完成固定语料内容复核与人工试听，同时保留严格数值超限审计（`strict_numerical_gates_passed=false`、`numerical_equivalence_claimed=false`），未宣称 Q8_0 数学等价。[Breeze Q8 性能](models/breeze-tts-2.md#5-当前-q8-性能) · [原始验收记录](models/breeze-tts-2-validation.json)
 - 更换权重版本、计算后端、精度策略、长上下文或新硬件后，应针对受影响维度重新执行验证与试听。
