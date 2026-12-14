@@ -76,15 +76,17 @@ class GpuLinearOps:
     @property
     def uses_cublas(self) -> bool:
         """返回当前实例是否已激活 cuBLAS 显存常驻矩阵乘。"""
-        return bool(self._cublas_handle) and any(entry.device_weight_ptr for entry in self._linears.values())
+        return bool(self._cublas_handle) and any(
+            entry.device_weight_ptr for entry in tuple(self._linears.values())
+        )
 
     @property
     def gpu_linear_count(self) -> int:
         """返回已常驻显存并由 cuBLAS 托管的线性层数量。"""
-        return sum(1 for entry in self._linears.values() if entry.device_weight_ptr)
+        return sum(1 for entry in tuple(self._linears.values()) if entry.device_weight_ptr)
 
     def _ensure_cublas_ready(self) -> bool:
-        """按需初始化非阻塞 CUDA 流与 cuBLAS 句柄；缺少运行库时降级回 CPU 并仅告警一次。"""
+        """在持 ``_cuda_lock`` 前提下按需初始化非阻塞 CUDA 流与 cuBLAS 句柄；缺少运行库时降级回 CPU。"""
         if self._cublas_handle:
             return True
         if self._cublas_unavailable:
@@ -108,32 +110,64 @@ class GpuLinearOps:
             logger.warning("[GpuLinearOps] cuBLAS 初始化不可用，线性投影降级为 CPU NumPy：%s", exc)
             return False
 
+    def _allocate_staging_pair(self, required_elems: int, old_cap: int) -> tuple[PinnedBuffer, int, int]:
+        """按倍增策略成对分配锁页主机缓冲与设备中转显存，显存申请失败时回收新主机缓冲。
+
+        Args:
+            required_elems: 本次调用至少需要的 ``float32`` 元素数量。
+            old_cap: 扩容前旧缓冲容量，用于维持倍增增长策略。
+
+        Returns:
+            三元组 ``(pinned_buffer, device_ptr, capacity_elems)``。
+        """
+        assert self._cuda_rt is not None
+        new_cap = max(required_elems, old_cap * 2, 4096)
+        new_pin = PinnedBuffer((new_cap,), np.float32, runtime=self._cuda_rt)
+        try:
+            new_dev_ptr = self._cuda_rt.device_malloc(self.device_id, new_cap * 4)
+        except BaseException:
+            # 显存申请失败（如 OOM）时先释放刚分配的新锁页缓冲，避免主机内存泄漏。
+            try:
+                new_pin.close()
+            except Exception:
+                pass
+            raise
+        return new_pin, new_dev_ptr, new_cap
+
     def _ensure_staging_capacity(self, x_elems: int, y_elems: int) -> None:
-        """确保锁页主机中转缓冲与设备输入/输出中转显存容量足够（仅在扩容时重建）。"""
+        """确保锁页主机中转缓冲与设备输入/输出中转显存容量足够（仅在扩容时重建）。
+
+        Args:
+            x_elems: 本次输入展平后的 ``float32`` 元素数。
+            y_elems: 本次输出展平后的 ``float32`` 元素数。
+        """
         assert self._cuda_rt is not None and self._stream is not None
         if x_elems > self._x_cap_elems:
+            # 释放旧缓冲前先记录旧容量并立刻归零，杜绝 OOM 抛错后残留脏容量导致空指针调用。
+            old_x_cap = self._x_cap_elems
+            self._x_cap_elems = 0
             if self._x_dev_ptr:
-                self._cuda_rt.device_free(self.device_id, self._x_dev_ptr)
+                old_x_ptr = self._x_dev_ptr
                 self._x_dev_ptr = 0
+                self._cuda_rt.device_free(self.device_id, old_x_ptr)
             if self._x_pin is not None:
-                self._x_pin.close()
+                old_x_pin = self._x_pin
                 self._x_pin = None
-            new_cap = max(x_elems, self._x_cap_elems * 2, 4096)
-            self._x_pin = PinnedBuffer((new_cap,), np.float32, runtime=self._cuda_rt)
-            self._x_dev_ptr = self._cuda_rt.device_malloc(self.device_id, new_cap * 4)
-            self._x_cap_elems = new_cap
+                old_x_pin.close()
+            self._x_pin, self._x_dev_ptr, self._x_cap_elems = self._allocate_staging_pair(x_elems, old_x_cap)
 
         if y_elems > self._y_cap_elems:
+            old_y_cap = self._y_cap_elems
+            self._y_cap_elems = 0
             if self._y_dev_ptr:
-                self._cuda_rt.device_free(self.device_id, self._y_dev_ptr)
+                old_y_ptr = self._y_dev_ptr
                 self._y_dev_ptr = 0
+                self._cuda_rt.device_free(self.device_id, old_y_ptr)
             if self._y_pin is not None:
-                self._y_pin.close()
+                old_y_pin = self._y_pin
                 self._y_pin = None
-            new_cap = max(y_elems, self._y_cap_elems * 2, 4096)
-            self._y_pin = PinnedBuffer((new_cap,), np.float32, runtime=self._cuda_rt)
-            self._y_dev_ptr = self._cuda_rt.device_malloc(self.device_id, new_cap * 4)
-            self._y_cap_elems = new_cap
+                old_y_pin.close()
+            self._y_pin, self._y_dev_ptr, self._y_cap_elems = self._allocate_staging_pair(y_elems, old_y_cap)
 
     def _upload_weight_to_gpu(self, weight_row_major: np.ndarray) -> int:
         """将行主序连续 ``float32`` 权重矩阵一次性拷贝至 GPU 常驻显存。"""
@@ -178,32 +212,36 @@ class GpuLinearOps:
                     f"线性层 {name!r} 偏置长度 {bias_arr.size} 与输出维度 {out_features} 不一致。"
                 )
 
-        # 若同名层已存在且持有旧显存权重，先回收旧显存防止重复注册泄漏。
-        prev = self._linears.pop(name, None)
-        if prev is not None and prev.device_weight_ptr and self._cuda_rt is not None:
-            self._cuda_rt.device_free(self.device_id, prev.device_weight_ptr)
-
         should_offload = self.backend == "cuda" and (out_features * in_features) >= self._cuda_min_elements
-        if should_offload and self._ensure_cublas_ready():
-            with self._cuda_lock:
+        with self._cuda_lock:
+            if self._closed:
+                raise RuntimeError("GpuLinearOps 已关闭，无法注册新线性层。")
+            # 持锁回收旧显存并按需初始化 cuBLAS，消除并发重注册与 close() 交错引发的竞态和泄漏。
+            prev = self._linears.pop(name, None)
+            if prev is not None and prev.device_weight_ptr and self._cuda_rt is not None:
+                old_ptr = prev.device_weight_ptr
+                prev.device_weight_ptr = 0
+                self._cuda_rt.device_free(self.device_id, old_ptr)
+
+            if should_offload and self._ensure_cublas_ready():
                 dev_ptr = self._upload_weight_to_gpu(w)
+                self._linears[name] = _LinearEntry(
+                    weight_t=None,
+                    bias=bias_arr,
+                    in_features=in_features,
+                    out_features=out_features,
+                    device_weight_ptr=dev_ptr,
+                )
+                return
+
+            # CPU / 小矩阵分支：注册阶段一次性转置成 C 连续矩阵，避免每帧 GEMV 非连续拷贝。
+            weight_t = np.ascontiguousarray(w.T, dtype=np.float32)
             self._linears[name] = _LinearEntry(
-                weight_t=None,
+                weight_t=weight_t,
                 bias=bias_arr,
                 in_features=in_features,
                 out_features=out_features,
-                device_weight_ptr=dev_ptr,
             )
-            return
-
-        # CPU / 小矩阵分支：注册阶段一次性转置成 C 连续矩阵，避免每帧 GEMV 非连续拷贝。
-        weight_t = np.ascontiguousarray(w.T, dtype=np.float32)
-        self._linears[name] = _LinearEntry(
-            weight_t=weight_t,
-            bias=bias_arr,
-            in_features=in_features,
-            out_features=out_features,
-        )
 
     def has_linear(self, name: str) -> bool:
         """判断是否已注册指定名称的线性层。"""
@@ -222,7 +260,13 @@ class GpuLinearOps:
         flat_x = np.ascontiguousarray(arr, dtype=np.float32).reshape(-1)
 
         with self._cuda_lock:
+            if self._closed:
+                raise RuntimeError("GpuLinearOps 已关闭。")
+            if not entry.device_weight_ptr:
+                raise RuntimeError("线性层显存权重已被替换或释放，请重试。")
             assert self._stream is not None and self._cublas_rt is not None
+            # 跨线程调用且未触发扩容时显式绑定目标设备上下文，确保多卡环境执行安全。
+            self._stream.activate()
             self._ensure_staging_capacity(x_elems, y_elems)
             assert self._x_pin is not None and self._y_pin is not None
 
@@ -312,36 +356,60 @@ class GpuLinearOps:
                 self._stream.synchronize()
             except Exception:
                 pass
-        if self._cublas_handle and self._cublas_rt is not None:
-            handle = self._cublas_handle
-            self._cublas_handle = 0
+
+        handle = self._cublas_handle
+        self._cublas_handle = 0
+        if handle and self._cublas_rt is not None:
             try:
                 self._cublas_rt.destroy_handle(handle)
             except Exception:
                 pass
-        if self._cuda_rt is not None:
-            for entry in self._linears.values():
-                if entry.device_weight_ptr:
-                    ptr = entry.device_weight_ptr
-                    entry.device_weight_ptr = 0
-                    self._cuda_rt.device_free(self.device_id, ptr)
-            if self._x_dev_ptr:
-                self._cuda_rt.device_free(self.device_id, self._x_dev_ptr)
-                self._x_dev_ptr = 0
-            if self._y_dev_ptr:
-                self._cuda_rt.device_free(self.device_id, self._y_dev_ptr)
-                self._y_dev_ptr = 0
-        if self._x_pin is not None:
-            self._x_pin.close()
-            self._x_pin = None
-        if self._y_pin is not None:
-            self._y_pin.close()
-            self._y_pin = None
-        if self._stream is not None:
-            self._stream.close()
-            self._stream = None
+
+        # 先集中摘除并清零全部显存指针与容量计数，再逐项兜底释放，避免单步异常泄漏其余句柄。
+        device_ptrs: list[int] = []
+        for entry in self._linears.values():
+            if entry.device_weight_ptr:
+                device_ptrs.append(entry.device_weight_ptr)
+                entry.device_weight_ptr = 0
+        if self._x_dev_ptr:
+            device_ptrs.append(self._x_dev_ptr)
+            self._x_dev_ptr = 0
+        if self._y_dev_ptr:
+            device_ptrs.append(self._y_dev_ptr)
+            self._y_dev_ptr = 0
         self._x_cap_elems = 0
         self._y_cap_elems = 0
+
+        if self._cuda_rt is not None:
+            for ptr in device_ptrs:
+                try:
+                    self._cuda_rt.device_free(self.device_id, ptr)
+                except Exception:
+                    pass
+
+        x_pin = self._x_pin
+        self._x_pin = None
+        if x_pin is not None:
+            try:
+                x_pin.close()
+            except Exception:
+                pass
+
+        y_pin = self._y_pin
+        self._y_pin = None
+        if y_pin is not None:
+            try:
+                y_pin.close()
+            except Exception:
+                pass
+
+        stream = self._stream
+        self._stream = None
+        if stream is not None:
+            try:
+                stream.close()
+            except Exception:
+                pass
 
     def close(self) -> None:
         """幂等释放已注册的显存/主机权重引用、cuBLAS 句柄与 CUDA 流。"""

@@ -1095,91 +1095,150 @@ def test_text_processing_precompiled_equivalence_against_legacy() -> None:
     assert cfg.special_tokens == special_tokens
 
 
+class _FakeCudaEnv:
+    """可注入 OOM、设备切换与释放异常的轻量 CUDA/cuBLAS 仿真环境。"""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from streamvox.stages import gpu_ops as gpu_ops_mod
+
+        self.device_mem: dict[int, bytearray] = {}
+        self.pinned_mem: dict[int, np.ndarray] = {}
+        self.events: list[str] = []
+        self.activate_calls: list[int] = []
+        self.ops_seen_devices: list[tuple[str, int]] = []
+        self.current_device: int = 0
+        self.stream_create_count: int = 0
+        self.handle_create_count: int = 0
+        self.fail_malloc_over_bytes: int | None = None
+        self.fail_pinned_over_elems: int | None = None
+        self.fail_free_ptrs: set[int] = set()
+        self.fail_pin_close: bool = False
+        self.fail_sync: bool = False
+        self.fail_destroy_handle: bool = False
+        self.fail_stream_close: bool = False
+        self.alloc_delay_s: float = 0.0
+        self._next_ptr: int = 1000
+        env = self
+
+        class FakeCudaRuntime:
+            def device_malloc(self, device_id: int, nbytes: int) -> int:
+                env.current_device = int(device_id)
+                if env.alloc_delay_s > 0.0:
+                    time.sleep(env.alloc_delay_s)
+                if env.fail_malloc_over_bytes is not None and nbytes > env.fail_malloc_over_bytes:
+                    raise RuntimeError("CUDA out of memory")
+                ptr = env._next_ptr
+                env._next_ptr += 100
+                env.device_mem[ptr] = bytearray(nbytes)
+                return ptr
+
+            def device_free(self, device_id: int, ptr: int) -> None:
+                env.current_device = int(device_id)
+                env.events.append(f"free_dev:{ptr}")
+                if ptr not in env.device_mem:
+                    raise RuntimeError(f"double_free:{ptr}")
+                if ptr in env.fail_free_ptrs:
+                    raise RuntimeError(f"device_free_boom:{ptr}")
+                env.device_mem.pop(ptr)
+
+        class FakePinned:
+            def __init__(self, shape: tuple[int, ...], dtype: Any, *, runtime: Any) -> None:
+                del runtime
+                total_elems = int(np.prod(shape, dtype=np.int64)) if shape else 1
+                if env.fail_pinned_over_elems is not None and total_elems > env.fail_pinned_over_elems:
+                    raise RuntimeError("Pinned host out of memory")
+                self.array = np.zeros(shape, dtype=dtype)
+                self.data_ptr = int(self.array.ctypes.data)
+                env.pinned_mem[self.data_ptr] = self.array
+
+            def close(self) -> None:
+                env.events.append(f"free_pin:{self.data_ptr}")
+                if env.fail_pin_close:
+                    raise RuntimeError(f"pin_close_boom:{self.data_ptr}")
+                env.pinned_mem.pop(self.data_ptr, None)
+
+        class FakeStream:
+            def __init__(self, device_id: int = 0, *, runtime: Any = None) -> None:
+                del runtime
+                self.device_id = int(device_id)
+                self.address = 999
+                env.current_device = self.device_id
+                env.stream_create_count += 1
+
+            def activate(self) -> None:
+                env.current_device = self.device_id
+                env.activate_calls.append(self.device_id)
+                env.events.append(f"activate:{self.device_id}")
+
+            def copy_h2d_async(self, dst_ptr: int, src_ptr: int, nbytes: int) -> None:
+                import ctypes as ct
+
+                assert dst_ptr != 0 and src_ptr != 0
+                env.ops_seen_devices.append(("h2d", env.current_device))
+                raw = ct.string_at(src_ptr, nbytes)
+                env.device_mem[dst_ptr][:nbytes] = raw
+
+            def copy_d2h_async(self, dst_ptr: int, src_ptr: int, nbytes: int) -> None:
+                import ctypes as ct
+
+                assert dst_ptr != 0 and src_ptr != 0
+                env.ops_seen_devices.append(("d2h", env.current_device))
+                ct.memmove(dst_ptr, bytes(env.device_mem[src_ptr][:nbytes]), nbytes)
+
+            def synchronize(self) -> None:
+                env.events.append("sync")
+                if env.fail_sync:
+                    raise RuntimeError("sync_boom")
+
+            def close(self) -> None:
+                env.events.append("close_stream")
+                if env.fail_stream_close:
+                    raise RuntimeError("stream_close_boom")
+
+        class FakeCublas:
+            def create_handle(self, *, stream_ptr: int, use_tf32: bool = False) -> int:
+                if env.alloc_delay_s > 0.0:
+                    time.sleep(env.alloc_delay_s)
+                env.handle_create_count += 1
+                env.events.append(f"create_cublas:{stream_ptr}:{use_tf32}")
+                return 777
+
+            def destroy_handle(self, handle: int) -> None:
+                env.events.append(f"destroy_cublas:{handle}")
+                if env.fail_destroy_handle:
+                    raise RuntimeError("destroy_cublas_boom")
+
+            def sgemm_tn(
+                self,
+                _handle: int,
+                *,
+                out_features: int,
+                batch_rows: int,
+                in_features: int,
+                weight_dev_ptr: int,
+                input_dev_ptr: int,
+                output_dev_ptr: int,
+            ) -> None:
+                assert weight_dev_ptr != 0 and input_dev_ptr != 0 and output_dev_ptr != 0
+                env.ops_seen_devices.append(("sgemm", env.current_device))
+                w = np.frombuffer(
+                    env.device_mem[weight_dev_ptr], dtype=np.float32, count=out_features * in_features
+                ).reshape(out_features, in_features)
+                x = np.frombuffer(
+                    env.device_mem[input_dev_ptr], dtype=np.float32, count=batch_rows * in_features
+                ).reshape(batch_rows, in_features)
+                y = np.ascontiguousarray(x @ w.T, dtype=np.float32)
+                env.device_mem[output_dev_ptr][: y.nbytes] = y.tobytes()
+
+        monkeypatch.setattr(gpu_ops_mod.CudaRuntime, "get", classmethod(lambda _cls: FakeCudaRuntime()))
+        monkeypatch.setattr(gpu_ops_mod.CublasRuntime, "get", classmethod(lambda _cls: FakeCublas()))
+        monkeypatch.setattr(gpu_ops_mod, "CudaStream", FakeStream)
+        monkeypatch.setattr(gpu_ops_mod, "PinnedBuffer", FakePinned)
+
+
 def test_gpu_linear_ops_cublas_threshold_and_lifecycle(monkeypatch: pytest.MonkeyPatch) -> None:
     """验证 GpuLinearOps 在 CUDA 下的阈值分流、常驻显存投影数值等价与严格逆序回收。"""
-    from streamvox.stages import gpu_ops as gpu_ops_mod
-
-    device_mem: dict[int, bytearray] = {}
-    pinned_mem: dict[int, np.ndarray] = {}
-    next_ptr = [1000]
-    events: list[str] = []
-
-    class FakeCudaRuntime:
-        def device_malloc(self, _device_id: int, nbytes: int) -> int:
-            ptr = next_ptr[0]
-            next_ptr[0] += 100
-            device_mem[ptr] = bytearray(nbytes)
-            return ptr
-
-        def device_free(self, _device_id: int, ptr: int) -> None:
-            events.append(f"free_dev:{ptr}")
-            device_mem.pop(ptr, None)
-
-    class FakePinned:
-        def __init__(self, shape: tuple[int, ...], dtype: Any, *, runtime: Any) -> None:
-            del runtime
-            self.array = np.zeros(shape, dtype=dtype)
-            self.data_ptr = int(self.array.ctypes.data)
-            pinned_mem[self.data_ptr] = self.array
-
-        def close(self) -> None:
-            events.append(f"free_pin:{self.data_ptr}")
-            pinned_mem.pop(self.data_ptr, None)
-
-    class FakeStream:
-        def __init__(self, device_id: int = 0, *, runtime: Any = None) -> None:
-            del device_id, runtime
-            self.address = 999
-
-        def copy_h2d_async(self, dst_ptr: int, src_ptr: int, nbytes: int) -> None:
-            import ctypes as ct
-
-            raw = ct.string_at(src_ptr, nbytes)
-            device_mem[dst_ptr][:nbytes] = raw
-
-        def copy_d2h_async(self, dst_ptr: int, src_ptr: int, nbytes: int) -> None:
-            import ctypes as ct
-
-            ct.memmove(dst_ptr, bytes(device_mem[src_ptr][:nbytes]), nbytes)
-
-        def synchronize(self) -> None:
-            events.append("sync")
-
-        def close(self) -> None:
-            events.append("close_stream")
-
-    class FakeCublas:
-        def create_handle(self, *, stream_ptr: int, use_tf32: bool = False) -> int:
-            events.append(f"create_cublas:{stream_ptr}:{use_tf32}")
-            return 777
-
-        def destroy_handle(self, handle: int) -> None:
-            events.append(f"destroy_cublas:{handle}")
-
-        def sgemm_tn(
-            self,
-            _handle: int,
-            *,
-            out_features: int,
-            batch_rows: int,
-            in_features: int,
-            weight_dev_ptr: int,
-            input_dev_ptr: int,
-            output_dev_ptr: int,
-        ) -> None:
-            w = np.frombuffer(device_mem[weight_dev_ptr], dtype=np.float32, count=out_features * in_features).reshape(
-                out_features, in_features
-            )
-            x = np.frombuffer(device_mem[input_dev_ptr], dtype=np.float32, count=batch_rows * in_features).reshape(
-                batch_rows, in_features
-            )
-            y = np.ascontiguousarray(x @ w.T, dtype=np.float32)
-            device_mem[output_dev_ptr][: y.nbytes] = y.tobytes()
-
-    monkeypatch.setattr(gpu_ops_mod.CudaRuntime, "get", classmethod(lambda _cls: FakeCudaRuntime()))
-    monkeypatch.setattr(gpu_ops_mod.CublasRuntime, "get", classmethod(lambda _cls: FakeCublas()))
-    monkeypatch.setattr(gpu_ops_mod, "CudaStream", FakeStream)
-    monkeypatch.setattr(gpu_ops_mod, "PinnedBuffer", FakePinned)
+    env = _FakeCudaEnv(monkeypatch)
 
     ops = GpuLinearOps(backend="cuda", device_id=0, use_tf32=False, cuda_min_elements=32)
     w_small = np.arange(12, dtype=np.float32).reshape(3, 4)
@@ -1196,8 +1255,198 @@ def test_gpu_linear_ops_cublas_threshold_and_lifecycle(monkeypatch: pytest.Monke
     x_3d = np.arange(48, dtype=np.float32).reshape(2, 3, 8)
     assert np.allclose(ops.linear("large", x_1d), x_1d @ w_large.T + b_large, atol=1e-5)
     assert np.allclose(ops.linear("large", x_3d), x_3d @ w_large.T + b_large, atol=1e-5)
+    assert env.activate_calls == [0, 0]
 
     ops.close()
     ops.close()
-    assert not device_mem and not pinned_mem
-    assert events.index("destroy_cublas:777") < events.index("close_stream")
+    assert not env.device_mem and not env.pinned_mem
+    assert env.events.index("destroy_cublas:777") < env.events.index("close_stream")
+
+
+def test_gpu_linear_ops_staging_oom_recovery_reuses_small_batch(monkeypatch: pytest.MonkeyPatch) -> None:
+    """验证中转缓冲扩容发生显存/锁页 OOM 后，已清理临时缓冲且后续小 batch 不传空指针。"""
+    env = _FakeCudaEnv(monkeypatch)
+    ops = GpuLinearOps(backend="cuda", device_id=0, use_tf32=False, cuda_min_elements=16)
+
+    w_square = np.linspace(-0.5, 0.5, 64, dtype=np.float32).reshape(8, 8)
+    w_tall = np.linspace(-0.25, 0.25, 512, dtype=np.float32).reshape(64, 8)
+    ops.register_linear("square", w_square)
+    ops.register_linear("tall", w_tall)
+
+    # 先用小 batch 分配初始 4096 元素中转缓冲。
+    small_x = np.arange(16, dtype=np.float32).reshape(2, 8)
+    assert np.allclose(ops.linear("square", small_x), small_x @ w_square.T, atol=1e-5)
+    assert len(env.pinned_mem) == 2
+
+    # 1. 输入侧 device_malloc OOM：新 _x_pin 必须立刻回收，且容量归零以保证后续小 batch 重新分配。
+    env.fail_malloc_over_bytes = 4096 * 4
+    huge_x = np.ones((600, 8), dtype=np.float32)
+    with pytest.raises(RuntimeError, match="out of memory"):
+        ops.linear("square", huge_x)
+    assert ops._x_cap_elems == 0 and ops._x_dev_ptr == 0 and ops._x_pin is None
+    assert len(env.pinned_mem) == 1
+    assert np.allclose(ops.linear("square", small_x), small_x @ w_square.T, atol=1e-5)
+    assert len(env.pinned_mem) == 2
+
+    # 2. 输出侧 device_malloc OOM：x_elems=800 未扩容，y_elems=6400 触发 OOM 并回滚新 _y_pin。
+    tall_batch_x = np.ones((100, 8), dtype=np.float32)
+    with pytest.raises(RuntimeError, match="out of memory"):
+        ops.linear("tall", tall_batch_x)
+    assert ops._y_cap_elems == 0 and ops._y_dev_ptr == 0 and ops._y_pin is None
+    assert len(env.pinned_mem) == 1
+    assert np.allclose(ops.linear("tall", small_x), small_x @ w_tall.T, atol=1e-5)
+    assert len(env.pinned_mem) == 2
+
+    # 3. 锁页主机内存分配失败时同样归零容量，后续小 batch 安全恢复。
+    env.fail_malloc_over_bytes = None
+    env.fail_pinned_over_elems = 4096
+    with pytest.raises(RuntimeError, match="Pinned host out of memory"):
+        ops.linear("square", huge_x)
+    assert ops._x_cap_elems == 0 and ops._x_dev_ptr == 0 and ops._x_pin is None
+    assert np.allclose(ops.linear("square", small_x), small_x @ w_square.T, atol=1e-5)
+
+    ops.close()
+    assert not env.device_mem and not env.pinned_mem
+
+
+def test_gpu_linear_ops_cublas_linear_always_activates_stream(monkeypatch: pytest.MonkeyPatch) -> None:
+    """验证无需扩容且跨线程调用时，_cublas_linear 仍先调用 stream.activate() 绑定目标多卡设备。"""
+    env = _FakeCudaEnv(monkeypatch)
+    ops = GpuLinearOps(backend="cuda", device_id=2, use_tf32=False, cuda_min_elements=16)
+
+    w = np.linspace(-1.0, 1.0, 64, dtype=np.float32).reshape(8, 8)
+    ops.register_linear("proj", w)
+    x = np.arange(16, dtype=np.float32).reshape(2, 8)
+    assert np.allclose(ops.linear("proj", x), x @ w.T, atol=1e-5)
+
+    # 模拟其他线程默认设备切回 0，且本次 batch 未触发任何 staging 重分配。
+    env.current_device = 0
+    env.activate_calls.clear()
+    env.ops_seen_devices.clear()
+
+    worker_out: list[np.ndarray] = []
+    worker_err: list[BaseException] = []
+
+    def _run_on_worker() -> None:
+        try:
+            worker_out.append(ops.linear("proj", x))
+        except BaseException as exc:
+            worker_err.append(exc)
+
+    thread = threading.Thread(target=_run_on_worker)
+    thread.start()
+    thread.join(timeout=5.0)
+    assert not worker_err
+    assert np.allclose(worker_out[0], x @ w.T, atol=1e-5)
+    assert env.activate_calls == [2]
+    assert env.ops_seen_devices == [("h2d", 2), ("sgemm", 2), ("d2h", 2)]
+
+    ops.close()
+    assert not env.device_mem and not env.pinned_mem
+
+
+def test_gpu_linear_ops_close_releases_all_handles_despite_errors(monkeypatch: pytest.MonkeyPatch) -> None:
+    """验证 close() 中任一步骤释放抛错时，仍按序清空引用并释放所有剩余显存、锁页缓冲与 CUDA 流。"""
+    env = _FakeCudaEnv(monkeypatch)
+    ops = GpuLinearOps(backend="cuda", device_id=1, use_tf32=False, cuda_min_elements=16)
+
+    w1 = np.ones((8, 8), dtype=np.float32)
+    w2 = np.full((8, 8), 2.0, dtype=np.float32)
+    ops.register_linear("w1", w1)
+    ops.register_linear("w2", w2)
+    ops.linear("w1", np.ones((2, 8), dtype=np.float32))
+
+    w1_ptr = ops._linears["w1"].device_weight_ptr
+    w2_ptr = ops._linears["w2"].device_weight_ptr
+    x_ptr = ops._x_dev_ptr
+    y_ptr = ops._y_dev_ptr
+    assert ops._x_pin is not None and ops._y_pin is not None
+    x_pin_ptr = ops._x_pin.data_ptr
+    y_pin_ptr = ops._y_pin.data_ptr
+
+    # 注入全链路释放故障，验证单步异常绝不阻断其余句柄回收。
+    env.fail_sync = True
+    env.fail_destroy_handle = True
+    env.fail_free_ptrs.add(w1_ptr)
+    env.fail_pin_close = True
+    env.fail_stream_close = True
+
+    ops.close()
+
+    assert "destroy_cublas:777" in env.events
+    assert f"free_dev:{w1_ptr}" in env.events
+    assert f"free_dev:{w2_ptr}" in env.events
+    assert f"free_dev:{x_ptr}" in env.events
+    assert f"free_dev:{y_ptr}" in env.events
+    assert f"free_pin:{x_pin_ptr}" in env.events
+    assert f"free_pin:{y_pin_ptr}" in env.events
+    assert "close_stream" in env.events
+    # 除刻意注错的 w1_ptr 外，其余显存块均已真实回收。
+    assert set(env.device_mem.keys()) == {w1_ptr}
+    assert ops._cublas_handle == 0
+    assert ops._x_dev_ptr == 0 and ops._y_dev_ptr == 0
+    assert ops._x_cap_elems == 0 and ops._y_cap_elems == 0
+    assert ops._x_pin is None and ops._y_pin is None
+    assert ops._stream is None
+    assert not ops._linears
+
+
+def test_gpu_linear_ops_reregister_and_concurrent_safety(monkeypatch: pytest.MonkeyPatch) -> None:
+    """验证同名重注册正确回收旧显存，且多线程并发初始化与重注册无竞态、无双释放、无泄漏。"""
+    env = _FakeCudaEnv(monkeypatch)
+    ops = GpuLinearOps(backend="cuda", device_id=0, use_tf32=False, cuda_min_elements=32)
+
+    # 1. 串行同名重注册：GPU -> GPU 回收旧显存，GPU -> CPU 彻底释出显存。
+    w_v1 = np.full((8, 8), 1.0, dtype=np.float32)
+    w_v2 = np.full((8, 8), 3.0, dtype=np.float32)
+    w_small = np.full((2, 4), 2.0, dtype=np.float32)
+    x_8 = np.ones((1, 8), dtype=np.float32)
+    x_4 = np.ones((1, 4), dtype=np.float32)
+
+    ops.register_linear("proj", w_v1)
+    first_ptr = ops._linears["proj"].device_weight_ptr
+    ops.register_linear("proj", w_v2)
+    second_ptr = ops._linears["proj"].device_weight_ptr
+    assert first_ptr not in env.device_mem
+    assert ops.gpu_linear_count == 1
+    assert np.allclose(ops.linear("proj", x_8), x_8 @ w_v2.T, atol=1e-5)
+
+    ops.register_linear("proj", w_small)
+    assert second_ptr not in env.device_mem
+    assert ops.gpu_linear_count == 0
+    assert set(env.device_mem.keys()) == {ops._x_dev_ptr, ops._y_dev_ptr}
+    assert np.allclose(ops.linear("proj", x_4), x_4 @ w_small.T, atol=1e-5)
+    ops.close()
+    assert not env.device_mem and not env.pinned_mem
+
+    # 2. 多线程冷启动并发重注册：验证 _ensure_cublas_ready() 与旧显存回收严格串行无竞态。
+    env2 = _FakeCudaEnv(monkeypatch)
+    env2.alloc_delay_s = 0.002
+    concurrent_ops = GpuLinearOps(backend="cuda", device_id=0, use_tf32=False, cuda_min_elements=32)
+    errors: list[BaseException] = []
+    barrier = threading.Barrier(6)
+
+    def _worker(tid: int) -> None:
+        try:
+            barrier.wait(timeout=5.0)
+            for step in range(4):
+                weight = np.full((8, 8), float(tid * 10 + step + 1), dtype=np.float32)
+                concurrent_ops.register_linear("shared", weight)
+                concurrent_ops.register_linear(f"slot_{tid % 2}", weight)
+        except BaseException as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=_worker, args=(i,)) for i in range(6)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=15.0)
+
+    assert not errors
+    assert env2.stream_create_count == 1
+    assert env2.handle_create_count == 1
+    assert concurrent_ops.gpu_linear_count == 3
+    assert len(env2.device_mem) == 3
+
+    concurrent_ops.close()
+    assert not env2.device_mem and not env2.pinned_mem
