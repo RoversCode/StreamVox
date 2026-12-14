@@ -5,7 +5,7 @@ import json
 
 import pytest
 
-from streamvox.pinned_download import download_pinned_snapshot
+from streamvox.assets.pinned_download import download_pinned_snapshot
 
 
 class Response:
@@ -56,7 +56,7 @@ def test_pinned_snapshot_resumes_and_preserves_manifest(tmp_path, monkeypatch):
             assert headers == {'Range': 'bytes=4-'}
             return Response(content=payload[4:], status=206, headers={'Content-Range': f'bytes 4-{len(payload)-1}/{len(payload)}'})
 
-    monkeypatch.setattr('streamvox.pinned_download.requests.Session', Session)
+    monkeypatch.setattr('streamvox.assets.pinned_download.requests.Session', Session)
     progress = []
     result = download_pinned_snapshot(repository='fake/repo', revision=revision, expected_manifest_sha256=manifest_hash, cache_dir=tmp_path, report=lambda *args: progress.append(args), check_cancelled=lambda: None)
     assert (result / 'ckpt/weights.bin').read_bytes() == payload
@@ -76,7 +76,7 @@ def test_manifest_mismatch_stops_before_asset_download(tmp_path, monkeypatch):
     class Session(Response):
         def get(self, url, **kwargs):
             return Response(content=b'changed')
-    monkeypatch.setattr('streamvox.pinned_download.requests.Session', Session)
+    monkeypatch.setattr('streamvox.assets.pinned_download.requests.Session', Session)
     with pytest.raises(ValueError, match='哈希不匹配'):
         download_pinned_snapshot(repository='fake/repo', revision='a'*40, expected_manifest_sha256='b'*64, cache_dir=tmp_path, report=lambda *_: None, check_cancelled=lambda: None)
 
@@ -116,7 +116,7 @@ def test_pinned_snapshot_keeps_legal_files_from_the_same_commit(tmp_path, monkey
                 ]}})
             return Response(content=manifest if params['FilePath'] == 'manifest.json' else files[params['FilePath']])
 
-    monkeypatch.setattr('streamvox.pinned_download.requests.Session', Session)
+    monkeypatch.setattr('streamvox.assets.pinned_download.requests.Session', Session)
     result = download_pinned_snapshot(
         repository='fake/repo', revision=revision, expected_manifest_sha256=hashlib.sha256(manifest).hexdigest(),
         cache_dir=tmp_path, report=lambda *_: None, check_cancelled=lambda: None,
@@ -143,7 +143,7 @@ def test_pinned_snapshot_rejects_unsafe_legal_file_paths(tmp_path, monkeypatch):
                 {'Path': '../LICENSE', 'Type': 'blob', 'Sha256': digest, 'Size': len(payload)},
             ]}})
 
-    monkeypatch.setattr('streamvox.pinned_download.requests.Session', Session)
+    monkeypatch.setattr('streamvox.assets.pinned_download.requests.Session', Session)
     with pytest.raises(ValueError, match='许可文件路径越界'):
         download_pinned_snapshot(
             repository='fake/repo', revision='a'*40, expected_manifest_sha256=hashlib.sha256(manifest).hexdigest(),

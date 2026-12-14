@@ -16,16 +16,21 @@ def test_release_is_readable_source_without_python_extension_abi():
 
 
 def test_source_archive_declares_documentation_evidence():
-    """源码包应携带项目文档链接到的两份原始验证记录。
+    """源码包应携带项目文档链接到的原始验证记录以及 streamvox_core 源码文件。
 
     Returns:
-        两份记录都在源码包清单中显式声明时正常返回。
+        所有实证记录与可选原生核心源码都在源码包清单中显式声明时正常返回。
     """
     project_root = Path(__file__).resolve().parents[1]
     declarations = (project_root / "MANIFEST.in").read_text(encoding="utf-8").splitlines()
 
     assert "include docs/performance-2.0.0.json" in declarations
+    assert "include docs/performance-phase1.json" in declarations
     assert "include docs/models/breeze-tts-2-validation.json" in declarations
+    assert "include native/streamvox_core/CMakeLists.txt native/streamvox_core/README.md" in declarations
+    assert "recursive-include native/streamvox_core/include *.h" in declarations
+    assert "recursive-include native/streamvox_core/src *.cpp" in declarations
+    assert "recursive-include native/streamvox_core/tests *.cpp" in declarations
 
 
 def test_llama_cuda_extra_has_only_required_libraries():

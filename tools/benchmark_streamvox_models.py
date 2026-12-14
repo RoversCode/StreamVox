@@ -654,14 +654,14 @@ def run_single_model(args: argparse.Namespace, case: ModelCase) -> ModelRunResul
         )
         timings.append(PhaseTiming("engine_init", seconds))
 
-        prompt = None
+        voice = None
         # 显式要求跳过 make_prompt 时，直接走 engine.stream；
-        # 否则沿用旧逻辑，用参考音频构建 prompt。
+        # 否则用参考音频构建临时 L1 音色资产。
         if not args.skip_make_prompt:
-            monitor.set_label("make_prompt")
-            prompt, seconds = timed_call(
-                lambda: engine.make_prompt(
-                    role_name=f"resource_probe_{case.key}",
+            monitor.set_label("create_voice")
+            voice, seconds = timed_call(
+                lambda: engine.create_voice(
+                    voice_id=f"resource_probe_{case.key}",
                     audio_path=args.prompt_audio,
                     prompt_text=args.prompt_text,
                     persist=False,
@@ -673,14 +673,14 @@ def run_single_model(args: argparse.Namespace, case: ModelCase) -> ModelRunResul
         chunks, first_chunk_seconds, synthesize_seconds = collect_stream(
             engine=engine,
             text=args.text,
-            prompt=prompt,
+            prompt=voice,
             synthesize_kwargs=case.synthesize_kwargs,
             monitor=monitor,
         )
         timings.append(PhaseTiming("first_chunk", first_chunk_seconds))
         timings.append(PhaseTiming("synthesize", synthesize_seconds))
         audio_samples = sum(int(np.asarray(chunk).size) for chunk in chunks)
-        audio_seconds = audio_samples / float(engine.runtime.sample_rate)
+        audio_seconds = audio_samples / float(engine.sample_rate)
         success = True
     except Exception as exc:
         error = f"{type(exc).__name__}: {exc}"
@@ -730,7 +730,7 @@ def validate_inputs(case: ModelCase, args: argparse.Namespace) -> None:
     # model 参数既可能是本地 bundle 路径，也可能是 registry 已注册模型名；
     # 两者都不成立时，再提前失败，避免把输入错误混淆成 runtime 初始化异常。
     if not Path(case.model_dir).exists():
-        from streamvox.models import default_registry
+        from streamvox.families import default_registry
 
         if case.model_dir not in default_registry.list_models():
             raise FileNotFoundError(f"model path not found and registry model is unsupported: {case.model_dir}")
@@ -791,7 +791,7 @@ def collect_stream(
     first_chunk_seconds = 0.0
     stream = engine.stream(
         text,
-        role_name=prompt,
+        voice=prompt,
         track_performance=False,
         remove_meaningless_chars=True,
         **synthesize_kwargs,

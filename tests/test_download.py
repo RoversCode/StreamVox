@@ -7,7 +7,7 @@ from threading import Event
 
 import pytest
 
-from streamvox import download
+from streamvox.assets import download
 
 
 def _write_fake_snapshot(root: Path, *, model: str, payload: bytes) -> Path:

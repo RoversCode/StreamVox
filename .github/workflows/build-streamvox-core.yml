@@ -1,0 +1,246 @@
+name: Build streamvox_core (C-ABI v1)
+
+on:
+  push:
+    paths:
+      - "native/streamvox_core/**"
+      - ".github/workflows/build-streamvox-core.yml"
+  pull_request:
+    paths:
+      - "native/streamvox_core/**"
+      - ".github/workflows/build-streamvox-core.yml"
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build & Verify (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: win-x64
+            os: windows-latest
+            lib_name: streamvox_core.dll
+            cmake_args: "-A x64 -DSVX_ENABLE_AVX2=ON -DSVX_BUILD_TESTS=ON"
+          - target: linux-x86_64
+            os: ubuntu-24.04
+            lib_name: libstreamvox_core.so
+            cmake_args: "-DCMAKE_BUILD_TYPE=Release -DSVX_ENABLE_AVX2=ON -DSVX_BUILD_TESTS=ON"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Configure CMake
+        shell: bash
+        run: |
+          cmake -S native/streamvox_core -B build ${{ matrix.cmake_args }}
+
+      - name: Build streamvox_core and tests
+        shell: bash
+        run: |
+          cmake --build build --config Release --parallel
+
+      - name: Run C++ unit tests via CTest
+        shell: bash
+        run: |
+          ctest --test-dir build -C Release --output-on-failure
+
+      - name: Locate built shared library
+        id: locate
+        shell: bash
+        run: |
+          LIB_PATH=$(find build -type f -name "${{ matrix.lib_name }}" | head -n 1)
+          if [ -z "${LIB_PATH}" ]; then
+            echo "Built library ${{ matrix.lib_name }} not found" >&2
+            exit 1
+          fi
+          echo "lib_path=${LIB_PATH}" >> "$GITHUB_OUTPUT"
+          echo "Found: ${LIB_PATH}"
+
+      - name: Verify static import table gate (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          $dumpbin = Get-ChildItem -Path "$vsPath\VC\Tools\MSVC" -Recurse -Filter dumpbin.exe | Where-Object { $_.FullName -match 'Hostx64\\x64\\dumpbin.exe$' } | Select-Object -First 1 -ExpandProperty FullName
+          if (-not $dumpbin) { throw "dumpbin.exe not found" }
+
+          $lib = "${{ steps.locate.outputs.lib_path }}"
+          $deps = (& $dumpbin /dependents $lib) -join "`n"
+          Write-Host $deps
+          $forbidden = @('python3', 'python312', 'cudart', 'cublas', 'llama.dll', 'ggml')
+          foreach ($bad in $forbidden) {
+            if ($deps -match [regex]::Escape($bad)) {
+              throw "Forbidden static DLL dependency detected: $bad"
+            }
+          }
+
+          $exports = (& $dumpbin /exports $lib) -join "`n"
+          $requiredSymbols = @(
+            'svx_abi_version',
+            'svx_build_info',
+            'svx_bind_llama',
+            'svx_bind_llama_vtable',
+            'svx_bind_cublas',
+            'svx_sample_logits_f32',
+            'svx_linear_f32',
+            'svx_dequant_q8_0_gemv',
+            'svx_gather_sum_f32',
+            'svx_depth_workspace_create',
+            'svx_depth_workspace_destroy',
+            'svx_depth_decode_frame'
+          )
+          foreach ($sym in $requiredSymbols) {
+            if ($exports -notmatch "\b$sym\b") {
+              throw "Missing required exported C-ABI symbol: $sym"
+            }
+          }
+
+      - name: Verify static import table gate (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          LIB="${{ steps.locate.outputs.lib_path }}"
+          echo "=== ldd ==="
+          LDD_OUT=$(ldd "$LIB")
+          echo "$LDD_OUT"
+          echo "=== readelf NEEDED ==="
+          NEEDED_OUT=$(readelf -d "$LIB" | grep NEEDED || true)
+          echo "$NEEDED_OUT"
+
+          for bad in libpython libcudart libcublas libllama libggml; do
+            if echo "$LDD_OUT$NEEDED_OUT" | grep -qi "$bad"; then
+              echo "Forbidden static dependency detected: $bad" >&2
+              exit 1
+            fi
+          done
+
+          EXPORTS=$(nm -D --defined-only "$LIB")
+          for sym in \
+            svx_abi_version \
+            svx_build_info \
+            svx_bind_llama \
+            svx_bind_llama_vtable \
+            svx_bind_cublas \
+            svx_sample_logits_f32 \
+            svx_linear_f32 \
+            svx_dequant_q8_0_gemv \
+            svx_gather_sum_f32 \
+            svx_depth_workspace_create \
+            svx_depth_workspace_destroy \
+            svx_depth_decode_frame; do
+            if ! echo "$EXPORTS" | grep -qw "$sym"; then
+              echo "Missing required exported C-ABI symbol: $sym" >&2
+              exit 1
+            fi
+          done
+
+      - name: Stage binary and compute per-target manifest
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist/${{ matrix.target }}
+          cp "${{ steps.locate.outputs.lib_path }}" "dist/${{ matrix.target }}/${{ matrix.lib_name }}"
+          if command -v python3 >/dev/null 2>&1 && python3 --version >/dev/null 2>&1; then
+            PY_BIN=python3
+          else
+            PY_BIN=python
+          fi
+          "$PY_BIN" - <<'PY'
+          import hashlib, json, os
+          from pathlib import Path
+
+          target = "${{ matrix.target }}"
+          lib_name = "${{ matrix.lib_name }}"
+          path = Path("dist") / target / lib_name
+          digest = hashlib.sha256(path.read_bytes()).hexdigest()
+          manifest = {
+              "abi_version": 1,
+              "git_sha": os.environ.get("GITHUB_SHA", ""),
+              "target": target,
+              "filename": lib_name,
+              "size_bytes": path.stat().st_size,
+              "sha256": digest,
+          }
+          out = Path("dist") / target / f"manifest-{target}.json"
+          out.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+          print(out.read_text(encoding="utf-8"))
+          PY
+
+      - name: Upload per-target artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: streamvox-core-${{ matrix.target }}
+          path: dist/${{ matrix.target }}/*
+          if-no-files-found: error
+
+  manifest:
+    name: Assemble streamvox-core-manifest.json
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Download all target artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: collected
+          pattern: streamvox-core-*
+          merge-multiple: true
+
+      - name: Merge streamvox-core-manifest.json
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+
+          root = Path("collected")
+          entries = {}
+          for mf in sorted(root.glob("manifest-*.json")):
+              data = json.loads(mf.read_text(encoding="utf-8"))
+              entries[data["target"]] = {
+                  "filename": data["filename"],
+                  "size_bytes": data["size_bytes"],
+                  "sha256": data["sha256"],
+              }
+
+          combined = {
+              "schema_version": 1,
+              "abi_version": 1,
+              "git_sha": os.environ.get("GITHUB_SHA", ""),
+              "artifacts": entries,
+          }
+          out = root / "streamvox-core-manifest.json"
+          out.write_text(json.dumps(combined, indent=2) + "\n", encoding="utf-8")
+          print(out.read_text(encoding="utf-8"))
+          PY
+
+      - name: Upload combined release bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: streamvox-core-bundle
+          path: |
+            collected/streamvox_core.dll
+            collected/libstreamvox_core.so
+            collected/streamvox-core-manifest.json
+          if-no-files-found: error
+
+      - name: Attach assets to GitHub Release
+        if: github.event_name == 'release'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release upload "${{ github.ref_name }}" \
+            --repo "${{ github.repository }}" \
+            collected/streamvox_core.dll \
+            collected/libstreamvox_core.so \
+            collected/streamvox-core-manifest.json \
+            --clobber

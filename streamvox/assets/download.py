@@ -1,0 +1,424 @@
+"""模型资产下载、完整性校验与原子发布流水线。"""
+
+from __future__ import annotations
+
+import argparse
+from collections.abc import Callable
+from dataclasses import dataclass
+import os
+from pathlib import Path
+import shutil
+from typing import Any, Sequence
+from uuid import uuid4
+
+from .manifests import DEFAULT_MODELSCOPE_REPOS
+from .model_bundle import (
+    OPTIONAL_RUNTIME_ASSET_ROLES,
+    extract_asset_role,
+    is_runtime_manifest_asset,
+    load_local_manifest,
+    normalize_safe_relative_path,
+    sha256_file,
+    write_local_manifest,
+)
+
+
+@dataclass(slots=True)
+class DownloadResult:
+    """模型下载并原子发布后的结果摘要。"""
+
+    model: str
+    target_dir: Path
+    downloaded_files: list[Path]
+
+
+@dataclass(frozen=True, slots=True)
+class DownloadProgress:
+    """描述一次模型下载任务的当前阶段与字节/文件进度。"""
+
+    model: str
+    phase: str
+    completed_bytes: int
+    total_bytes: int | None
+    current_file: str | None = None
+    files_completed: int = 0
+    files_total: int | None = None
+
+    @property
+    def fraction(self) -> float | None:
+        """返回 0.0 到 1.0 之间的进度比例；总字节数未知时返回 None。"""
+        if self.total_bytes is None or self.total_bytes <= 0:
+            return None
+        return min(1.0, max(0.0, self.completed_bytes / self.total_bytes))
+
+
+class DownloadCancelled(RuntimeError):
+    """用户在安全检查点取消模型下载时抛出。"""
+
+
+ProgressCallback = Callable[[DownloadProgress], None]
+
+
+def download_model(
+    model: str,
+    source: str = "modelscope",
+    target: str | Path = "./ckpts",
+    *,
+    progress_callback: ProgressCallback | None = None,
+    cancel_event: Any | None = None,
+    cache_dir: str | Path | None = None,
+    revision: str | None = None,
+    expected_manifest_sha256: str | None = None,
+) -> DownloadResult:
+    """下载 StreamVox 模型 bundle，全量校验后原子发布至目标目录。
+
+    Args:
+        model: 注册模型名。
+        source: 下载源标识，当前仅支持 `modelscope`。
+        target: 模型保存根目录，最终落盘路径为 `<target>/<model>`。
+        progress_callback: 可选阶段进度回调。
+        cancel_event: 可选线程事件，置位后在安全边界取消并保留下载缓存。
+        cache_dir: 可选持久下载缓存目录，省略时为 `<target>/.streamvox-download-cache`。
+        revision: 固定版本下载使用的完整 40 位 Git 提交哈希。
+        expected_manifest_sha256: 固定版本下载使用的预期远端清单 64 位 SHA256。
+
+    Returns:
+        返回 `DownloadResult`，包含发布后的目录与运行资产路径列表。
+
+    Raises:
+        ValueError: 下载源不支持、模型无映射、固定版本参数不成对或清单校验失败。
+        DownloadCancelled: 下载在安全边界被取消。
+    """
+    if source != "modelscope":
+        raise ValueError(f"unsupported download source: {source}")
+    repo_id = DEFAULT_MODELSCOPE_REPOS.get(model)
+    if repo_id is None:
+        raise ValueError(f"no default modelscope repo configured for model: {model}")
+    if (revision is None) != (expected_manifest_sha256 is None):
+        raise ValueError("固定版本下载必须同时提供 revision 和 expected_manifest_sha256")
+
+    target_root = Path(target).expanduser().resolve()
+    target_root.mkdir(parents=True, exist_ok=True)
+    target_dir = target_root / model
+
+    download_cache_root = (
+        Path(cache_dir).expanduser().resolve()
+        if cache_dir is not None
+        else target_root / ".streamvox-download-cache"
+    )
+    download_cache_dir = download_cache_root / modelscope_safe_name(model)
+    download_cache_dir.mkdir(parents=True, exist_ok=True)
+
+    _check_cancelled(cancel_event)
+    _emit_progress(
+        progress_callback,
+        DownloadProgress(model=model, phase="download", completed_bytes=0, total_bytes=None),
+    )
+
+    if revision is not None:
+        from .pinned_download import download_pinned_snapshot
+
+        def _report(completed: int, total: int, current: str, count: int, all_files: int) -> None:
+            _emit_progress(
+                progress_callback,
+                DownloadProgress(
+                    model=model,
+                    phase="download",
+                    completed_bytes=completed,
+                    total_bytes=total,
+                    current_file=current,
+                    files_completed=count,
+                    files_total=all_files,
+                ),
+            )
+
+        assert expected_manifest_sha256 is not None
+        downloaded_root = download_pinned_snapshot(
+            repository=repo_id,
+            revision=revision,
+            expected_manifest_sha256=expected_manifest_sha256,
+            cache_dir=download_cache_dir,
+            report=_report,
+            check_cancelled=lambda: _check_cancelled(cancel_event),
+        )
+    else:
+        snapshot_download = _resolve_modelscope_snapshot_download()
+        downloaded_root = Path(snapshot_download(repo_id=repo_id, cache_dir=str(download_cache_dir))).resolve()
+
+    _check_cancelled(cancel_event)
+    # 校验全部通过前仅写入隐藏暂存目录，保证已有正式目录不被破坏。
+    publish_dir = target_root / f".{modelscope_safe_name(model)}.publish-{uuid4().hex}"
+    try:
+        _copy_downloaded_repo(
+            downloaded_root=downloaded_root,
+            target_dir=publish_dir,
+            model=model,
+            progress_callback=progress_callback,
+            cancel_event=cancel_event,
+        )
+        manifest = load_manifest(model_dir=publish_dir, model=model, source="modelscope")
+        downloaded_files = _resolve_manifest_assets(
+            target_dir=publish_dir,
+            manifest=manifest,
+            model=model,
+            progress_callback=progress_callback,
+            cancel_event=cancel_event,
+        )
+        if revision is None:
+            asset_roles: dict[str, str] = {}
+            asset_stages: dict[str, str] = {}
+            asset_variants: dict[str, str] = {}
+            for entry in manifest.get("assets", []):
+                if not isinstance(entry, dict) or not isinstance(entry.get("path"), str):
+                    continue
+                rel = normalize_safe_relative_path(entry["path"])
+                role = extract_asset_role(entry)
+                if role is not None:
+                    asset_roles[rel] = role
+                if isinstance(entry.get("stage"), str) and entry["stage"].strip():
+                    asset_stages[rel] = entry["stage"].strip()
+                if isinstance(entry.get("variant"), str) and entry["variant"].strip():
+                    asset_variants[rel] = entry["variant"].strip()
+            write_local_manifest(
+                model=model,
+                root_dir=publish_dir,
+                asset_paths=downloaded_files,
+                sources=_merge_manifest_sources(manifest=manifest, source="modelscope"),
+                adapter=manifest.get("adapter", model),
+                schema_version=int(manifest.get("schema_version", 2)),
+                compat_fingerprint=manifest.get("compat_fingerprint"),
+                derived_from=manifest.get("derived_from"),
+                asset_roles=asset_roles or None,
+                asset_stages=asset_stages or None,
+                asset_variants=asset_variants or None,
+            )
+        _check_cancelled(cancel_event)
+        _emit_progress(
+            progress_callback,
+            DownloadProgress(model=model, phase="publish", completed_bytes=1, total_bytes=1),
+        )
+        _atomic_publish(source_dir=publish_dir, target_dir=target_dir)
+        _emit_progress(
+            progress_callback,
+            DownloadProgress(model=model, phase="complete", completed_bytes=1, total_bytes=1),
+        )
+        published_files = [target_dir / path.relative_to(publish_dir) for path in downloaded_files]
+        return DownloadResult(model=model, target_dir=target_dir, downloaded_files=published_files)
+    finally:
+        if publish_dir.exists():
+            shutil.rmtree(publish_dir, ignore_errors=True)
+
+
+def load_manifest(model_dir: str | Path, model: str, source: str) -> dict[str, Any]:
+    """加载并校验待发布目录中的模型清单。
+
+    Args:
+        model_dir: 待校验目录。
+        model: 期望模型名。
+        source: 当前下载来源标识。
+
+    Returns:
+        返回校验通过的清单字典。
+    """
+    manifest = load_local_manifest(model_dir)
+    manifest_model = manifest.get("model")
+    if not isinstance(manifest_model, str) or not manifest_model.strip():
+        raise ValueError("manifest is missing a valid model field")
+    if manifest_model != model:
+        raise ValueError("manifest model mismatch")
+    if not _manifest_supports_source(manifest=manifest, source=source):
+        raise ValueError(f"manifest does not support source: {source}")
+    for asset in manifest.get("assets", []):
+        raw_path = asset.get("path")
+        digest = asset.get("sha256")
+        if not isinstance(raw_path, str) or not raw_path.strip():
+            raise ValueError("manifest asset is missing a valid path")
+        normalize_safe_relative_path(raw_path)
+        if not isinstance(digest, str) or len(digest) != 64:
+            raise ValueError(f"manifest asset {raw_path!r} is missing a valid sha256")
+    return manifest
+
+
+def _manifest_supports_source(*, manifest: dict[str, Any], source: str) -> bool:
+    """判断远端清单声明的来源集合是否兼容当前下载通道。"""
+    manifest_sources = {
+        item for item in manifest.get("sources", []) if isinstance(item, str) and item.strip()
+    }
+    if source in manifest_sources:
+        return True
+    # 远端仓库清单常仅声明 local 表示可作本地目录加载，ModelScope 搬运链路可接受。
+    return source == "modelscope" and "local" in manifest_sources
+
+
+def _merge_manifest_sources(*, manifest: dict[str, Any], source: str) -> list[str]:
+    """合并远端来源与本次实际下载来源。"""
+    sources = {
+        item for item in manifest.get("sources", []) if isinstance(item, str) and item.strip()
+    }
+    sources.add(source)
+    sources.add("local")
+    return sorted(sources)
+
+
+def _verify_sha256(path: Path, expected_sha256: str) -> None:
+    """分块校验单个资产文件的 SHA256 摘要。"""
+    if sha256_file(path) != expected_sha256:
+        raise ValueError(f"sha256 mismatch for {path.name}")
+
+
+def _resolve_modelscope_snapshot_download() -> Any:
+    """懒加载 ModelScope SDK 快照下载入口，兼容不同版本导入路径。"""
+    try:
+        from modelscope import snapshot_download
+    except (ImportError, ModuleNotFoundError):
+        try:
+            from modelscope.hub.snapshot_download import snapshot_download
+        except Exception as exc:
+            raise ImportError("modelscope SDK is required for automatic modelscope downloads") from exc
+    return snapshot_download
+
+
+def _copy_downloaded_repo(
+    *,
+    downloaded_root: Path,
+    target_dir: Path,
+    model: str,
+    progress_callback: ProgressCallback | None,
+    cancel_event: Any | None,
+) -> None:
+    """将已下载快照完整复制到隐藏暂存目录并上报复制进度。"""
+    target_dir.mkdir(parents=True, exist_ok=True)
+    source_files = [path for path in sorted(downloaded_root.rglob("*")) if path.is_file()]
+    total_bytes = sum(path.stat().st_size for path in source_files)
+    completed_bytes = 0
+    for index, source_path in enumerate(source_files, start=1):
+        _check_cancelled(cancel_event)
+        relative_path = source_path.relative_to(downloaded_root)
+        destination = target_dir / relative_path
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(source_path, destination)
+        completed_bytes += source_path.stat().st_size
+        _emit_progress(
+            progress_callback,
+            DownloadProgress(
+                model=model,
+                phase="copy",
+                completed_bytes=completed_bytes,
+                total_bytes=total_bytes,
+                current_file=relative_path.as_posix(),
+                files_completed=index,
+                files_total=len(source_files),
+            ),
+        )
+
+
+def _resolve_manifest_assets(
+    *,
+    target_dir: Path,
+    manifest: dict[str, Any],
+    model: str | None = None,
+    progress_callback: ProgressCallback | None = None,
+    cancel_event: Any | None = None,
+) -> list[Path]:
+    """逐项核对清单中的运行期资产存在性与 SHA256。"""
+    root = target_dir.resolve()
+    runtime_assets = [asset for asset in manifest.get("assets", []) if is_runtime_manifest_asset(asset)]
+    resolved_entries: list[tuple[str, Path, str]] = []
+    for asset in runtime_assets:
+        rel_path = normalize_safe_relative_path(asset["path"])
+        local_path = (root / rel_path).resolve()
+        if not local_path.is_relative_to(root):
+            raise ValueError(f"manifest asset escapes target directory: {rel_path}")
+        if not local_path.is_file():
+            # 与 ModelBundle v2 启动校验保持一致：可选优化变体尚未发布时允许跳过。
+            if extract_asset_role(asset) in OPTIONAL_RUNTIME_ASSET_ROLES:
+                continue
+            raise FileNotFoundError(f"missing manifest asset after modelscope download: {local_path}")
+        resolved_entries.append((rel_path, local_path, asset["sha256"]))
+
+    total_bytes = sum(local_path.stat().st_size for _rel, local_path, _sha in resolved_entries)
+    completed_bytes = 0
+    assets: list[Path] = []
+    for rel_path, local_path, expected_sha in resolved_entries:
+        _check_cancelled(cancel_event)
+        _verify_sha256(local_path, expected_sha)
+        assets.append(local_path)
+        completed_bytes += local_path.stat().st_size
+        if model is not None:
+            _emit_progress(
+                progress_callback,
+                DownloadProgress(
+                    model=model,
+                    phase="verify",
+                    completed_bytes=completed_bytes,
+                    total_bytes=total_bytes,
+                    current_file=rel_path,
+                    files_completed=len(assets),
+                    files_total=len(resolved_entries),
+                ),
+            )
+    return assets
+
+
+def _check_cancelled(cancel_event: Any | None) -> None:
+    """在安全边界检查取消状态，避免留下损坏的正式目录。"""
+    if cancel_event is not None and cancel_event.is_set():
+        raise DownloadCancelled("model download cancelled")
+
+
+def _emit_progress(callback: ProgressCallback | None, progress: DownloadProgress) -> None:
+    """将进度事件安全分发给调用方回调。"""
+    if callback is not None:
+        callback(progress)
+
+
+def _atomic_publish(*, source_dir: Path, target_dir: Path) -> None:
+    """将隐藏暂存目录原子切换为正式目录，异常时尽量恢复旧版本。"""
+    backup_dir = target_dir.with_name(f".{target_dir.name}.previous-{uuid4().hex}")
+    moved_existing = False
+    try:
+        if target_dir.exists():
+            os.replace(target_dir, backup_dir)
+            moved_existing = True
+        os.replace(source_dir, target_dir)
+    except Exception:
+        if moved_existing and not target_dir.exists() and backup_dir.exists():
+            os.replace(backup_dir, target_dir)
+        raise
+    else:
+        if backup_dir.exists():
+            shutil.rmtree(backup_dir, ignore_errors=True)
+
+
+def modelscope_safe_name(model: str) -> str:
+    """将模型名转换为安全的目录片段。"""
+    return model.replace("/", "_")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """构建模型下载命令行解析器。"""
+    parser = argparse.ArgumentParser(description="下载 StreamVox 模型资产。")
+    parser.add_argument("--model", required=True)
+    parser.add_argument("--source", default="modelscope")
+    parser.add_argument("--target", default="./ckpts")
+    parser.add_argument("--revision")
+    parser.add_argument("--expected-manifest-sha256")
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """命令行下载入口。"""
+    args = build_parser().parse_args(argv)
+    result = download_model(
+        model=args.model,
+        source=args.source,
+        target=args.target,
+        revision=args.revision,
+        expected_manifest_sha256=args.expected_manifest_sha256,
+    )
+    print(f"downloaded {len(result.downloaded_files)} files into {result.target_dir}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

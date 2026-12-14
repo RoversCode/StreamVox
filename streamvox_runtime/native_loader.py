@@ -19,6 +19,7 @@ from typing import Literal
 _lock = threading.RLock()
 _dll_handles: list[object] = []
 _loaded: set[str] = set()
+_onnxruntime_checked_version_fn: object | None = None
 
 NvidiaConsumer = Literal["llama", "onnx_cuda"]
 
@@ -45,21 +46,36 @@ _LINUX_LIBRARIES = {
 }
 
 
+def _clear_onnxruntime_check_cache() -> None:
+    """清除 ONNX Runtime 单发行包检查的进程级缓存，供单元测试重置状态。"""
+    global _onnxruntime_checked_version_fn
+    with _lock:
+        _onnxruntime_checked_version_fn = None
+
+
 def ensure_single_onnxruntime_distribution() -> None:
-    """确保环境中只存在一种 ONNX Runtime 发行包。
+    """确保环境中只存在一种 ONNX Runtime 发行包，并缓存首次通过结果。
 
     Returns:
         环境合法时返回；检测到多个发行包时抛出 RuntimeError。
     """
+    global _onnxruntime_checked_version_fn
+    version_fn = importlib.metadata.version
+    # 绑定当前 version 函数对象做身份比对：运行期 O(1) 命中缓存，单测 patch 时自动重新校验。
+    with _lock:
+        if _onnxruntime_checked_version_fn is version_fn:
+            return
     installed = []
     for name in ("onnxruntime", "onnxruntime-gpu", "onnxruntime-directml"):
         try:
-            importlib.metadata.version(name)
+            version_fn(name)
         except importlib.metadata.PackageNotFoundError:
             continue
         installed.append(name)
     if len(installed) > 1:
         raise RuntimeError(f"发行环境不能同时安装多个 ONNX Runtime 包：{', '.join(installed)}")
+    with _lock:
+        _onnxruntime_checked_version_fn = version_fn
 
 
 def nvidia_library_directories(*, consumer: NvidiaConsumer) -> tuple[Path, ...]:

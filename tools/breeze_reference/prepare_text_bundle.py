@@ -9,7 +9,7 @@ from pathlib import Path
 import shutil
 import stat
 
-from streamvox.model_bundle import sha256_file, validate_local_bundle, write_local_manifest
+from streamvox.assets.model_bundle import sha256_file, validate_local_bundle, write_local_manifest
 
 from .text_encoder_split import split_text_encoder
 

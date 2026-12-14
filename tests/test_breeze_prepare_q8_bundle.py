@@ -12,7 +12,7 @@ import gguf
 import numpy as np
 import pytest
 
-from streamvox.model_bundle import sha256_file, validate_local_bundle, write_local_manifest
+from streamvox.assets.model_bundle import sha256_file, validate_local_bundle, write_local_manifest
 from tools.breeze_reference import prepare_q8_bundle as preparation
 from tools.breeze_reference import q8_audit
 
