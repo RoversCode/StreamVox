@@ -1,222 +1,435 @@
 # StreamVox 使用文档
 
-[返回 README](../README.md) · [模型许可](model-licenses.md) · [构建与开发](development.md)
+[返回 README](../README.md) · [模型许可](model-licenses.md) · [构建与开发](development.md) · [接入新模型](model-adapter-guide.md)
 
-StreamVox 用 `TTSEngine` 管理一次语音合成所需的模型、参考音色和音频输出。通常先加载模型，再把参考录音编码成可复用的音色资产，最后迭代读取生成的音频块。声音设计模式直接使用文字描述音色，具体能力由模型决定。
+StreamVox 使用统一门面 `TTSEngine` 管理底座模型加载、音色提取与 LoRA 热切换、双流异步流式合成及资源释放。顶层包 `streamvox` 公开导出 `TTSEngine`、`VoiceProfile`、`VoiceReference`、`AdapterMount`、`MountedAdapter`、`PrecisionPolicy`、`StreamTelemetry` 与 `__version__`。
 
-本文对应 2.1.2 的公开调用方式。Windows x64 / CPython 3.12 使用发行安装包，Linux x86_64 从源码运行。两种环境的安装步骤见 README。下文的参考音频路径和转写需要替换为自己的素材。
+本文对应当前五层架构的公开调用方式（CPython 3.12；Windows x64 使用 wheel，Linux x86_64 从源码运行）。安装步骤见 [README](../README.md#安装)，下文的参考音频路径与转写需替换为自有合法素材。
 
-## 初始化
+## 初始化与公开接口
 
-下面是完整的 Qwen3-TTS CPU 克隆脚本。`engine` 持有已加载的模型，`prompt` 保存参考录音的编码结果，`chunks` 收集本次生成的波形。保存为 `clone.py`，准备好 `your-reference.wav` 并填写实际转写后，运行 `python clone.py` 会得到 `result.wav`。
+下面是一个完整的 Qwen3-TTS CPU 克隆脚本。五层架构使用同进程双流流水线，已移除旧版 `multiprocessing(spawn)` 跨进程解码 Worker，因此脚本**不再强制要求** `if __name__ == "__main__":` 入口守卫；推荐使用 `with TTSEngine(...) as engine:` 确保退出或异常时自动释放原生句柄与显存。
 
 ```python
 import numpy as np
 import soundfile as sf
 
-from streamvox import TTSEngine
+from streamvox import PrecisionPolicy, TTSEngine
 
-
-if __name__ == "__main__":
-    engine = TTSEngine(
-        model="qwen3-tts-clone-0.6b-gguf",
-        device="cpu",
-        llama_backend="cpu",
-        onnx_provider="cpu",
-        verify_model_sha256=True,
+with TTSEngine(
+    model="qwen3-tts-clone-0.6b-gguf",
+    device="cpu",
+    llama_backend="cpu",
+    onnx_provider="cpu",
+    precision=PrecisionPolicy.LOSSLESS,
+    verify_model_sha256=True,
+) as engine:
+    voice = engine.create_voice(
+        voice_id="demo",
+        audio_path="your-reference.wav",
+        prompt_text="请填写参考录音中实际说出的内容。",
+        persist=False,
     )
-    try:
-        prompt = engine.make_prompt(
-            role_name="demo",
-            audio_path="your-reference.wav",
-            prompt_text="请填写参考录音中实际说出的内容。",
-            persist=False,
-        )
-        chunks = list(engine.stream(
-            text="你好，这是一段新的文本。",
-            role_name=prompt,
-            language="chinese",
-        ))
-        if not chunks:
-            raise RuntimeError("本次合成没有生成音频。")
-        sf.write("result.wav", np.concatenate(chunks, axis=-1), engine.runtime.sample_rate)
-    finally:
-        engine.shutdown()
+    chunks = list(engine.stream(
+        text="你好，这是一段新的文本。",
+        voice=voice,
+        language="chinese",
+    ))
+    if not chunks:
+        raise RuntimeError("本次合成没有生成音频。")
+    sf.write("result.wav", np.concatenate(chunks, axis=-1), engine.sample_rate)
 ```
 
-Windows 上部分模型会创建工作子进程。`if __name__ == "__main__":` 让子进程导入脚本时跳过主程序，避免再次加载整套模型。`finally` 在合成结束或异常时释放引擎占用的资源。完整命令行实现见项目示例。[synthesize.py](../example/synthesize.py)
+完整命令行示例见 [example/synthesize.py](../example/synthesize.py)。
 
-后文参考音色和音频块处理的局部片段沿用已初始化的 `engine`，放在完整脚本的 `try` 块内。初始化替换和独立下载脚本会另外说明。`language="chinese"` 是 Qwen3 参数，其他模型的参数见对应指南。
+### `TTSEngine` 初始化参数
 
-除 `model` 外，初始化参数均须按名称传入。
+除 `model` 允许位置传参外，其余全部为 **keyword-only** 参数：
 
-| 参数 | 作用与取值 |
-| --- | --- |
-| `model` | 模型注册名或本地模型目录。注册名让 SDK 定位缓存并按需下载，本地目录让 SDK 读取该目录中的清单。 |
-| `device` | `auto`、`cpu`、`gpu`、`gpu:<index>`，指定默认设备类型与编号。 |
-| `llama_backend` | 选择 GGUF 模型的计算后端。Windows 安装包提供 `cpu`、`cuda`、`vulkan`，省略时由模型选择。 |
-| `onnx_provider` | 选择 ONNX 图的执行后端，可传 `cpu`、`directml`、`cuda`，省略时由模型选择。 |
-| `n_ctx` | 向模型请求上下文窗口长度。上下文是生成时可读取的先前文本或音频位置，具体单位、默认值和边界由模型定义。 |
-| `verify_model_sha256` | 默认 `True`。读取清单中的运行资产并比较 SHA256 内容摘要，缺失或摘要不符时拒绝加载。 |
-| `registry` | 自定义模型注册表，将模型名映射到适配器。普通使用者沿用默认注册表即可。 |
+| 参数 | 默认值 | 作用与取值 |
+| --- | --- | --- |
+| `model` | 必填 | 已注册模型名或本地 ModelBundle 目录路径（`str` 或 `Path`）。注册名按默认缓存解析并按需从 ModelScope 下载；本地目录从 `manifest.json` 读取 `model` 字段。 |
+| `device` | `"auto"` | 通用设备意图：`auto`、`cpu`、`gpu`、`gpu:<N>`。 |
+| `llama_backend` | `None` | 显式指定 llama.cpp 后端：`cpu`、`cuda`、`vulkan`、`metal`；省略时按 `device` 与可用后端自动解析。 |
+| `onnx_provider` | `None` | 显式指定 ONNX Runtime 执行提供程序：`cpu`、`cuda`、`directml`、`tensorrt`；省略时按 `device` 自动解析。 |
+| `precision` | `PrecisionPolicy.LOSSLESS` | 运行期精度门禁等级，接受 `PrecisionPolicy` 枚举或其小写字符串值（见下节）。 |
+| `n_ctx` | `None` | 可选覆盖模型默认上下文窗口容量（正整数，排除布尔值）；合法上下界由各模型家族确定。 |
+| `verify_model_sha256` | `True` | 加载前是否核对清单中运行期资产的 SHA256 内容摘要。 |
+| `fast_verify` | `False` | 为 `True` 时，若本地模型目录存在 `.streamvox_verified.json` 票据且清单摘要与全部运行期文件 `size`/`mtime_ns` 一致，则跳过全盘重复哈希以加快冷启动。 |
+| `voice_store_dir` | `None` | 可选自定义音色存储根目录；省略时使用 `<STREAMVOX_HOME>/voices`。 |
+| `registry` | `None` | 可选自定义 `FamilyRegistry` 实例；省略时使用内置共享注册表 `default_registry`。 |
 
-初始化会解析模型目录、检查资产、创建计算后端，并执行模型声明的初始化预热。它的耗时应与每次 `stream()` 的首包耗时分别记录。
+### `PrecisionPolicy` 精度门禁三档
+
+`PrecisionPolicy` 严格区分“数学对拍”“默认无损加速”与“门禁 BF16 加速”，避免静默降精度：
+
+| 枚举值 | 字符串值 | 行为与适用场景 |
+| --- | --- | --- |
+| `PrecisionPolicy.STRICT_FP32` | `"strict_fp32"` | 严格 FP32 精度守卫：Breeze CUDA 保留 `n_ubatch=2`、`F32` KV、关闭 FlashAttention 与 TF32；S2-Pro 关闭 Fast 2-token 合并 prefill；禁用一切 `*.cuda_bf16.onnx` 变体。适合数值对拍与严格回归。 |
+| `PrecisionPolicy.LOSSLESS` | `"lossless"` | **默认档位**。启用结构无损/同量化加速（如 `F16` KV、FlashAttention、`n_ubatch=512`、S2-Pro 4,097 比特等价子集头与 Fast 2-token 合并、MOSS `starcoder2` GGUF、拆头与 cuBLAS FP32 投影），但不自动启用 `*.cuda_bf16.onnx` 变体。 |
+| `PrecisionPolicy.NATIVE_BF16` | `"native_bf16"` | 门禁 BF16 加速档：在 `LOSSLESS` 基础上，于 CUDA 后端自动发现并启用经 `onnx-cuda-bf16` 验证（余弦相似度 >= 0.999）生成的 `*.cuda_bf16.onnx` 变体（如 VoxCPM2 `locdit_estimator.cuda_bf16.onnx`/`locenc.cuda_bf16.onnx` 与 Breeze `text_encoder_trunk.cuda_bf16.onnx`）。 |
+
+### `TTSEngine` 公开属性与方法一览
+
+- **只读与状态属性**：
+  - `engine.model`（注册模型名）、`engine.model_dir`（本地模型目录 `Path`）、`engine.sample_rate`（输出采样率，Hz）。
+  - `engine.family`、`engine.runtime`、`engine.runtime_info`（含 `compat_fingerprint` 与元数据字典）、`engine.voices`（`VoiceStore` 实例）。
+  - `engine.actual_backends`：O(1) 返回初始化阶段构造的静态 `BackendStatus` 公开字典（包含 `llama`、`onnx` 与进程内全部 `onnx_sessions`），无对象图反射。
+  - `engine.last_telemetry`：保存最近一次 `stream()` 调用的 `StreamTelemetry` 实例（字段：`prefill_ms`、`first_chunk_ms`、`total_ms`、`audio_seconds`、`rtf`、`frames_generated`、`chunks_emitted`、`ar_ms`、`vocoder_ms`、`prefix_cache_hit`、`active_adapters`，支持 `.to_dict()` 导出）。
+- **核心方法**：
+  - `create_voice(voice_id, *, audio_path=None, audio_data=None, sample_rate=None, prompt_text=None, persist=True, overwrite=False) -> VoiceProfile`
+  - `register_voice(bundle_dir, *, voice_id=None, verify_sha256=True, copy_to_store=False, overwrite=False, preload_adapters=False) -> VoiceProfile`
+  - `preload_voice(voice) -> None` / `evict_voice_adapters(voice_id) -> None`
+  - `list_voices() -> list[str]` / `get_voice(voice_id, *, include_references=True) -> VoiceProfile | None` / `delete_voices(voice_ids) -> list[str]`
+  - `stream(text, *, voice=None, adapters=None, prompt_audio_path=None, prompt_audio_data=None, prompt_audio_sample_rate=None, prompt_text=None, track_performance=False, max_length=None, min_length=None, remove_meaningless_chars=True, **model_kwargs) -> Iterator[np.ndarray]`
+  - `shutdown() -> None`（幂等释放；支持 `with TTSEngine(...) as engine:` 上下文管理）。
 
 ## 模型与本地目录
 
-模型目录也称 bundle，里面包含权重、配置、分词器、音频编解码文件和 `manifest.json`。清单记录模型名、资产路径及内容摘要，SDK 据此检查目录是否完整。安装包提供运行代码和原生库，模型目录提供合成所需的模型数据。
+模型目录（ModelBundle）包含 `manifest.json`、许可文件及 `ckpt/` 下的权重、分词器与图文件。ModelBundle v2 支持资产角色标记（`runtime_required`、`runtime_optional`、`optional_cuda`、`offline_only`、`audit`、`license`）与快速校验票据，启动校验自动跳过非运行期大文件。
 
-按模型名初始化时，SDK 依次检查注册表和默认模型目录。目录中已有对应清单时复用该目录，加载时再按校验开关检查运行资产。缺少本地清单时，从默认 ModelScope 仓库下载快照，校验完成后发布到正式模型目录。
-
-若已有本地模型，将完整脚本初始化调用中的 `model` 改为 `"./ckpts/qwen3-tts-clone-0.6b-gguf"`。该目录的 `manifest.json` 必须声明已注册的模型名。相对路径以启动脚本时的工作目录为基准。
-
-五个模型家族的模式、参考要求和参数分别见模型指南。
-
-- Qwen3-TTS 提供单参考音色克隆，包含 0.6B 和 1.7B 两个注册名。[Qwen3-TTS](models/qwen3-tts-clone.md)
-- S2-Pro 使用参考音频与说话人标记组织多参考、多说话人合成。[S2-Pro](models/s2-pro.md)
-- VoxCPM2 提供声音设计、参考克隆和参考续写，模式决定参考音频如何参与生成。[VoxCPM2](models/voxcpm2.md)
-- MOSS-TTS-Nano 使用纯 ONNX 路径，可进行无参考生成、音色克隆和续写。[MOSS-TTS-Nano](models/moss-tts-nano.md)
-- Breeze TTS 2 提供中英文声音设计和参考克隆。2.1.1 起按 `breeze-tts-2-gguf` 初始化，会下载 Q8_0 GGUF 与 FP32 ONNX 的完整模型目录。[Breeze TTS 2](models/breeze-tts-2.md)
-
-Windows 默认数据根目录为 `%APPDATA%/StreamVox`，Linux 为 `~/.streamvox`。模型放在 `ckpts/`，持久参考音色放在 `prompts/`。在启动 Python 前设置 `STREAMVOX_HOME`，可让模型和角色缓存统一存到指定位置。
-
-SDK 运行环境使用 llama.cpp 和 ONNX Runtime。离线导出与数值对照工具另用 Torch 环境，环境准备见开发文档。模型权重的使用与再分发条款见许可说明。[开发文档](development.md) · [模型许可](model-licenses.md)
-
-## Prompt 与缓存
-
-参考音色资产（Prompt）保存模型从参考录音中提取的编码结果。`make_prompt()` 先完成这一步，之后多次 `stream()` 可以复用同一份资产，将重复参考处理移出正式合成请求。
-
-临时资产通过 `persist=False` 创建，直接把返回对象传给 `role_name`。对象由当前 Python 进程持有。
+按模型名初始化时，SDK 查找默认模型根目录 `<STREAMVOX_HOME>/ckpts/<model>`；若缺少本地清单，则自动从 ModelScope 下载并校验后原子发布。已有完整本地目录时，可直接传路径：
 
 ```python
-prompt = engine.make_prompt(
-    role_name="temporary_voice",
-    audio_path="your-reference.wav",
-    prompt_text="请填写参考录音中实际说出的内容。",
-    persist=False,
-)
-for chunk in engine.stream(text="使用同一个音色朗读新文本。", role_name=prompt):
-    print(chunk.shape)
+with TTSEngine(model="./ckpts/qwen3-tts-clone-0.6b-gguf", device="auto", fast_verify=True) as engine:
+    ...
 ```
 
-要在后续引擎实例或程序重启后按名字调用音色，改用 `persist=True`。SDK 会按模型保存该角色，之后可用 `role_name="角色名称"` 读取。角色名在当前模型内应唯一，替换已有角色前可调用 `del_roles()`。每个模型使用自己的参考编码格式，缓存目录按模型隔离。
+默认数据根目录在 Windows 为 `%APPDATA%/StreamVox`，Linux 为 `~/.streamvox`，启动前设置环境变量 `STREAMVOX_HOME` 可统一重定向。模型位于 `ckpts/`，持久化音色仓库位于 `voices/`。
 
-录音已在内存中时，使用 `audio_data` 和实际采样率 `sample_rate`。例如先从文件读出波形，再把这两个值一起交给 SDK。一次调用从文件路径和内存波形中选择一种输入方式。
+五个模型家族的详细能力、模式与参数请分别参阅模型指南：
+
+- [Qwen3-TTS](models/qwen3-tts-clone.md)（`qwen3-tts-clone-0.6b-gguf`、`qwen3-tts-clone-1.7b-gguf`）
+- [S2-Pro](models/s2-pro.md)（`s2-pro-4b-gguf`）
+- [VoxCPM2](models/voxcpm2.md)（`voxcpm2-gguf`）
+- [MOSS-TTS-Nano](models/moss-tts-nano.md)（`moss-tts-nano-onnx`）
+- [Breeze TTS 2](models/breeze-tts-2.md)（`breeze-tts-2-gguf`）
+
+## 自定义音色与 LoRA 热切换（VoiceBundle v2）
+
+StreamVox 将自定义音色统一建模为 `VoiceProfile` 与标准化落盘格式 **VoiceBundle v2**，在同一常驻底座模型上支持四个层级的音色定制：
+
+| 层级 | `kind` / 形态 | 适用场景与特点 |
+| --- | --- | --- |
+| **L1 Prompt** | `kind="prompt"` | 从参考录音通过 `create_voice()` 提取编码与声码器热态特征（`prompt/features.safetensors`）；冷参考 WAV 独立存放于 `references/`，流式热路径零 WAV 磁盘 I/O。 |
+| **L2 动态热切 LoRA** | `kind="lora"` | 仅携带一个或多个阶段适配器（`gguf_lora`、`onnx_adapter`、`onnx_fixed_slot`、`soft_embedding`），无需参考录音即可合成；底座常驻零重载，支持毫秒级热切与多 LoRA 叠加。 |
+| **L2+L1 Hybrid** | `kind="hybrid"` | 同时携带 LoRA 适配器与参考 Prompt 特征，兼顾微调音色一致性与参考音频引导。 |
+| **L3 离线融合** | 独立 ModelBundle | 将微调权重离线合并至底座权重后，使用 `streamvox-model-manifest --derived-from <base>` 生成独立模型目录，直接作为 `TTSEngine(model=...)` 加载。 |
+
+### L1 参考克隆创建与管理
+
+`create_voice()` 支持文件路径（`audio_path`）或内存波形（`audio_data` + `sample_rate`），两者互斥：
 
 ```python
-reference_audio, reference_rate = sf.read("your-reference.wav", dtype="float32", always_2d=True)
-reference_audio = reference_audio.mean(axis=1, dtype=np.float32)
-prompt = engine.make_prompt(
-    role_name="memory_voice",
-    audio_data=reference_audio,
-    sample_rate=reference_rate,
+import numpy as np
+import soundfile as sf
+
+# 1. 从音频文件创建并持久化至 VoiceStore（persist=True）
+voice = engine.create_voice(
+    voice_id="saved_voice",
+    audio_path="your-reference.wav",
+    prompt_text="请填写参考录音中实际说出的内容。",
+    persist=True,
+    overwrite=True,
+)
+
+# 2. 从内存波形创建临时音色（persist=False）
+ref_wav, ref_sr = sf.read("your-reference.wav", dtype="float32", always_2d=True)
+mono_wav = ref_wav.mean(axis=1, dtype=np.float32)
+temp_voice = engine.create_voice(
+    voice_id="memory_voice",
+    audio_data=mono_wav,
+    sample_rate=ref_sr,
     prompt_text="请填写参考录音的实际转写。",
     persist=False,
 )
+
+# 3. 音色查询与清理
+print(engine.list_voices())
+detail = engine.get_voice("saved_voice", include_references=True)
+if detail is not None:
+    print(detail.voice_id, detail.kind, detail.sample_rate, len(detail.references))
+deleted = engine.delete_voices("saved_voice")
 ```
 
-`always_2d=True` 让读入结果固定为“采样点数 × 通道数”，再按通道取平均得到单声道波形。`sample_rate` 使用文件实际采样率，SDK 才能按正确的时间尺度处理录音。
+`stream()` 也允许临时通过 `prompt_audio_path` 或 `prompt_audio_data` + `prompt_audio_sample_rate` + `prompt_text` 即时构造音色，但编码耗时会计入当次请求首包等待；若已传入有效 `voice` 对象或命中仓库中的 `voice` ID，则直接复用已有资产。
 
-`stream()` 也可通过 `prompt_audio_path`，或 `prompt_audio_data` 与 `prompt_audio_sample_rate` 即时接收参考音频。在尚无可复用 Prompt 时，调用会构建临时参考音色，处理时间计入首包等待。已有 Prompt 对象或命中角色缓存时，优先复用该资产，即时音频和本次 `prompt_text` 会被忽略。要更换参考录音或转写，应重新创建资产。参考文本是否必需，由模型和模式决定。
-
-角色管理可以查看名称、读取保存的参考资料或删除角色。
+### L2 / Hybrid LoRA 注册、预热与多 LoRA 叠加
 
 ```python
-print(engine.list_roles())
+from streamvox import AdapterMount
 
-role = engine.get_prompt_data("saved_voice")
-if role is not None:
-    print(role.role_name, role.sample_rate, role.prompt_text)
-    print([reference.audio.shape for reference in role.references])
+# 注册外部 VoiceBundle v2 目录（copy_to_store=False 仅记录原位索引，避免复制大文件）
+speaker_voice = engine.register_voice(
+    "./voices/alice_lora",
+    voice_id="alice",
+    verify_sha256=True,
+    copy_to_store=False,
+    preload_adapters=True,  # 提前载入适配器句柄池，消除首次热切抖动
+)
 
-deleted = engine.del_roles("saved_voice")
-print(deleted)
+# 可在任意请求中通过 adapters 叠加额外 LoRA（例如叠加风格 LoRA，并指定缩放系数与目标阶段）
+chunks = list(engine.stream(
+    text="今天我们测试音色与风格双 LoRA 动态叠加。",
+    voice="alice",
+    adapters=[
+        AdapterMount(voice_id="./voices/story_style_lora", scale=0.65, stages=("talker",)),
+    ],
+    language="chinese",
+))
+
+# 释放不再常用的音色适配器显存/句柄，但不删除磁盘音色包
+engine.evict_voice_adapters("alice")
 ```
 
-`get_prompt_data()` 返回 `PromptData`，其中包括参考文本列表、按位置对应的参考音频，以及模型编码后的 `prompt`。无需转写的位置可保存 `None`，较早生成的缓存也可能只有模型编码而缺少公开参考资料。找不到角色时返回 `None`。`del_roles()` 接受一个名称或名称列表，返回实际删除的名称列表。
+各模型家族允许挂载的逻辑阶段（`stage` / `stage_id`）如下，引擎会在注册与流式启动前严格校验：
+
+| 模型家族 | 允许的 `stage_id` | 支持的适配器格式 |
+| --- | --- | --- |
+| Qwen3-TTS (`0.6B` / `1.7B`) | `talker`, `predictor` | `gguf_lora`, `soft_embedding` |
+| S2-Pro (`4B`) | `slow`, `fast` | `gguf_lora` |
+| Breeze TTS 2 | `backbone`, `depth` | `gguf_lora`, `soft_embedding`（可配 `[S0..S9]` 槽位与 CFG 共存） |
+| VoxCPM2 | `base_lm`, `residual_lm`, `locdit` | `gguf_lora`（双 LM）；`onnx_adapter` / `onnx_fixed_slot`（`locdit`） |
+| MOSS-TTS-Nano（GGUF 主路径） | `global_lm`, `local_lm` | `gguf_lora` |
+
+### `VoiceBundle v2` 目录规范与 `voice_manifest.json`
+
+标准音色包目录采用热/冷物理分离布局：
+
+```text
+my_voice_bundle/
+  voice_manifest.json          # 清单与底座兼容性指纹（schema_version: 2）
+  adapters/                    # L2/Hybrid LoRA 权重文件（可选）
+    talker_lora.gguf
+  prompt/                      # L1/Hybrid 热推理资产（可选，零拷贝 safetensors）
+    features.safetensors
+    prompt_meta.json
+  references/                  # 冷参考音频无损归档（仅 include_references=True 时读取）
+    ref_0.wav
+    references.json
+```
+
+`voice_manifest.json` 核心字段示例：
+
+```json
+{
+  "schema_version": 2,
+  "voice_id": "alice",
+  "kind": "lora",
+  "base_model": "qwen3-tts-clone-0.6b-gguf",
+  "base_compat_fingerprint": "<从 engine.runtime_info.compat_fingerprint 获取的 64 位 SHA256>",
+  "sample_rate": 24000,
+  "default_scale": 1.0,
+  "trigger_slot": null,
+  "adapters": [
+    {
+      "adapter_id": "alice:talker",
+      "stage": "talker",
+      "format": "gguf_lora",
+      "path": "adapters/talker_lora.gguf",
+      "default_scale": 1.0,
+      "sha256": "<64 位文件 SHA256>"
+    }
+  ],
+  "prompt": null,
+  "references": [],
+  "metadata": {}
+}
+```
+
+### `streamvox-voice` 打包与校验 CLI
+
+安装包注册了命令行入口 `streamvox-voice`（源码环境也可运行 `python -m streamvox.assets.voice_bundle`）：
+
+```powershell
+# 打包 L2 LoRA 音色包（--adapter 格式为 stage:format:path[@scale]，可重复多次）
+streamvox-voice pack `
+  --output ./voices/alice_lora `
+  --voice-id alice `
+  --base-model qwen3-tts-clone-0.6b-gguf `
+  --sample-rate 24000 `
+  --kind lora `
+  --compat-fingerprint "<engine.runtime_info.compat_fingerprint>" `
+  --adapter talker:gguf_lora:./lora/alice_talker.gguf@1.0 `
+  --adapter predictor:gguf_lora:./lora/alice_predictor.gguf@0.8 `
+  --overwrite
+
+# 校验目录结构、底座兼容性指纹与全部 SHA256（可用 --no-sha256 仅做快速结构校验）
+streamvox-voice verify ./voices/alice_lora --model qwen3-tts-clone-0.6b-gguf --compat-fingerprint "<compat_fp>"
+```
+
+Breeze 槽位微调音色包可额外传入 `--trigger-slot "[S1]"`；Hybrid 音色包可设置 `--kind hybrid` 并补充 `--features-file` 与 `--prompt-meta-json`。
+
+### KV Cache `adapter_fingerprint` 防污染机制
+
+LoRA 会直接改变注意力层 Q/K/V 线性投影；若切换音色或调节 `scale` 后继续沿用旧 KV 前缀，会产生严重音色串音。StreamVox 在数据结构层面通过 `PrefixCacheKey` 强制隔离：
+
+- `compute_adapter_fingerprint()` 过滤掉四舍五入后缩放为 `0.0` 的挂载项，将其余有效适配器的 `(stage_id, sha256, scale:.4f)` 确定性排序并计算 SHA256；无有效适配器时固定为 `"base"`。
+- `PrefixCacheKey` 由 `(model_id, stage_id, adapter_fingerprint, prompt_fingerprint, n_ctx, kv_dtype)` 共同构成。切换 LoRA 或变更 `scale` 时 `adapter_fingerprint` 自动变化，`PrefixKVCache` 会自动将旧前缀暂存至主机温态 LRU（或独立 VRAM 槽位）并为新组合重新预填充，回切原音色时再零重算恢复。
+
+## 离线最大效果资产优化
+
+`tools.convert_assets.cli` 是零额外第三方依赖的离线资产转换工具集（直接运行在 SDK 现有环境，`onnx-cuda-bf16 --verify` 需 CUDA 环境）。所有转换产物均保留原始底座权重不动，以**旁路可选变体**或独立打包目录形式保存，由 `discover_optional_variants()` 与各模型运行时自动探测启用。
+
+### 1. `moss-to-gguf`：将 MOSS-TTS-Nano 转为 `starcoder2` GGUF
+
+将本机 MOSS ONNX 模型转换为 llama.cpp `b8683` `starcoder2` 架构的 `global.gguf` + `local.gguf` + `moss_embeddings_and_heads.safetensors` + `moss_gguf_meta.json` 四件套：
+
+```powershell
+# F16（推荐用于 GPU 推理与高保真 CPU：输出至 ckpt/gguf 自动发现）
+python -m tools.convert_assets.cli moss-to-gguf `
+  --source "%APPDATA%/StreamVox/ckpts/moss-tts-nano-onnx" `
+  --output "%APPDATA%/StreamVox/ckpts/moss-tts-nano-onnx/ckpt/gguf" `
+  --precision f16 --verify
+
+# Q8_0（推荐用于纯 CPU 最高吞吐：7.34× 实时，1,095 MiB 内存）
+python -m tools.convert_assets.cli moss-to-gguf `
+  --source "%APPDATA%/StreamVox/ckpts/moss-tts-nano-onnx" `
+  --output "%APPDATA%/StreamVox/ckpts/moss-tts-nano-gguf-q8" `
+  --precision q8_0 --verify
+```
+
+- **自动发现**：只要四件套位于 `<model_dir>/ckpt/gguf/`（或 `ckpt/MOSS-TTS-Nano-100M-GGUF` 等候选路径），`TTSEngine(model="moss-tts-nano-onnx")` 无需任何额外参数即可自动切入 GGUF 主路径；输出到独立目录时可通过 `MossTTSNanoFamily(gguf_dir=...)` 显式指定。
+- **实测收益**：CUDA F16 将显存由 5,066 MiB 降至 1,334 MiB（-73.7%）、首包降至 17.6 ms、速度达 10.01× 实时；CPU Q8_0 达 7.34× 实时。
+
+### 2. `onnx-cuda-bf16`：生成 CUDA 专属 BF16 ONNX 变体
+
+针对 ORT 1.21.1 CUDA 白名单执行 RMSNorm 融合并 BF16 化 MatMul，写出同目录 `*.cuda_bf16.onnx`（大模型自动配 `.data` 外部权重），转换时在 CUDA EP 上自动与原 FP32 图对拍（默认门禁余弦相似度 >= 0.999）：
+
+```powershell
+# VoxCPM2：转换 LocDiT 与 LocEnc（AudioVAE 保持原 FP16）
+python -m tools.convert_assets.cli onnx-cuda-bf16 `
+  --input "%APPDATA%/StreamVox/ckpts/voxcpm2-gguf/ckpt/locdit_estimator.onnx" `
+  --output "%APPDATA%/StreamVox/ckpts/voxcpm2-gguf/ckpt/locdit_estimator.cuda_bf16.onnx" --verify
+
+python -m tools.convert_assets.cli onnx-cuda-bf16 `
+  --input "%APPDATA%/StreamVox/ckpts/voxcpm2-gguf/ckpt/locenc.onnx" `
+  --output "%APPDATA%/StreamVox/ckpts/voxcpm2-gguf/ckpt/locenc.cuda_bf16.onnx" --verify
+
+# Breeze TTS 2：仅转换文本编码主干（decoder_step.onnx 与 audio_encoder.onnx 保持 FP32）
+python -m tools.convert_assets.cli onnx-cuda-bf16 `
+  --input "./ckpts/breeze-tts-2-gguf-q8-max/ckpt/text_encoder_trunk.onnx" `
+  --output "./ckpts/breeze-tts-2-gguf-q8-max/ckpt/text_encoder_trunk.cuda_bf16.onnx" --verify
+```
+
+- **自动发现与门禁**：运行时仅在 `onnx_provider="cuda"` 且初始化设置 `precision=PrecisionPolicy.NATIVE_BF16` 时自动加载 `*.cuda_bf16.onnx`；在 `LOSSLESS`、`STRICT_FP32` 或 CPU / DirectML 环境下继续使用原始 FP32 ONNX。
+
+### 3. `split-gguf-heads`：原始块字节零损拆头 / 子集裁剪
+
+消除大词表联合输出头在每步解码时的无效矩阵乘与 D2H 拷贝，默认 `--external-dtype raw` 保留原始 GGML 块字节零损：
+
+```powershell
+# S2-Pro Slow：155,776 -> 4,097 音频子集头（比特等价，强烈推荐）
+python -m tools.convert_assets.cli split-gguf-heads `
+  --input "%APPDATA%/StreamVox/ckpts/s2-pro-4b-gguf/ckpt/slow_hf_q8_0.gguf" `
+  --output-dir "%APPDATA%/StreamVox/ckpts/s2-pro-4b-gguf/ckpt" `
+  --target s2_pro_slow --verify
+
+# Breeze Depth：32,816 -> vocab=1 + 15×2,051 外置头（推荐配合 pack-breeze）
+python -m tools.convert_assets.cli split-gguf-heads `
+  --input "./ckpts/breeze-tts-2-gguf-q8-max/ckpt/depth.gguf" `
+  --output-dir "./ckpts/breeze-tts-2-gguf-q8-max/ckpt" `
+  --target breeze_depth --verify
+
+# Qwen3 Predictor：30,720 -> vocab=1 + 15×2,048 外置头（适用 CPU / DirectML / 低带宽设备）
+python -m tools.convert_assets.cli split-gguf-heads `
+  --input "%APPDATA%/StreamVox/ckpts/qwen3-tts-clone-0.6b-gguf/ckpt/clone_0.6B/qwen3_tts_predictor.q8_0.gguf" `
+  --output-dir "%APPDATA%/StreamVox/ckpts/qwen3-tts-clone-0.6b-gguf/ckpt/clone_0.6B" `
+  --target qwen3_predictor --verify
+```
+
+- **自动发现**：同目录下存在 `*_subset_head.gguf`（S2-Pro）或 `*_split_heads.gguf` + `*_split_heads.safetensors`（Breeze / Qwen3）时，运行时自动启用。
+- **各模型适用建议**：
+  - **S2-Pro**：全平台强烈推荐（实测 `max_abs_diff=0.0`，RTX 4090 显存 -612 MiB，TTFB -5.2%，RTF -3.3%）。
+  - **Breeze**：推荐搭配 `pack-breeze` 与文本 `cuda_bf16` 使用，cuBLAS 托管 15 组外置头，CFG=4 吞吐与显存双受益。
+  - **Qwen3**：RTX 4090 单路 CUDA（高带宽 batch=1）保留原版 `slice_2048` 留在 llama.cpp CUDA Graph 内更快且显存更低；仅建议在 CPU、DirectML 或低显存带宽设备上启用 `split_heads`。
+
+### 4. `pack-breeze`：Breeze 290 个零散权重合并打包为 ModelBundle v2
+
+将 Breeze 默认目录中 290 个零散外部文本权重合并为 `ckpt/text_embed_tokens.safetensors` 与 `ckpt/text_encoder_trunk.data` 2 个连续文件（默认 64 字节对齐），跳过非运行期大文件，总文件数由 316 骤降至 23，并生成 ModelBundle v2 `manifest.json`：
+
+```powershell
+python -m tools.convert_assets.cli pack-breeze `
+  --source "%APPDATA%/StreamVox/ckpts/breeze-tts-2-gguf" `
+  --output "./ckpts/breeze-tts-2-gguf-q8-max" `
+  --verify
+```
+
+配合 `TTSEngine(model="./ckpts/breeze-tts-2-gguf-q8-max", fast_verify=True, ...)`，完整初始化耗时可从 11.60 s 压缩至 4.40 s。如需保留非运行期验证/离线资产并标为 `offline_only`，可追加 `--include-offline-assets`。
 
 ## 流式输出与保存
 
-`engine.stream()` 返回一个逐步生成音频的迭代器，开始迭代后才执行合成。每个音频块是 `float32` 类型的 NumPy 数组，保存未经 WAV 编码的 PCM 波形采样值。现有模型输出单声道，采样率从 `engine.runtime.sample_rate` 读取。
-
-完整脚本用 `list()` 收集所有块，再用 `np.concatenate()` 按先后顺序拼接，适合一次保存成 WAV。实时播放或网络发送应在 `for chunk in engine.stream(...)` 的循环中处理每一块，第一块到达后即可开始消费。
-
-长音频可以边生成边写入文件，避免把全部波形同时留在内存。下面片段沿用已经准备好的 `prompt`。
+`engine.stream()` 返回惰性迭代器，仅在开始消费时才启动底层推理会话。每个返回块为单声道 `float32` NumPy 数组，采样率从 `engine.sample_rate` 读取。长音频建议边迭代边写盘，提前终止时务必关闭生成器释放请求锁：
 
 ```python
-stream = engine.stream(text="这是一段逐块保存的示例。", role_name=prompt)
-try:
+from contextlib import closing
+import soundfile as sf
+
+with closing(engine.stream(text="这是一段逐块保存的示例。", voice=voice, track_performance=True)) as stream:
     with sf.SoundFile(
-        "long-result.wav", mode="w", samplerate=engine.runtime.sample_rate,
-        channels=1, subtype="PCM_16",
+        "long-result.wav",
+        mode="w",
+        samplerate=engine.sample_rate,
+        channels=1,
+        subtype="PCM_16",
     ) as output:
         for chunk in stream:
-            output.write(chunk)
-finally:
-    stream.close()
+            output.write(chunk.reshape(-1))
+
+# 无论是否开启 track_performance，流结束后均可读取结构化埋点
+print(engine.last_telemetry.to_dict())
 ```
 
-提前停止读取时调用 `stream.close()`，让底层合成会话释放本次请求资源。程序结束时再调用 `engine.shutdown()`，释放引擎。命令行示例也采用逐块写入方式。[synthesize.py](../example/synthesize.py)
-
-若要通过网络传输原始浮点波形，可把块转换为 `chunk.tobytes()`。接收端需要另外知道采样率、通道数、字节序和数据类型，才能把这些字节还原成相同的波形。`track_performance=True` 可让支持的模型记录本次请求的性能分解。
+设置 `track_performance=True` 会在流结束时额外输出一条结构化遥测日志；如需网络传输原始波形，可发送 `chunk.tobytes()` 并在协议头附带 `engine.sample_rate`、`float32` 与小端序信息。
 
 ## 设备与实际后端
 
-后端是执行模型运算的运行库。llama.cpp 读取 GGUF 格式的生成模型，ONNX Runtime 执行 ONNX 格式的计算图。一个模型可以把不同阶段交给不同后端，因此需要分别选择 `llama_backend` 与 `onnx_provider`。
+`device` 指定默认位置与显卡索引，`llama_backend` 与 `onnx_provider` 分别覆盖 GGUF 生成层与 ONNX 计算图层的执行后端：
 
 | `device` | 默认设备请求 |
 | --- | --- |
-| `auto` | 由模型结合可用设备选择。 |
+| `auto` | 按已打包/已安装后端自动优先选择可用 GPU，无 GPU 时使用 CPU。 |
 | `cpu` | 请求 CPU。 |
-| `gpu` | 请求默认 GPU，等价于 `gpu:0`。 |
-| `gpu:<index>` | 请求指定编号，例如 `gpu:1`。 |
+| `gpu` | 请求默认显卡，等价于 `gpu:0`。 |
+| `gpu:<index>` | 请求指定编号显卡，例如 `gpu:1`。 |
 
-`device` 提供默认设备类型和编号，显式后端参数分别覆盖对应部分。例如 `device="cpu", llama_backend="cpu", onnx_provider="cuda"` 表达 CPU 生成与 CUDA ONNX 的组合。MOSS 的各阶段全部采用 ONNX，使用 `onnx_provider` 选择执行后端。
-
-下面的初始化语句适用于已经安装 `[directml,llama-cuda]` 依赖的 NVIDIA 环境。将完整脚本中的初始化调用替换为这一段，再使用 VoxCPM2 指南中的生成模式和参数。
+例如在已安装 `[directml,llama-cuda]` 的 Windows NVIDIA 环境中组合使用 CUDA 生成与 DirectML ONNX：
 
 ```python
-engine = TTSEngine(
+from streamvox import TTSEngine
+
+with TTSEngine(
     model="voxcpm2-gguf",
     device="gpu:0",
     llama_backend="cuda",
     onnx_provider="directml",
-)
+) as engine:
+    print(engine.actual_backends)
 ```
 
-查看 `engine.actual_backends` 可以取得实际选择的 `llama`、`onnx` 后端，以及主进程可见的 `onnx_sessions` 列表。列表中的 provider 是会话启用的执行提供程序，决定哪些后端可以接收图中的计算节点。一个会话可同时启用 GPU 和 CPU provider，具体节点按支持情况分配。纯 ONNX 模型会省略 `llama` 键，子进程里的会话通过初始化日志核对。
-
-显式请求的后端不可用，或初始化及合成时核对到后端与请求不符，SDK 会抛出异常。省略后端参数时，选择规则由各模型运行时决定。ONNX 会话可能有按模型设计保留的 CPU 部分。例如 MOSS 的 DirectML 路径用 CPU 执行音频解码步骤，Breeze 的音频嵌入、深度条件投影和参考编码也使用 CPU。
-
-Breeze 默认文本策略为 `auto`。声码器使用 CUDA，且清单声明全部三个快速文本资产时，运行时用 CPU ONNX 查表，再用 CUDA ONNX 执行文本主干。其余情况下沿用完整 CPU 文本图。这样可以让大文本运算使用 GPU，同时将嵌入表留在主机内存。组件选择条件和显式覆盖方法见模型指南。[Breeze 指南](models/breeze-tts-2.md)
-
-多卡环境需要结合日志和系统设备列表确认编号。Vulkan 枚举设备的顺序可能与 CUDA 不同，`CUDA_VISIBLE_DEVICES` 的重映射也不能直接当作 Vulkan 编号。
-
-安装依赖时，`cpu`、`directml`、`onnx-cuda` 三组互斥，因为它们安装不同的 ONNX Runtime 发行包。`llama-cuda` 补充 llama.cpp 使用 CUDA 所需的 NVIDIA 运行依赖，可与其中任一组组合。Windows 安装包始终携带 CPU、CUDA、Vulkan 三套 llama.cpp 动态库，运行时按请求加载对应后端。
+`engine.actual_backends` 返回包含 `llama`、`onnx` 及进程内全部 `onnx_sessions` 的字典。显式请求的后端不可用或初始化/首块校验检测到静默回退时，引擎会安全关闭底层运行时并抛出 `RuntimeError`。注意某些辅助预处理会话按模型设计固定留在 CPU（如 Qwen3 的参考编码器、MOSS 自动模式下 Windows DirectML 的 Codec Decode Step）。多卡环境下 Vulkan 与 CUDA 的设备枚举顺序可能不同，请以初始化日志为准。
 
 ## 模型参数
 
-`stream(..., **model_kwargs)` 将模型私有参数交给当前适配器检查。参数名相同也可能有不同含义，应按模型指南选择。上面的完整脚本使用 Qwen3 的 `language`，Breeze 的声音描述使用 `instruction`。
+`engine.stream(..., **model_kwargs)` 会经由各模型家族的 `normalize_synthesize_kwargs()` 严格校验类型与数值边界后进入推理：
 
-| 模型 | 常用参数及作用 |
+| 模型 | 常用私有参数与说明 |
 | --- | --- |
-| Qwen3 | `language` 指定目标语言标记，`auto` 当前回退中文标记。`icl` 默认 `False`，开启后结合参考文本和音频上下文。`stream` 选择模型内部的流式生成方式。 |
-| S2-Pro | `temperature`、`top_p`、`top_k` 调整候选编码的采样，speaker 标记组织不同说话人的参考和目标文本。 |
-| VoxCPM2 | `mode` 选择设计、克隆或续写。`control_text` 在 `text`、`ref` 模式描述声音，另外两种续写模式会警告后忽略它。 |
-| MOSS | `mode` 选择无参考生成、克隆或续写，`seed` 固定当前请求的随机种子。 |
-| Breeze TTS 2 | `instruction` 描述声音，`cfg_scale` 控制条件引导，两级采样参数分别控制主干与深度解码器，`chunk_frames` 设置返回块包含的音频帧数。 |
+| Qwen3-TTS | `language`（默认 `"auto"`，当前回退中文）、`icl`（默认 `False`）、`first_chunk_frames`（默认 12，可设 6 压低首包）、`stream`、以及 Talker/Predictor 采样覆盖参数（`temperature`、`top_p`、`top_k`、`min_p`、`repeat_penalty`、`seed`、`sub_*`、`max_new_tokens`）。 |
+| S2-Pro | `temperature`、`top_p`、`top_k`、`seed`、`ras_win_size`、`ras_tau_r`；通过 `<|speaker:i|>` 与 `[emotion]` 内联控制说话人与表现。 |
+| VoxCPM2 | `mode`（`text`/`ref`/`continuation`/`ref_continuation` 或 `0..3`）、`control_text`（`text`/`ref` 有效）、`seed`、`inference_timesteps`（默认 10）、`cfg_value`（默认 2.0）。 |
+| MOSS-TTS-Nano | `mode`（`voice_clone`/`continuation` 或 `0`/`1`）、`seed`、`do_sample`、`max_new_frames`、`first_chunk_frames`、`steady_chunk_frames`。 |
+| Breeze TTS 2 | `instruction`、`cfg_scale`、`speaker_slot`（`[S0]..[S9]`）、两级采样参数（`temperature`/`top_k`/`top_p` 与 `depth_*`、`repetition_penalty`、`do_sample`）、`seed`、`max_new_tokens`、`chunk_frames`（默认 2=160ms）、`first_chunk_frames`（可设 1=80ms 压低首包）。 |
 
-`max_length`、`min_length`、`remove_meaningless_chars` 由模型解释，前两项通常用于文本预处理分段。Qwen3 和 S2-Pro 可按其指南设置这些字段，MOSS 的分段阈值来自配置，调用中的这些通用字段会被过滤。Breeze 保留原始文本段和事件标记，其音频生成长度使用 `max_new_tokens`，文本分段参数不会代替这一限制。数字、日期、金额和缩写有固定读法要求时，可直接把输入改写成期望朗读的词语。
+通用参数 `max_length`、`min_length`、`remove_meaningless_chars` 用于 Qwen3、S2-Pro、VoxCPM2 与 MOSS 的长文本分段与字符清理；Breeze 保留原始文本与事件标记，其生成长度上限由 `max_new_tokens` 控制。详见各模型指南与 [Breeze 采样与流式边界](models/breeze-tts-2.md#采样与流式边界)。
 
-Breeze 默认 `chunk_frames=2`，每帧表示 80ms 音频，通常返回 160ms 的块，末块可以为 80ms。调整它会改变累计多少帧后向调用方返回一次，主干和声码器仍连续维护上下文。[模型参数和流式边界](models/breeze-tts-2.md#采样与流式边界)
+### 多参考音频（S2-Pro）
 
-### 多参考音频
-
-S2-Pro 支持多参考音频。音频和转写按列表位置一一对应，参考文本及目标文本使用相同的 speaker 标记，使模型知道每段话归属哪个说话人。下面片段应放到 S2-Pro 引擎的 `try` 块中。
+S2-Pro 支持传入多条参考音频列表与等长转写列表，并用 `<|speaker:i|>` 在目标正文中切换角色：
 
 ```python
-prompt = engine.make_prompt(
-    role_name="two_speakers",
+voice = engine.create_voice(
+    voice_id="two_speakers",
     audio_path=["your-speaker-a.wav", "your-speaker-b.wav"],
     prompt_text=[
         "<|speaker:0|>第一位说话人的实际转写。",
@@ -226,58 +439,47 @@ prompt = engine.make_prompt(
 )
 chunks = list(engine.stream(
     text="<|speaker:0|>你好。<|speaker:1|>很高兴见到你。",
-    role_name=prompt,
+    voice=voice,
 ))
 ```
 
-Qwen3、VoxCPM2、MOSS 和 Breeze 当前接收单参考音频。Breeze 克隆还需要参考录音的完整转写。S2-Pro 权重的使用条件见独立许可。[S2-Pro 许可](model-licenses.md#s2-pro)
+Qwen3、VoxCPM2、MOSS 与 Breeze 每次 `create_voice()` 接收单条参考音频。S2-Pro 权重使用条款见 [S2-Pro 许可](model-licenses.md#s2-pro)。
 
 ## 模型下载与固定版本
 
-普通模型名初始化和普通 `download_model()` 使用默认 ModelScope 仓库的最新快照。`target` 指定下载到哪个根目录，最终模型目录位于 `target/model`。手工下载到自选目录后，使用返回的 `target_dir` 初始化引擎。
+需要脱离引擎单独下载或固定模型版本时，可直接调用 `streamvox.assets.download.download_model`：
 
 ```python
-from streamvox.download import download_model
+from streamvox.assets.download import download_model
 
+# 1. 下载默认 ModelScope 仓库最新快照
+result = download_model(model="qwen3-tts-clone-0.6b-gguf", target="./ckpts")
+print(result.target_dir)
 
-if __name__ == "__main__":
-    result = download_model(model="qwen3-tts-clone-0.6b-gguf", target="./ckpts")
-    print(result.target_dir)
+# 2. 同时固定 40 位提交哈希与 64 位原始清单 SHA256（两者必须成对提供）
+pinned = download_model(
+    model="breeze-tts-2-gguf",
+    target="./ckpts",
+    revision="58e63c94b99a2f6f2883aa02ebc0c3e54f7a278a",
+    expected_manifest_sha256="910d5a4e80d5fd7cf51986822c83c7f8bfc1c38ce88826bbce2457f0a7c2312e",
+)
+print(pinned.target_dir)
 ```
 
-要在不同机器上取得同一份资产，需要同时固定提交与清单。提交是仓库一次上传的 40 位标识，清单 SHA256 是该次 `manifest.json` 内容的 64 位摘要。前者选择版本，后者核对清单是否与发布记录一致。
-
-下面采用 Breeze Q8 的已发布记录。SDK 先核对该提交的原始清单，再下载清单中的运行资产和识别到的法律文件，逐项校验后将临时目录切换为正式目录。
-
-```python
-from streamvox.download import download_model
-
-
-if __name__ == "__main__":
-    result = download_model(
-        model="breeze-tts-2-gguf",
-        target="./ckpts",
-        revision="58e63c94b99a2f6f2883aa02ebc0c3e54f7a278a",
-        expected_manifest_sha256="910d5a4e80d5fd7cf51986822c83c7f8bfc1c38ce88826bbce2457f0a7c2312e",
-    )
-    print(result.target_dir)
-```
-
-用 `TTSEngine(model=str(result.target_dir), ...)` 加载上述目录，可继续使用该固定版本。单独调用模型名入口时，SDK 仍按默认目录规则解析模型。
-
-`progress_callback` 接收下载阶段和进度，`cancel_event` 允许在文件处理边界取消，`cache_dir` 设置可复用的下载缓存。取消后缓存保留，正式目录的切换发生在校验完成后。固定版本下载保留其原始清单，普通快照下载会为本地运行资产重建清单并记录下载来源。[下载实现](../streamvox/download.py) · [再分发许可](model-licenses.md#下载与再分发)
+下载完成后将 `str(pinned.target_dir)` 传给 `TTSEngine(model=...)` 即可使用该固定版本。API 还支持 `progress_callback`、`cancel_event` 与 `cache_dir`；固定版本下载会同步下载并校验该提交中的法律与归属文件。[下载实现](../streamvox/assets/download.py) · [再分发许可](model-licenses.md#下载与再分发)
 
 ## 故障排查
 
-先记录模型名、SDK 版本、平台和 `engine.actual_backends`，再按异常出现的阶段检查。
+排查前请先记录模型名、SDK 版本、`engine.actual_backends` 与 `engine.runtime_info.metadata`。
 
 | 阶段或现象 | 检查与处理 |
 | --- | --- |
-| 安装失败 | 核对 CPython 3.12、Windows x64 和 wheel 文件名。Linux 按源码步骤使用 `--no-install-project`。同一环境选择一种 ONNX Runtime。[安装说明](../README.md#安装) |
-| 找不到 DLL 或共享库 | Windows 源码环境先恢复原生资产，Windows wheel 使用包内 DLL。Linux 下载同版本 `.so` 并在启动前设置 `LD_LIBRARY_PATH`。[原生库说明](development.md#windows-原生运行库) |
-| 模型目录无效或摘要不符 | 检查清单里的模型名、`ckpt/` 文件和来源版本，重新取得缺失或损坏的资产。 |
-| 角色不存在 | 跨实例调用的角色先以 `persist=True` 保存，临时资产直接传返回对象。 |
-| 后端不可用 | 核对依赖组、驱动、原生库和显式后端参数，并从日志确认可用设备。 |
-| 吞字、异常音或音色漂移 | 核对转写与参考录音是否对齐，检查模型模式、目标文本与采样参数，用最短输入复现。 |
+| 安装失败 | 核对 CPython 3.12、Windows x64 与 wheel 文件名；Linux 源码环境使用 `--no-install-project`。同一环境仅安装一种 ONNX Runtime（`cpu` / `directml` / `onnx-cuda`）。[安装说明](../README.md#安装) |
+| 找不到 DLL 或共享库 | Windows 源码环境执行 `python -m streamvox.native_assets --project-root .`；Linux 下载同版 `b8683` `.so` 并在启动前设置 `LD_LIBRARY_PATH`。[原生库说明](development.md#windows-原生运行库) |
+| 模型目录无效或摘要不符 | 检查 `manifest.json` 内的模型名与 `ckpt/` 资产完整性；更换资产后删除旧 `.streamvox_verified.json` 或关闭 `fast_verify` 触发重校验。 |
+| 音色不存在或指纹不匹配 | 跨实例调用的音色需以 `persist=True` 保存或通过 `register_voice()` 注册；L2/Hybrid 音色包的 `base_compat_fingerprint` 必须与当前底座 `engine.runtime_info.compat_fingerprint` 一致。 |
+| 显式后端报错回退 | 核对依赖组、显卡驱动、原生库以及 `llama_backend`/`onnx_provider` 传参；TensorRT 需本机可加载 `nvinfer_10` 运行库。 |
+| 并发重入报错 | 单引擎实例内的流式流水线不支持并发重入；提前停止消费时请先调用 `stream.close()` 再发起下一次请求或关闭引擎。 |
+| 吞字、异常音或音色漂移 | 核对参考转写与录音是否一致、检查模型模式与采样参数，先用短句和固定 `seed` 复现定位。 |
 
-验收记录按模型、权重精度和后端分别解释。Breeze Q8 已完成对应固定语料内容复核及两段用户试听，其严格数值对照仍保留超限记录。其他模型和平台的状态见各自记录，单元测试只能证明测试覆盖的行为。[Breeze 验收记录](models/breeze-tts-2-validation.json) · [SDK 2.0.0 性能记录](performance-2.0.0.json)
+性能与验收记录均按模型版本、资产精度与后端独立解释：[Phase 1 实测记录](performance-phase1.json) · [SDK 2.0.0 性能记录](performance-2.0.0.json) · [Breeze 验收记录](models/breeze-tts-2-validation.json)
