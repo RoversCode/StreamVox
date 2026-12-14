@@ -29,7 +29,7 @@ tools/
   breeze_reference/          # Breeze 独立 Torch 导出与数值对照工具
   voxcpm2_reference/         # VoxCPM2 参考导出与 LocDiT 对照工具
   benchmark_streamvox_models.py / resource_probe.py / regenerate_manifest.py
-tests/                       # 673 项分层单测、家族单测与发行契约测试
+tests/                       # 677 项分层单测、家族单测与发行契约测试
 docs/                        # 使用文档、架构指南、模型指南与 JSON 实测记录
 ```
 
@@ -103,10 +103,10 @@ uv run --no-sync python -m streamvox.native_assets --project-root . --cache-dir 
 
 ## 测试矩阵与验证命令
 
-当前 `dev` 分支 Phase 1 验收基线在 Windows 开发环境全量单元测试实测为 **673 passed, 6 skipped, 0 failed**。提交前应先跑改动对应的分组测试，合并前在 Windows 跑全量套件：
+当前 `dev` 分支在 Windows 开发环境全量单元测试实测为 **677 passed, 6 skipped, 0 failed**（Phase 1 基准记录固化于 673 项，后续加固提交新增 4 项 `GpuLinearOps` 回归单测）。提交前应先跑改动对应的分组测试，合并前在 Windows 跑全量套件：
 
 ```powershell
-# 全量单测（673 passed）
+# 全量单测（677 passed）
 uv run --no-sync python -m pytest tests -q
 
 # 公开 API、发行标签与无 Torch 边界契约
