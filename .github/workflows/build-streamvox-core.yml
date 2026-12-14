@@ -84,7 +84,21 @@ jobs:
           }
 
           $exports = (& $dumpbin /exports $lib) -join "`n"
-          foreach ($sym in @('svx_abi_version', 'svx_bind_llama', 'svx_sample_logits_f32', 'svx_linear_f32', 'svx_dequant_q8_0_gemv', 'svx_gather_sum_f32', 'svx_depth_decode_frame')) {
+          $requiredSymbols = @(
+            'svx_abi_version',
+            'svx_build_info',
+            'svx_bind_llama',
+            'svx_bind_llama_vtable',
+            'svx_bind_cublas',
+            'svx_sample_logits_f32',
+            'svx_linear_f32',
+            'svx_dequant_q8_0_gemv',
+            'svx_gather_sum_f32',
+            'svx_depth_workspace_create',
+            'svx_depth_workspace_destroy',
+            'svx_depth_decode_frame'
+          )
+          foreach ($sym in $requiredSymbols) {
             if ($exports -notmatch "\b$sym\b") {
               throw "Missing required exported C-ABI symbol: $sym"
             }
@@ -111,7 +125,19 @@ jobs:
           done
 
           EXPORTS=$(nm -D --defined-only "$LIB")
-          for sym in svx_abi_version svx_bind_llama svx_sample_logits_f32 svx_linear_f32 svx_dequant_q8_0_gemv svx_gather_sum_f32 svx_depth_decode_frame; do
+          for sym in \
+            svx_abi_version \
+            svx_build_info \
+            svx_bind_llama \
+            svx_bind_llama_vtable \
+            svx_bind_cublas \
+            svx_sample_logits_f32 \
+            svx_linear_f32 \
+            svx_dequant_q8_0_gemv \
+            svx_gather_sum_f32 \
+            svx_depth_workspace_create \
+            svx_depth_workspace_destroy \
+            svx_depth_decode_frame; do
             if ! echo "$EXPORTS" | grep -qw "$sym"; then
               echo "Missing required exported C-ABI symbol: $sym" >&2
               exit 1
@@ -121,9 +147,15 @@ jobs:
       - name: Stage binary and compute per-target manifest
         shell: bash
         run: |
+          set -euo pipefail
           mkdir -p dist/${{ matrix.target }}
           cp "${{ steps.locate.outputs.lib_path }}" "dist/${{ matrix.target }}/${{ matrix.lib_name }}"
-          python3 - <<'PY'
+          if command -v python3 >/dev/null 2>&1 && python3 --version >/dev/null 2>&1; then
+            PY_BIN=python3
+          else
+            PY_BIN=python
+          fi
+          "$PY_BIN" - <<'PY'
           import hashlib, json, os
           from pathlib import Path
 
