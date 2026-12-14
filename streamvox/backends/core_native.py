@@ -740,15 +740,38 @@ class NativeCoreBridge:
             raise ValueError(f"prefill_embd 元素数必须为 {expected_prefill}，实际为 {prefill_arr.size}。")
 
         heads_arr: np.ndarray | None = None
+        head_mode = int(frame_cfg.head_mode)
+        head_vocab_size = int(frame_cfg.head_vocab_size)
+        full_vocab_size = int(frame_cfg.full_vocab_size)
+        if workspace._bridge is not self:
+            raise ValueError("NativeDepthWorkspace 不属于当前 NativeCoreBridge 实例，禁止跨桥接器复用句柄。")
+        if head_vocab_size <= 0:
+            raise ValueError("head_vocab_size 必须为正整数。")
+        if head_mode == SVX_HEAD_MODE_LLAMA_SLICE and full_vocab_size < head_vocab_size:
+            raise ValueError(
+                f"head_mode=0 (LLAMA_SLICE) 要求 full_vocab_size ({full_vocab_size}) >= head_vocab_size ({head_vocab_size})。"
+            )
+        if head_mode in (SVX_HEAD_MODE_SPLIT_F32, SVX_HEAD_MODE_SPLIT_Q8_0):
+            if int(frame_cfg.head_stride_bytes) <= 0:
+                raise ValueError(
+                    f"head_mode={head_mode} 要求 head_stride_bytes 为正整数，实际为 {frame_cfg.head_stride_bytes}。"
+                )
+            if split_heads_buf is None:
+                raise ValueError(f"head_mode={head_mode} 必须提供 split_heads_buf。")
         if split_heads_buf is not None:
             heads_arr = _as_contiguous_uint8(split_heads_buf)
             required_bytes = n_steps * int(frame_cfg.head_stride_bytes)
             if frame_cfg.head_stride_bytes > 0 and heads_arr.nbytes < required_bytes:
                 raise ValueError(f"split_heads_buf 字节数不足：需要至少 {required_bytes}，实际 {heads_arr.nbytes}。")
-        elif frame_cfg.head_mode in (SVX_HEAD_MODE_SPLIT_F32, SVX_HEAD_MODE_SPLIT_Q8_0):
-            raise ValueError(f"head_mode={frame_cfg.head_mode} 必须提供 split_heads_buf。")
 
-        biases_arr = None if split_head_biases is None else np.ascontiguousarray(split_head_biases, dtype=np.float32)
+        biases_arr: np.ndarray | None = None
+        if split_head_biases is not None:
+            biases_arr = np.ascontiguousarray(split_head_biases, dtype=np.float32)
+            required_biases = n_steps * head_vocab_size
+            if biases_arr.size < required_biases:
+                raise ValueError(
+                    f"split_head_biases 元素数不足：需要至少 {required_biases}，实际为 {biases_arr.size}。"
+                )
         embed_arr = None if embed_tables_f32 is None else np.ascontiguousarray(embed_tables_f32, dtype=np.float32)
         base_accum_arr: np.ndarray | None = None
         if base_accum_embed_f32 is not None:

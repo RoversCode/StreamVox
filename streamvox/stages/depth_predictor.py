@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal, Sequence
 
@@ -783,6 +784,46 @@ class DepthPredictorStage:
         self._native_workspace = self._native_core.create_depth_workspace(max_tokens, hidden_dim, max_vocab)
         return self._native_workspace
 
+    def _sync_context_embeddings_mode(self, ctx_handle: int, *, need_emb: bool) -> None:
+        """在调用原生紧循环前同步 ``LlamaContext`` 的 embeddings 提取状态，避免 C 侧读到空指针或错态。"""
+        api = getattr(self.context, "_api", None)
+        set_emb = getattr(api, "llama_set_embeddings", None) if api is not None else None
+        if not callable(set_emb):
+            return
+        current = getattr(self.context, "_extract_hidden", None)
+        if current is not None and bool(current) == need_emb:
+            return
+        set_emb(ctx_handle, bool(need_emb))
+        setattr(self.context, "_extract_hidden", bool(need_emb))
+
+    def _resolve_native_head_layout(
+        self,
+        n_steps: int,
+        full_vocab_size: int,
+    ) -> tuple[int, int, int, np.ndarray | None, np.ndarray | None, np.ndarray | None, int]:
+        """解析原生整帧解码所需的输出头模式、词表宽度、切片偏移与连续拆头缓冲。"""
+        if self.split_heads is not None:
+            head_mode, heads_buf, biases_buf, stride_bytes = self.split_heads.pack_native_heads()
+            assert self.split_heads.head_vocab_size is not None
+            head_vocab = int(self.split_heads.head_vocab_size)
+            return head_mode, head_vocab, max(full_vocab_size, head_vocab), heads_buf, biases_buf, None, stride_bytes
+
+        slice_size = self.loop_spec.logit_slice_size
+        head_vocab = full_vocab_size if slice_size is None else int(slice_size)
+        if full_vocab_size <= 0 or head_vocab <= 0 or full_vocab_size < head_vocab:
+            raise ValueError(
+                f"LLAMA_SLICE 模式要求模型真实词表 {full_vocab_size} >= 单步切片宽度 {head_vocab}。"
+            )
+        if slice_size is None:
+            return SVX_HEAD_MODE_LLAMA_SLICE, head_vocab, full_vocab_size, None, None, None, 0
+
+        stride = self.loop_spec.token_offset_stride if self.loop_spec.token_offset_stride > 0 else slice_size
+        offsets = np.arange(n_steps, dtype=np.int32) * int(stride)
+        max_end = int(offsets[-1]) + head_vocab
+        if max_end > full_vocab_size:
+            raise ValueError(f"LLAMA_SLICE 切片末位 {max_end} 超出模型真实词表大小 {full_vocab_size}。")
+        return SVX_HEAD_MODE_LLAMA_SLICE, head_vocab, full_vocab_size, None, None, offsets, 0
+
     def _decode_frame_native(
         self,
         prefill_arr: np.ndarray,
@@ -811,22 +852,15 @@ class DepthPredictorStage:
                 self._native_core.bind_llama(llama_lib)
 
         full_vocab_size = int(getattr(self.model, "vocab_size", 0) or 0)
-        split_heads_buf: np.ndarray | None = None
-        split_head_biases: np.ndarray | None = None
-        head_vocab_offsets: np.ndarray | None = None
-        head_stride_bytes = 0
-
-        if self.split_heads is not None:
-            head_mode, split_heads_buf, split_head_biases, head_stride_bytes = self.split_heads.pack_native_heads()
-            assert self.split_heads.head_vocab_size is not None
-            head_vocab_size = int(self.split_heads.head_vocab_size)
-        else:
-            head_mode = SVX_HEAD_MODE_LLAMA_SLICE
-            slice_size = self.loop_spec.logit_slice_size
-            head_vocab_size = full_vocab_size if slice_size is None else int(slice_size)
-            if slice_size is not None:
-                stride = self.loop_spec.token_offset_stride if self.loop_spec.token_offset_stride > 0 else slice_size
-                head_vocab_offsets = np.arange(n_steps, dtype=np.int32) * int(stride)
+        (
+            head_mode,
+            head_vocab_size,
+            cfg_full_vocab_size,
+            split_heads_buf,
+            split_head_biases,
+            head_vocab_offsets,
+            head_stride_bytes,
+        ) = self._resolve_native_head_layout(n_steps, full_vocab_size)
 
         clear_flag = bool(getattr(self.model, "is_recurrent", False)) if clear_kv_data is None else bool(clear_kv_data)
         frame_cfg = SvxDepthFrameConfig(
@@ -835,7 +869,7 @@ class DepthPredictorStage:
             n_branches=n_branches,
             hidden_dim=hidden_dim,
             head_vocab_size=head_vocab_size,
-            full_vocab_size=max(full_vocab_size, head_vocab_size),
+            full_vocab_size=cfg_full_vocab_size,
             clear_kv_data=1 if clear_flag else 0,
             head_mode=head_mode,
             step_input_mode=SVX_STEP_INPUT_EMBED if step_input_mode == "embed" else SVX_STEP_INPUT_TOKEN,
@@ -852,21 +886,30 @@ class DepthPredictorStage:
         workspace = self._ensure_native_workspace(
             max(n_branches * n_prefill, n_branches),
             hidden_dim,
-            max(head_vocab_size, full_vocab_size, 1),
+            max(head_vocab_size, cfg_full_vocab_size, 1),
         )
-        codes, accum, steps_executed = self._native_core.decode_depth_frame(
-            workspace,
-            frame_cfg,
-            step_cfgs,
-            llama_ctx=int(self.context.handle),
-            prefill_embd=prefill_arr,
-            split_heads_buf=split_heads_buf,
-            split_head_biases=split_head_biases,
-            embed_tables_f32=flat_embed,
-            base_accum_embed_f32=base_accum_embed,
-            head_vocab_offsets=head_vocab_offsets,
-            suppressed_tokens=suppressed,
-        )
+
+        # 持 LlamaContext 锁复检句柄并同步 embeddings 模式，杜绝并发 close() 引发 UAF 或提取态错乱。
+        ctx_lock = getattr(self.context, "_lock", None)
+        need_emb = head_mode != SVX_HEAD_MODE_LLAMA_SLICE
+        with ctx_lock if ctx_lock is not None else nullcontext():
+            ctx_handle = int(getattr(self.context, "handle", 0) or 0)
+            if getattr(self.context, "_closed", False) or not ctx_handle:
+                raise RuntimeError(f"DepthPredictorStage({self.stage_id}) 底层 LlamaContext 已关闭。")
+            self._sync_context_embeddings_mode(ctx_handle, need_emb=need_emb)
+            codes, accum, steps_executed = self._native_core.decode_depth_frame(
+                workspace,
+                frame_cfg,
+                step_cfgs,
+                llama_ctx=ctx_handle,
+                prefill_embd=prefill_arr,
+                split_heads_buf=split_heads_buf,
+                split_head_biases=split_head_biases,
+                embed_tables_f32=flat_embed,
+                base_accum_embed_f32=base_accum_embed,
+                head_vocab_offsets=head_vocab_offsets,
+                suppressed_tokens=suppressed,
+            )
         if eos_step0_token_id >= 0 and steps_executed == 1 and int(codes[0]) == eos_step0_token_id:
             return codes, None, 1
         return codes, accum, steps_executed

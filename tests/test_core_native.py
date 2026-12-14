@@ -270,6 +270,7 @@ class FakeCoreCLib:
         self.sample_calls.append(
             {
                 "vocab_size": int(vocab_size),
+                "has_uncond": bool(uncond_ptr),
                 "slice_offset": int(cfg.slice_offset),
                 "slice_len": int(cfg.slice_len),
                 "cfg_scale": float(cfg.cfg_scale),
@@ -498,6 +499,8 @@ class FakeCoreCLib:
                 "n_steps": n_steps,
                 "n_branches": n_branches,
                 "head_mode": head_mode,
+                "head_vocab_size": head_vocab,
+                "full_vocab_size": int(cfg.full_vocab_size),
                 "step_input_mode": int(cfg.step_input_mode),
                 "clear_kv_data": int(cfg.clear_kv_data),
                 "steps_executed": executed,
@@ -1254,3 +1257,265 @@ def test_depth_predictor_stage_single_call_native_frame_modes_and_errors() -> No
     assert eos_accum_n is None and eos_accum_p is None
     slice_stage_n.close()
     slice_stage_p.close()
+
+
+# ---------------------------------------------------------------------------
+# 6. 审查回归单测（#123）：embeddings 同步、ctx 锁/关闭 UAF 防护、词表边界、RAS/CFG=1、严格校验
+# ---------------------------------------------------------------------------
+
+
+def test_review_regressions_context_sync_lock_vocab_and_strict_guards() -> None:
+    """覆盖 #123 全部 3 项运行期安全与语义回归场景。"""
+    stub = FakeCoreCLib()
+    bridge = NativeCoreBridge(stub)
+    other_bridge = NativeCoreBridge(FakeCoreCLib())
+
+    # 1. core_native.decode_depth_frame 严格校验：跨桥接器 workspace、head_stride_bytes<=0、偏置不足、切片词表不足。
+    foreign_ws = other_bridge.create_depth_workspace(4, 32, 16)
+    own_ws = bridge.create_depth_workspace(4, 32, 16)
+    prefill = np.ones((1, 1, 32), dtype=np.float32)
+    step_cfgs = [SvxSamplerConfig(do_sample=0, cfg_scale=1.0, repeat_penalty=1.0) for _ in range(2)]
+    valid_slice_cfg = SvxDepthFrameConfig(
+        n_steps=2,
+        n_prefill_tokens=1,
+        n_branches=1,
+        hidden_dim=32,
+        head_vocab_size=8,
+        full_vocab_size=16,
+        head_mode=SVX_HEAD_MODE_LLAMA_SLICE,
+        step_input_mode=SVX_STEP_INPUT_TOKEN,
+    )
+    with pytest.raises(ValueError, match="不属于当前 NativeCoreBridge"):
+        bridge.decode_depth_frame(foreign_ws, valid_slice_cfg, step_cfgs, llama_ctx=0x1234, prefill_embd=prefill)
+
+    bad_stride_cfg = SvxDepthFrameConfig(
+        n_steps=2,
+        n_prefill_tokens=1,
+        n_branches=1,
+        hidden_dim=32,
+        head_vocab_size=8,
+        full_vocab_size=8,
+        head_mode=SVX_HEAD_MODE_SPLIT_F32,
+        step_input_mode=SVX_STEP_INPUT_TOKEN,
+        head_stride_bytes=0,
+    )
+    with pytest.raises(ValueError, match="head_stride_bytes 为正整数"):
+        bridge.decode_depth_frame(
+            own_ws,
+            bad_stride_cfg,
+            step_cfgs,
+            llama_ctx=0x1234,
+            prefill_embd=prefill,
+            split_heads_buf=np.zeros((2, 8, 32), dtype=np.float32),
+        )
+
+    good_f32_cfg = SvxDepthFrameConfig(
+        n_steps=2,
+        n_prefill_tokens=1,
+        n_branches=1,
+        hidden_dim=32,
+        head_vocab_size=8,
+        full_vocab_size=8,
+        head_mode=SVX_HEAD_MODE_SPLIT_F32,
+        step_input_mode=SVX_STEP_INPUT_TOKEN,
+        head_stride_bytes=8 * 32 * 4,
+    )
+    with pytest.raises(ValueError, match="split_head_biases 元素数不足"):
+        bridge.decode_depth_frame(
+            own_ws,
+            good_f32_cfg,
+            step_cfgs,
+            llama_ctx=0x1234,
+            prefill_embd=prefill,
+            split_heads_buf=np.zeros((2, 8, 32), dtype=np.float32),
+            split_head_biases=np.zeros((10,), dtype=np.float32),  # 需要 2*8=16
+        )
+
+    bad_vocab_slice_cfg = SvxDepthFrameConfig(
+        n_steps=2,
+        n_prefill_tokens=1,
+        n_branches=1,
+        hidden_dim=32,
+        head_vocab_size=16,
+        full_vocab_size=8,
+        head_mode=SVX_HEAD_MODE_LLAMA_SLICE,
+        step_input_mode=SVX_STEP_INPUT_TOKEN,
+    )
+    with pytest.raises(ValueError, match="full_vocab_size"):
+        bridge.decode_depth_frame(own_ws, bad_vocab_slice_cfg, step_cfgs, llama_ctx=0x1234, prefill_embd=prefill)
+    foreign_ws.close()
+    own_ws.close()
+
+    # 2. UnifiedSampler：贪心 + RAS 与 cfg_depth_order + RAS 必须回退 NumPy；cfg_scale=1.0 不传 neg 指针。
+    sampler = UnifiedSampler(seed=7, native_core=bridge)
+    ras_logits = np.array([10.0, 9.0, 1.0, -5.0], dtype=np.float32)
+    std_ras = SamplingParams(do_sample=True, temperature=1.0, top_k=3, top_p=1.0)
+    calls_before = len(stub.sample_calls)
+    draws_greedy_ras = {
+        sampler.sample_with_ras(
+            ras_logits,
+            SamplingParams(do_sample=False, top_k=3),
+            std_ras,
+            recent_window=[0, 1, 2, 3],
+            win_size=4,
+            tau_r=0.25,
+        )
+        for _ in range(15)
+    }
+    assert len(draws_greedy_ras) > 1  # NumPy 路径正确触发 RAS 回退重采样
+    assert len(stub.sample_calls) == calls_before
+
+    sampler.sample_with_ras(
+        ras_logits,
+        SamplingParams(do_sample=True, temperature=0.8, top_k=3, cfg_depth_order=True),
+        std_ras,
+        recent_window=[0, 1, 2, 3],
+        win_size=4,
+        tau_r=0.25,
+    )
+    assert len(stub.sample_calls) == calls_before
+
+    # cfg_scale == 1.0 时仍校验 neg 长度，但传给 C 侧的 cfg_uncond_logits 为 None。
+    with pytest.raises(ValueError, match="长度必须与 logits 一致"):
+        sampler.sample(
+            ras_logits,
+            SamplingParams(do_sample=False, cfg_scale=1.0),
+            negative_logits=np.zeros((2,), dtype=np.float32),
+        )
+    sampler.sample(
+        ras_logits,
+        SamplingParams(do_sample=False, cfg_scale=1.0),
+        negative_logits=np.zeros_like(ras_logits),
+    )
+    assert stub.sample_calls[-1]["has_uncond"] is False
+
+    # 3. DepthPredictorStage：同步 llama_set_embeddings、持 ctx._lock、复检 _closed 防 UAF、LLAMA_SLICE 禁虚高词表。
+    set_emb_calls: list[tuple[int, bool]] = []
+    lock_events: list[str] = []
+
+    class _TrackingLock:
+        def __enter__(self) -> None:
+            lock_events.append("enter")
+
+        def __exit__(self, *_exc: object) -> None:
+            lock_events.append("exit")
+
+    class _GuardedContext(_FakeDepthContext):
+        def __init__(self, *, vocab_size: int, hidden_size: int, extract_hidden: bool) -> None:
+            super().__init__(vocab_size=vocab_size, hidden_size=hidden_size)
+            self._lock = _TrackingLock()
+            self._closed = False
+            self._extract_hidden = extract_hidden
+            self._api = SimpleNamespace(
+                llama=SimpleNamespace(_handle=0x9999),
+                llama_set_embeddings=lambda handle, flag: set_emb_calls.append((int(handle), bool(flag))),
+            )
+
+    class _GuardedModel:
+        def __init__(self, *, vocab_size: int, hidden_size: int, extract_hidden: bool) -> None:
+            self.vocab_size = vocab_size
+            self.hidden_size = hidden_size
+            self.is_recurrent = False
+            self._init_extract = extract_hidden
+            self.ctx: _GuardedContext | None = None
+
+        def create_context(self, _config: object) -> _GuardedContext:
+            self.ctx = _GuardedContext(
+                vocab_size=self.vocab_size,
+                hidden_size=self.hidden_size,
+                extract_hidden=self._init_extract,
+            )
+            return self.ctx
+
+    # 3a. 拆头模式（head_mode=1）遇到 _extract_hidden=False 时自动同步 llama_set_embeddings(True)，次帧不重复切。
+    w_list = [np.ones((8, 32), dtype=np.float32) for _ in range(2)]
+    split_model = _GuardedModel(vocab_size=1, hidden_size=32, extract_hidden=False)
+    split_stage = DepthPredictorStage(
+        stage_id="sync_split",
+        model=split_model,  # type: ignore[arg-type]
+        context_config=object(),  # type: ignore[arg-type]
+        loop_spec=DepthLoopSpec(num_codebooks=3, prefill_tokens=1, use_external_split_heads=True),
+        split_heads=SplitHeadProjector(w_list, native_core=bridge),
+        native_core=bridge,
+    )
+    split_stage.decode_frame(
+        prefill,
+        n_steps=2,
+        sampler=UnifiedSampler(seed=0),
+        sampling_params=SamplingParams(do_sample=False),
+        step_input_mode="token",
+    )
+    split_stage.decode_frame(
+        prefill,
+        n_steps=2,
+        sampler=UnifiedSampler(seed=0),
+        sampling_params=SamplingParams(do_sample=False),
+        step_input_mode="token",
+    )
+    assert set_emb_calls == [(0x5555, True)]
+    assert split_model.ctx is not None and split_model.ctx._extract_hidden is True
+    assert lock_events == ["enter", "exit", "enter", "exit"]
+
+    # 模拟底层上下文被并发关闭：持锁复检 _closed 立即报错且不调 C 侧。
+    calls_before_uaf = len(stub.depth_frame_calls)
+    split_model.ctx._closed = True
+    with pytest.raises(RuntimeError, match="底层 LlamaContext 已关闭"):
+        split_stage.decode_frame(
+            prefill,
+            n_steps=2,
+            sampler=UnifiedSampler(seed=0),
+            sampling_params=SamplingParams(do_sample=False),
+            step_input_mode="token",
+        )
+    assert len(stub.depth_frame_calls) == calls_before_uaf
+    split_stage.close()
+
+    # 3b. LLAMA_SLICE 模式：_extract_hidden=True 同步为 False，并严格传真实词表大小、拦截越界切片。
+    set_emb_calls.clear()
+    slice_model = _GuardedModel(vocab_size=32, hidden_size=32, extract_hidden=True)
+    slice_stage = DepthPredictorStage(
+        stage_id="sync_slice",
+        model=slice_model,  # type: ignore[arg-type]
+        context_config=object(),  # type: ignore[arg-type]
+        loop_spec=DepthLoopSpec(num_codebooks=3, prefill_tokens=1, token_offset_stride=16, logit_slice_size=16),
+        native_core=bridge,
+    )
+    slice_stage.decode_frame(
+        prefill,
+        n_steps=2,
+        sampler=UnifiedSampler(seed=0),
+        sampling_params=SamplingParams(do_sample=False),
+        step_input_mode="token",
+    )
+    assert set_emb_calls == [(0x5555, False)]
+    assert slice_model.ctx is not None and slice_model.ctx._extract_hidden is False
+    assert stub.depth_frame_calls[-1]["full_vocab_size"] == 32
+    # 3 步 * 16 = 48 > 真实词表 32 -> 必须抛 ValueError，禁止虚高 full_vocab_size。
+    with pytest.raises(ValueError, match="超出模型真实词表大小"):
+        slice_stage.decode_frame(
+            prefill,
+            n_steps=3,
+            sampler=UnifiedSampler(seed=0),
+            sampling_params=SamplingParams(do_sample=False),
+            step_input_mode="token",
+        )
+    slice_stage.close()
+
+    # 真实词表 1 < 切片宽度 2048 -> 必须直接拦截，禁止虚高为 2048。
+    tiny_vocab_model = _GuardedModel(vocab_size=1, hidden_size=32, extract_hidden=False)
+    tiny_slice_stage = DepthPredictorStage(
+        stage_id="bad_slice",
+        model=tiny_vocab_model,  # type: ignore[arg-type]
+        context_config=object(),  # type: ignore[arg-type]
+        loop_spec=DepthLoopSpec(num_codebooks=3, prefill_tokens=1, logit_slice_size=2048),
+        native_core=bridge,
+    )
+    with pytest.raises(ValueError, match="真实词表 1"):
+        tiny_slice_stage.decode_frame(
+            prefill,
+            n_steps=2,
+            sampler=UnifiedSampler(seed=0),
+            sampling_params=SamplingParams(do_sample=False),
+            step_input_mode="token",
+        )
+    tiny_slice_stage.close()

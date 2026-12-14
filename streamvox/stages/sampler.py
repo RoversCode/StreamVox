@@ -513,9 +513,12 @@ class UnifiedSampler:
             raise ValueError("logits 不能为空。")
         neg: np.ndarray | None = None
         if negative_logits is not None:
-            neg = np.ascontiguousarray(negative_logits, dtype=np.float32).reshape(-1)
-            if neg.size != pos.size:
+            neg_arr = np.ascontiguousarray(negative_logits, dtype=np.float32).reshape(-1)
+            if neg_arr.size != pos.size:
                 raise ValueError("negative_logits 长度必须与 logits 一致。")
+            # 与 apply_cfg_guidance 严格一致：cfg_scale == 1.0 时不向原生核传入负分支。
+            if params.cfg_scale != 1.0:
+                neg = neg_arr
 
         cfg = self._build_native_config(params, int(pos.size))
         history_arr = (
@@ -543,6 +546,10 @@ class UnifiedSampler:
     ) -> bool:
         """判断当前 RAS 配置是否精确匹配 C-ABI ``svx_sample_logits_f32`` 原生回退语义。"""
         if self._native_core is None or params.allowed_extra_tokens or eos_token is not None:
+            return False
+        # 贪心模式（do_sample=False / temperature<=0）下 NumPy 仍允许触发 RAS 回退，而 C 侧会直接贪心返回；
+        # cfg_depth_order 亦与 sample_with_ras 排序逻辑不同，均回退至 NumPy 保证语义严格一致。
+        if not params.do_sample or params.temperature <= 0.0 or params.cfg_depth_order:
             return False
         if win_size <= 0 or len(recent_window) < win_size:
             return False
