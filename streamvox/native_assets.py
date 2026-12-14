@@ -6,8 +6,10 @@ import argparse
 from dataclasses import asdict, dataclass
 import hashlib
 import json
+import os
 from pathlib import Path, PurePosixPath
 import shutil
+import sys
 import tarfile
 from tempfile import NamedTemporaryFile, TemporaryDirectory
 from urllib.request import Request, urlopen
@@ -73,6 +75,92 @@ NATIVE_DLL_SHA256 = {
     "llama.dll": "10c5b7e7d44a19daf6aff56fb7f3b83ecdee8078b058b0604050e77d002e4476",
     "mtmd.dll": "8ec940f47efdb16d4c50812acc7ab3acce5a96d4b36b3f2aac9e523a8bbf6beb",
 }
+
+
+@dataclass(frozen=True, slots=True)
+class OptionalNativeAsset:
+    """描述可选 Phase 2 纯 C-ABI 原生加速库的平台元数据。
+
+    Args:
+        platform: 平台标识（``windows``、``linux``、``darwin``）。
+        filename: 动态库文件名。
+        abi_version: 期望匹配的 C-ABI 版本号。
+        manifest_filename: CI 构建附带的可选摘要清单文件名。
+    """
+
+    platform: str
+    filename: str
+    abi_version: int = 1
+    manifest_filename: str = "streamvox-core-manifest.json"
+
+
+STREAMVOX_CORE_LIB_ENV = "STREAMVOX_CORE_LIB"
+# streamvox_core 为可选纯 C-ABI 原生加速层，绝不纳入必选 NATIVE_DLL_SHA256 发行清单。
+OPTIONAL_NATIVE_CORE_ASSETS: dict[str, OptionalNativeAsset] = {
+    "windows": OptionalNativeAsset("windows", "streamvox_core.dll", abi_version=1),
+    "linux": OptionalNativeAsset("linux", "libstreamvox_core.so", abi_version=1),
+    "darwin": OptionalNativeAsset("darwin", "libstreamvox_core.dylib", abi_version=1),
+}
+
+
+def streamvox_core_filename() -> str:
+    """返回当前平台对应的可选 ``streamvox_core`` 动态库文件名。
+
+    Returns:
+        平台动态库文件名（Windows 为 ``streamvox_core.dll``，Linux 为 ``libstreamvox_core.so``）。
+    """
+    if os.name == "nt":
+        return OPTIONAL_NATIVE_CORE_ASSETS["windows"].filename
+    if sys.platform == "darwin":
+        return OPTIONAL_NATIVE_CORE_ASSETS["darwin"].filename
+    return OPTIONAL_NATIVE_CORE_ASSETS["linux"].filename
+
+
+def _resolve_core_candidate(candidate: str | Path, filename: str) -> Path | None:
+    """将文件路径或目录路径规整为存在的动态库绝对路径；路径非法或不存在时返回 None。"""
+    text = str(candidate).strip()
+    if not text:
+        return None
+    try:
+        path = Path(text).expanduser()
+        if path.is_dir():
+            path = path / filename
+        if not path.is_file():
+            return None
+        return path.resolve()
+    except (OSError, ValueError):
+        return None
+
+
+def find_streamvox_core_library(
+    *,
+    explicit_path: str | Path | None = None,
+    bin_dir: str | Path | None = None,
+) -> Path | None:
+    """按固定优先级探测可选 ``streamvox_core`` 动态库，未安装或路径非法时安全返回 None。
+
+    探测优先级：``explicit_path`` → ``STREAMVOX_CORE_LIB`` 环境变量 →
+    ``bin_dir``（缺省为 ``streamvox/bin``）下的平台动态库。
+
+    Args:
+        explicit_path: 显式指定的动态库文件或目录路径；传入时仅解析该路径。
+        bin_dir: 可选默认搜索目录，缺省为 ``streamvox/bin``。
+
+    Returns:
+        命中存在的动态库绝对路径；缺失或路径非法时返回 None。
+    """
+    filename = streamvox_core_filename()
+    if explicit_path is not None:
+        return _resolve_core_candidate(explicit_path, filename)
+
+    env_path = os.getenv(STREAMVOX_CORE_LIB_ENV)
+    if env_path:
+        resolved_env = _resolve_core_candidate(env_path, filename)
+        if resolved_env is not None:
+            return resolved_env
+
+    default_dir = Path(__file__).resolve().parent / "bin" if bin_dir is None else Path(bin_dir)
+    return _resolve_core_candidate(default_dir / filename, filename)
 
 
 def sha256_file(path: Path) -> str:

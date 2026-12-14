@@ -2,6 +2,15 @@
 
 from __future__ import annotations
 
+from .core_native import (
+    NativeCoreBridge,
+    NativeDepthWorkspace,
+    SVX_ABI_VERSION,
+    SvxDepthFrameConfig,
+    SvxDepthFrameIO,
+    SvxSamplerConfig,
+    is_native_core_available,
+)
 from .cuda import (
     CUDA_MEMCPY_DEVICE_TO_DEVICE,
     CUDA_MEMCPY_DEVICE_TO_HOST,
@@ -109,7 +118,9 @@ __all__ = [
     "LlamaModel",
     "LlamaSampler",
     "NativeBatch",
+    "NativeCoreBridge",
     "NativeCoreHook",
+    "NativeDepthWorkspace",
     "NativeLibrary",
     "OnnxBackendResolution",
     "OnnxProviderName",
@@ -121,12 +132,17 @@ __all__ = [
     "PinnedBuffer",
     "PrecisionPolicy",
     "ReusableBatch",
+    "SVX_ABI_VERSION",
     "StateTensorSpec",
     "StatefulCudaGraphRunner",
+    "SvxDepthFrameConfig",
+    "SvxDepthFrameIO",
+    "SvxSamplerConfig",
     "ThreadPlan",
     "build_execution_plan",
     "default_llama_bin_root",
     "detect_cpu_topology",
+    "is_native_core_available",
     "llama_backend_available",
     "load_native_core",
     "native_library",

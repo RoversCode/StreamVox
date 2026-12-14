@@ -3,9 +3,14 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Sequence
+from typing import TYPE_CHECKING, Sequence
 
 import numpy as np
+
+from ..backends.core_native import SvxSamplerConfig
+
+if TYPE_CHECKING:
+    from ..backends.core_native import NativeCoreBridge
 
 
 @dataclass(frozen=True, slots=True)
@@ -69,13 +74,24 @@ class UnifiedSampler:
     4. RAS 触发回退采样时直接复用已排序候选切片，消除二次全词表扫描。
     """
 
-    def __init__(self, seed: int | None = None) -> None:
+    def __init__(
+        self,
+        seed: int | None = None,
+        *,
+        native_core: NativeCoreBridge | None = None,
+    ) -> None:
         self._rng = np.random.default_rng(seed)
+        self._native_core = native_core
 
     @property
     def rng(self) -> np.random.Generator:
         """暴露内部随机数生成器以供需要共享随机源的调用方检查。"""
         return self._rng
+
+    @property
+    def native_core(self) -> NativeCoreBridge | None:
+        """返回可选绑定的 ``streamvox_core`` 原生加速桥接器，未启用时为 None。"""
+        return self._native_core
 
     def reset(self, seed: int | None = None) -> None:
         """按新种子重置当前请求独占的随机数生成器。
@@ -108,6 +124,15 @@ class UnifiedSampler:
             ValueError: 候选集为空时抛出。
             RuntimeError: 分数或归一化分布包含 NaN/正无穷等非有限值时抛出。
         """
+        # 存在原生核心且无非连续额外白名单 token 时，直通 C-ABI 单次采样，零拷贝跳过 Python 分支。
+        if self._native_core is not None and not params.allowed_extra_tokens:
+            return self._sample_native(
+                logits,
+                params,
+                negative_logits=negative_logits,
+                history_set=history_set,
+            )
+
         scores, index_offset, extra_indices = self._extract_candidates(logits, negative_logits, params)
         self._apply_penalties_and_mask(scores, index_offset, extra_indices, params, history_set)
 
@@ -160,6 +185,22 @@ class UnifiedSampler:
         Returns:
             最终选中的全局 token 编号。
         """
+        if self._can_use_native_ras(
+            params,
+            ras_params,
+            recent_window=recent_window,
+            win_size=win_size,
+            eos_token=eos_token,
+        ):
+            return self._sample_native_ras(
+                logits,
+                params,
+                recent_window=recent_window,
+                win_size=win_size,
+                tau_r=tau_r,
+                history_set=history_set,
+            )
+
         scores, index_offset, extra_indices = self._extract_candidates(logits, None, params)
         self._apply_penalties_and_mask(scores, index_offset, extra_indices, params, history_set)
 
@@ -414,3 +455,132 @@ class UnifiedSampler:
             sorted_probs = sorted_probs / float(sorted_probs.sum())
 
         return int(local_indices[int(self._rng.choice(local_indices.size, p=sorted_probs))])
+
+    def _build_native_config(
+        self,
+        params: SamplingParams,
+        vocab_size: int,
+        *,
+        ras_enabled: bool = False,
+        ras_threshold: float = 0.0,
+    ) -> SvxSamplerConfig:
+        """将 ``SamplingParams`` 翻译为 C-ABI ``SvxSamplerConfig``，并同步推进请求独占 RNG。"""
+        slice_offset = 0
+        slice_len = 0
+        if params.allowed_range is not None:
+            start = max(0, int(params.allowed_range[0]))
+            end = min(vocab_size, int(params.allowed_range[1]))
+            if start >= end:
+                raise ValueError(f"allowed_range={params.allowed_range} 在词表 {vocab_size} 上为空。")
+            slice_offset = start
+            slice_len = end - start
+
+        use_sample = bool(params.do_sample and params.temperature > 0.0)
+        # 复用调用方 RNG 提供外部 U(0,1) 样本，保证 reset(seed) 在原生路径与纯 NumPy 下均可复现。
+        external_u01 = float(self._rng.random()) if use_sample else 0.0
+        rng_state = int(self._rng.integers(1, (1 << 63) - 1)) if ras_enabled else 0
+        return SvxSamplerConfig(
+            temperature=float(params.temperature),
+            top_p=float(params.top_p),
+            min_p=float(params.min_p),
+            repeat_penalty=float(params.repetition_penalty),
+            cfg_scale=float(params.cfg_scale),
+            ras_threshold=float(ras_threshold),
+            top_k=int(params.top_k),
+            do_sample=1 if use_sample else 0,
+            cfg_depth_order=1 if params.cfg_depth_order else 0,
+            ras_enabled=1 if ras_enabled else 0,
+            slice_offset=slice_offset,
+            slice_len=slice_len,
+            rng_state=rng_state,
+            external_u01=external_u01,
+            use_external_u01=1 if use_sample else 0,
+            _pad0=0,
+        )
+
+    def _sample_native(
+        self,
+        logits: np.ndarray,
+        params: SamplingParams,
+        *,
+        negative_logits: np.ndarray | None,
+        history_set: set[int] | None,
+    ) -> int:
+        """经由 ``streamvox_core.sample_logits_f32`` 执行单步零拷贝原生采样。"""
+        assert self._native_core is not None
+        pos = np.ascontiguousarray(logits, dtype=np.float32).reshape(-1)
+        if pos.size == 0:
+            raise ValueError("logits 不能为空。")
+        neg: np.ndarray | None = None
+        if negative_logits is not None:
+            neg = np.ascontiguousarray(negative_logits, dtype=np.float32).reshape(-1)
+            if neg.size != pos.size:
+                raise ValueError("negative_logits 长度必须与 logits 一致。")
+
+        cfg = self._build_native_config(params, int(pos.size))
+        history_arr = (
+            np.fromiter(history_set, dtype=np.int32, count=len(history_set))
+            if history_set and params.repetition_penalty != 1.0
+            else None
+        )
+        suppressed_arr = np.asarray(params.suppressed_tokens, dtype=np.int32) if params.suppressed_tokens else None
+        return self._native_core.sample_logits_f32(
+            pos,
+            cfg,
+            cfg_uncond_logits=neg,
+            history_tokens=history_arr,
+            suppressed_tokens=suppressed_arr,
+        )
+
+    def _can_use_native_ras(
+        self,
+        params: SamplingParams,
+        ras_params: SamplingParams,
+        *,
+        recent_window: Sequence[int],
+        win_size: int,
+        eos_token: int | None,
+    ) -> bool:
+        """判断当前 RAS 配置是否精确匹配 C-ABI ``svx_sample_logits_f32`` 原生回退语义。"""
+        if self._native_core is None or params.allowed_extra_tokens or eos_token is not None:
+            return False
+        if win_size <= 0 or len(recent_window) < win_size:
+            return False
+        return (
+            ras_params.do_sample
+            and ras_params.temperature == 1.0
+            and ras_params.top_p == 1.0
+            and ras_params.min_p == 0.0
+            and ras_params.top_k == params.top_k
+        )
+
+    def _sample_native_ras(
+        self,
+        logits: np.ndarray,
+        params: SamplingParams,
+        *,
+        recent_window: Sequence[int],
+        win_size: int,
+        tau_r: float,
+        history_set: set[int] | None,
+    ) -> int:
+        """经由原生 ``svx_sample_logits_f32`` 单次完成 RAS 采样与已排序候选复用。"""
+        assert self._native_core is not None
+        pos = np.ascontiguousarray(logits, dtype=np.float32).reshape(-1)
+        if pos.size == 0:
+            raise ValueError("logits 不能为空。")
+        cfg = self._build_native_config(params, int(pos.size), ras_enabled=True, ras_threshold=float(tau_r))
+        history_arr = (
+            np.fromiter(history_set, dtype=np.int32, count=len(history_set))
+            if history_set and params.repetition_penalty != 1.0
+            else None
+        )
+        suppressed_arr = np.asarray(params.suppressed_tokens, dtype=np.int32) if params.suppressed_tokens else None
+        window_arr = np.asarray(recent_window[-win_size:], dtype=np.int32)
+        return self._native_core.sample_logits_f32(
+            pos,
+            cfg,
+            history_tokens=history_arr,
+            suppressed_tokens=suppressed_arr,
+            ras_window_tokens=window_arr,
+        )
