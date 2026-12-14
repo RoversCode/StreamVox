@@ -16,20 +16,25 @@ StreamVox 2.1.2 的 wheel 面向 **Windows x64 / CPython 3.12**，Python 模块�
 streamvox/
   __init__.py                # 顶层公开导出与 OpenMP 幂等兼容注入
   engine.py                  # TTSEngine 统一门面
-  backends/                  # Layer 1：device/cuda/llama(runtime,lora)/ort(session,graph_runner,lora)
+  backends/                  # Layer 1：device/cuda/core_native.py/llama(runtime,lora)/ort(session,graph_runner,lora)
   stages/                    # Layer 2：autoregressive/depth_predictor/flow_dit/prefix_cache/sampler/gpu_ops/vocoder
   pipeline/                  # Layer 3：chunking/scheduler(UnifiedStreamingPipeline)/telemetry
   families/                  # Layer 4：base/registry/builtin/text_processing + 5 大模型家族与 config/*.yaml
   assets/                    # Layer 5：model_bundle/voice_bundle/voice_store/download/pinned_download/safetensors_io
   utils/                     # 日志、Mel 与计时工具
-  bin/                       # Windows 原生 llama.cpp DLL（公开 Git 省略，由 native_assets 恢复）
+  bin/                       # Windows 原生 llama.cpp DLL（公开 Git 省略，由 native_assets 恢复；允许共存可选 streamvox_core）
   build_matrix.py / package_release.py / release_matrix.py / native_assets.py ...
+native/
+  streamvox_core/            # Phase 2 可选纯 C-ABI 原生紧循环库源码（CMakeLists.txt、include/、src/、tests/）
+.github/
+  workflows/
+    build-streamvox-core.yml # Windows/Linux streamvox_core CI 编译、导入表门禁与 Release 清单组装
 tools/
   convert_assets/            # 零额外依赖离线最大效果资产转换 CLI（4 个子命令）
   breeze_reference/          # Breeze 独立 Torch 导出与数值对照工具
   voxcpm2_reference/         # VoxCPM2 参考导出与 LocDiT 对照工具
   benchmark_streamvox_models.py / resource_probe.py / regenerate_manifest.py
-tests/                       # 677 项分层单测、家族单测与发行契约测试
+tests/                       # 689 项分层单测、原生核心桥接、家族单测与发行契约测试
 docs/                        # 使用文档、架构指南、模型指南与 JSON 实测记录
 ```
 
@@ -99,21 +104,21 @@ CUDA / Vulkan 构建分别在独立 `build-cuda` / `build-vulkan` 目录开启 `
 uv run --no-sync python -m streamvox.native_assets --project-root . --cache-dir .artifacts/native/b8683
 ```
 
-缓存文件摘要不符或 `streamvox/bin/` 含未知文件时工具会直接报错。完整许可归属见 [第三方声明](../THIRD_PARTY_NOTICES.md) 与 [许可证目录](../third_party/licenses/)。
+缓存文件摘要不符或 `streamvox/bin/` 含未批准未知文件时工具会直接报错（放行旁路共存的可选 `streamvox_core` 动态库与 `streamvox-core-manifest.json`）。完整许可归属见 [第三方声明](../THIRD_PARTY_NOTICES.md) 与 [许可证目录](../third_party/licenses/)。
 
 ## 测试矩阵与验证命令
 
-当前 `dev` 分支在 Windows 开发环境全量单元测试实测为 **677 passed, 6 skipped, 0 failed**（Phase 1 基准记录固化于 673 项，后续加固提交新增 4 项 `GpuLinearOps` 回归单测）。提交前应先跑改动对应的分组测试，合并前在 Windows 跑全量套件：
+当前 `dev` 分支在 Windows 开发环境全量单元测试实测为 **689 passed, 6 skipped, 0 failed**（包含 Layer 1–5 分层契约、Phase 2 `streamvox_core` 纯 C-ABI 桥接与四大离散深度家族自动接入验证、以及全部发行与资产转换门禁）。提交前应先跑改动对应的分组测试，合并前在 Windows 跑全量套件：
 
 ```powershell
-# 全量单测（677 passed）
+# 全量单测（689 passed）
 uv run --no-sync python -m pytest tests -q
 
 # 公开 API、发行标签与无 Torch 边界契约
 uv run --no-sync python -m pytest tests/test_release_contract.py tests/test_open_source_runtime.py tests/test_no_torch_runtime.py -q
 
-# 五层架构分层与引擎集成单测
-uv run --no-sync python -m pytest tests/test_backends_layer.py tests/test_stages_pipeline.py tests/test_assets_layer.py tests/test_engine_integration.py -q
+# 五层架构分层、可选原生核心桥接与引擎集成单测
+uv run --no-sync python -m pytest tests/test_backends_layer.py tests/test_core_native.py tests/test_stages_pipeline.py tests/test_assets_layer.py tests/test_engine_integration.py -q
 
 # 五大模型家族与离线资产转换工具单测
 uv run --no-sync python -m pytest tests/test_family_qwen3.py tests/test_family_s2_pro.py tests/test_family_breeze.py tests/test_family_voxcpm2.py tests/test_family_moss.py tests/test_convert_assets.py -q
@@ -123,8 +128,8 @@ uv run --no-sync python -m pytest tests/test_family_qwen3.py tests/test_family_s
 
 | 测试组 | 代表文件 | 验证内容 |
 | --- | --- | --- |
-| 发行与公开契约 | `test_release_contract.py`、`test_open_source_runtime.py`、`test_release_artifacts.py`、`test_no_torch_runtime.py` | `cp312-none-win_amd64` 标签、extras 边界、`MANIFEST.in` 实证记录、离线流式与提前关闭释放、零 Torch 运行依赖。 |
-| Layer 1–3 与 Layer 5 | `test_backends_layer.py`、`test_stages_pipeline.py`、`test_assets_layer.py`、`test_explicit_backend.py` | 设备与 `PrecisionPolicy` 解析、cuBLAS `GpuLinearOps`、GGUF/ORT LoRA 池、`PrefixKVCache` 指纹防污染、`UnifiedStreamingPipeline` 取消排空、ModelBundle v2 与 VoiceBundle v2。 |
+| 发行与公开契约 | `test_release_contract.py`、`test_open_source_runtime.py`、`test_release_artifacts.py`、`test_no_torch_runtime.py` | `cp312-none-win_amd64` 标签、extras 边界、`MANIFEST.in` 实证记录与 `native/streamvox_core/` 源码声明、离线流式与提前关闭释放、零 Torch 运行依赖。 |
+| Layer 1–3 与 Layer 5 | `test_backends_layer.py`、`test_core_native.py`、`test_stages_pipeline.py`、`test_assets_layer.py`、`test_explicit_backend.py` | 设备与 `PrecisionPolicy` 解析、cuBLAS `GpuLinearOps`、Phase 2 `streamvox_core` 纯 C-ABI 桥接与四大家族自动透传/降级、GGUF/ORT LoRA 池、`PrefixKVCache` 指纹防污染、`UnifiedStreamingPipeline` 取消排空、ModelBundle v2 与 VoiceBundle v2。 |
 | Layer 4 家族与集成 | `test_family_*.py`、`test_engine_integration.py`、`test_breeze_*.py`、`test_s2_deterministic_codec.py` | 6 个内置模型规格、参数校验、多 LoRA 叠加、Breeze `[S0..S9]`+CFG 共存、S2-Pro tail-aware 首包与确定性编解码。 |
 | 离线资产转换 | `test_convert_assets.py` | `moss-to-gguf`、`split-gguf-heads`、`onnx-cuda-bf16`、`pack-breeze` 参数解析、字节对齐与验证门禁。 |
 
@@ -179,11 +184,11 @@ uv run --no-sync python -m twine check dist/windows-py312/2.1.2/artifacts/*
 
 当前发行包通过 `tests/test_release_contract.py` 强制守护 `cp312-none-win_amd64` 标签：所有自有逻辑以可读 Python 源码发布，不编译 CPython 扩展模块（`.pyd` / `.so` C-API 扩展）。
 
-在后续 Phase 2 演进中，如需将高频热路径（例如多头连续投影循环、统一采样器、帧调度热循环）下沉为原生编译核心 **`streamvox_core.dll`**（Windows）与 **`libstreamvox_core.so`**（Linux），必须严格遵守以下分发契约：
+Phase 2 可选纯 C-ABI 原生加速层已完整落地：C++17 核心源码位于 [native/streamvox_core/](../native/streamvox_core/README.md)，Python `ctypes` 桥接位于 `streamvox/backends/core_native.py`，Layer 2（`DepthPredictorStage` / `SplitHeadProjector` / `UnifiedSampler`）以及四大离散深度家族（Qwen3、Breeze、S2-Pro、MOSS-TTS-Nano）均已在初始化期自动探测可选 `load_native_core()` 并按需启用单次整帧 C 紧循环与原始 Q8_0 拆头 GEMV；Windows/Linux 双平台构建、CTest 与静态导入表门禁由 `.github/workflows/build-streamvox-core.yml` 自动化守护，并严格遵守以下分发契约：
 
-1. **纯 C-ABI 边界**：所有导出符号采用稳定 `extern "C"` 接口，仅通过 `ctypes` 从 Python 加载，**严禁链接 `python312.lib` 或引入 pybind11 / Cython / CPython C-API 扩展**；
+1. **纯 C-ABI 边界**：所有导出符号采用稳定 `extern "C"` 接口（冻结 C-ABI v1），仅通过 `ctypes` 从 Python 加载，**严禁链接 `python312.lib`、`llama.dll`、`cudart`、`cublas` 或引入 pybind11 / Cython / CPython C-API 扩展**；
 2. **维持 `cp312-none-win_amd64` 标签**：`setup.py` 的 `StreamVoxBdistWheel` 继续保持 `none` ABI 标签，确保单份原生库不绑定 CPython 内部结构体布局；
-3. **来源可审计与优雅降级**：原生库构建产物纳入 `streamvox/bin/native-manifest.json` 摘要校验，且所有核心能力在 Python 侧保持等价实现，确保源码调试与跨平台可维护性。
+3. **独立可选清单与零开销优雅降级**：`streamvox_core` 产物与摘要由独立可选清单 `streamvox-core-manifest.json` 单独记录，**绝不纳入**必选的 `NATIVE_DLL_SHA256` 与 `streamvox/bin/native-manifest.json`；`streamvox.native_assets` 放行 `streamvox_core.dll` / `libstreamvox_core.so` / `streamvox-core-manifest.json` 在 `streamvox/bin/` 中的旁路共存；缺失或 ABI 不匹配时自动无感回退至等价的纯 Python / NumPy / cuBLAS 实现。
 
 ## 模型资源测试
 

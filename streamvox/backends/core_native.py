@@ -954,6 +954,35 @@ def is_native_core_available(
     return load_native_core(bin_dir=bin_dir, explicit_path=explicit_path) is not None
 
 
+def bind_native_core_for_model(
+    native_core: NativeCoreBridge | None,
+    model: object,
+) -> NativeCoreBridge | None:
+    """将可选 ``streamvox_core`` 幂等绑定到模型持有的 ``llama`` 运行库句柄。
+
+    Args:
+        native_core: 已加载的 ``NativeCoreBridge`` 实例或 None。
+        model: 持有底层 ``api`` 属性的 ``LlamaModel`` 或测试替身。
+
+    Returns:
+        绑定成功或无需绑定时返回 ``native_core``；底层符号解析失败时记录告警并返回 None 以安全降级。
+    """
+    if native_core is None:
+        return None
+    api = getattr(model, "api", None)
+    if api is None:
+        return native_core
+    try:
+        native_core.bind_llama(api)
+    except TypeError:
+        # 单元测试桩模型的伪 api 不含原生动态库句柄，保留桥接器实例供隔离验证。
+        return native_core
+    except (RuntimeError, ValueError) as exc:
+        logger.warning("[streamvox_core] 绑定 llama 句柄失败，已安全降级至 Python 路径：%s", exc)
+        return None
+    return native_core
+
+
 __all__ = [
     "GGML_Q8_0_BLOCK_BYTES",
     "GGML_Q8_0_BLOCK_SIZE",
@@ -976,6 +1005,7 @@ __all__ = [
     "SvxDepthFrameConfig",
     "SvxDepthFrameIO",
     "SvxSamplerConfig",
+    "bind_native_core_for_model",
     "is_native_core_available",
     "load_native_core",
 ]

@@ -34,7 +34,7 @@ S2-Pro 的 Fish Audio Research License 要求单独取得商业用途许可，�
 
 ## Breeze TTS 2 派生运算
 
-`streamvox/models/breeze/` 与 `tools/breeze_reference/` 中的模型公式、模板、GGUF 布局转换和流式状态参考固定上游提交 `daa6cb2efe5471f09369229f322d20bb956cb3c3`。上游模型实现保留以下版权文字，源码采用 Apache License, Version 2.0。[上游源码](https://github.com/breezeblue-ai/breeze-tts/tree/daa6cb2efe5471f09369229f322d20bb956cb3c3) · [许可原文副本](third_party/licenses/breeze-tts-Apache-2.0.txt)
+`streamvox/families/breeze/` 与 `tools/breeze_reference/` 中的模型公式、模板、GGUF 布局转换和流式状态参考固定上游提交 `daa6cb2efe5471f09369229f322d20bb956cb3c3`。上游模型实现保留以下版权文字，源码采用 Apache License, Version 2.0。[上游源码](https://github.com/breezeblue-ai/breeze-tts/tree/daa6cb2efe5471f09369229f322d20bb956cb3c3) · [许可原文副本](third_party/licenses/breeze-tts-Apache-2.0.txt)
 
 > Copyright 2025 Sesame and The HuggingFace Inc. team. All rights reserved.
 

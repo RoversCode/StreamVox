@@ -101,6 +101,14 @@ OPTIONAL_NATIVE_CORE_ASSETS: dict[str, OptionalNativeAsset] = {
     "linux": OptionalNativeAsset("linux", "libstreamvox_core.so", abi_version=1),
     "darwin": OptionalNativeAsset("darwin", "libstreamvox_core.dylib", abi_version=1),
 }
+# 允许在 streamvox/bin/ 中与三后端发行库旁路共存的可选 streamvox_core 文件名（含各平台库与独立清单）。
+OPTIONAL_NATIVE_CORE_FILENAMES: frozenset[str] = frozenset(
+    {
+        name
+        for asset in OPTIONAL_NATIVE_CORE_ASSETS.values()
+        for name in (asset.filename, asset.manifest_filename)
+    }
+)
 
 
 def streamvox_core_filename() -> str:
@@ -262,25 +270,33 @@ def merge_native_archives(archive_paths: list[Path], openmp_path: Path, destinat
 
 
 def validate_native_directory(directory: Path, *, require_manifest: bool = True) -> None:
-    """核对完整三后端 DLL 清单与公开来源材料。
+    """核对完整三后端 DLL 清单与公开来源材料，同时放行旁路共存的可选 ``streamvox_core`` 资产。
 
     Args:
-        directory: 待打包的原生库目录。
+        directory: 待打包或运行期使用的原生库目录。
         require_manifest: 是否要求来源清单已经写入。
     Returns:
-        无返回值；缺库、多余文件或内容异常立即失败。
+        无返回值；缺库、存在未批准未知文件或内容异常立即失败。
     """
     expected = set(NATIVE_DLL_SHA256)
     if require_manifest:
         expected.add("native-manifest.json")
-    if not directory.is_dir() or {path.name for path in directory.iterdir()} != expected:
+    if not directory.is_dir():
         raise ValueError("原生库目录必须精确包含已批准的三后端 DLL 与来源清单。")
+    actual = {path.name for path in directory.iterdir()}
+    # 仅允许已批准三后端资产及独立可选 streamvox_core 文件共存，其余未知文件一律阻断。
+    optional_present = actual - expected
+    if not expected.issubset(actual) or (optional_present - OPTIONAL_NATIVE_CORE_FILENAMES):
+        raise ValueError("原生库目录必须精确包含已批准的三后端 DLL 与来源清单。")
+    for optional_name in optional_present:
+        if not (directory / optional_name).is_file():
+            raise ValueError(f"可选原生核心资产必须为普通文件：{optional_name}")
     for name, digest in NATIVE_DLL_SHA256.items():
         if sha256_file(directory / name) != digest:
             raise ValueError(f"原生 DLL 摘要不匹配：{name}")
     if require_manifest:
-        actual = json.loads((directory / "native-manifest.json").read_text(encoding="utf-8"))
-        if actual != native_manifest():
+        actual_manifest = json.loads((directory / "native-manifest.json").read_text(encoding="utf-8"))
+        if actual_manifest != native_manifest():
             raise ValueError("原生库来源清单与当前固定资产不一致。")
 
 
@@ -300,10 +316,11 @@ def prepare_native_assets(cache_dir: Path, destination: Path) -> Path:
         merged = Path(work) / "bin"
         merge_native_archives(archives, openmp, merged)
         if destination.exists():
-            unknown = set(path.name for path in destination.iterdir()) - set(NATIVE_DLL_SHA256) - {"native-manifest.json"}
+            allowed = set(NATIVE_DLL_SHA256) | {"native-manifest.json"} | OPTIONAL_NATIVE_CORE_FILENAMES
+            unknown = {path.name for path in destination.iterdir()} - allowed
             if unknown:
                 raise ValueError(f"原生库目标目录含未知文件：{sorted(unknown)}")
-            # 只替换明确批准的发行文件，保留目录本身，避免递归清理用户工作区。
+            # 只替换明确批准的发行文件，保留目录本身与可选 streamvox_core 资产，避免递归清理用户工作区。
             for source in merged.iterdir():
                 source.replace(destination / source.name)
         else:

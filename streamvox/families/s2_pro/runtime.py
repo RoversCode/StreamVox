@@ -14,6 +14,7 @@ import numpy as np
 from ...assets.model_bundle import validate_local_bundle
 from ...assets.safetensors_io import load_safetensors
 from ...assets.voice_bundle import VoiceProfile
+from ...backends.core_native import NativeCoreBridge, bind_native_core_for_model, load_native_core
 from ...backends.cuda import CudaStream
 from ...backends.device import (
     BackendStatus,
@@ -150,6 +151,8 @@ class S2ProRuntime:
         self.fast_adapter_pool: GgufAdapterPool | None = None
         self.slow_stage: AutoregressiveStage | None = None
         self.fast_stage: DepthPredictorStage | None = None
+        self.native_core: NativeCoreBridge | None = None
+        self._fast_embed_table_f32: np.ndarray | None = None
 
         try:
             self._initialize(request, started_at)
@@ -267,6 +270,7 @@ class S2ProRuntime:
                 "onnx_backend": self.onnx_resolution.backend,
                 "slow_subset_head": str(self.subset_variant is not None),
                 "fast_merge_prefill": str(self.fast_merge_prefill),
+                "native_core": str(self.native_core is not None).lower(),
                 "init_seconds": f"{time.perf_counter() - started_at:.3f}",
             },
         )
@@ -321,6 +325,13 @@ class S2ProRuntime:
             backend=llama_backend,
             device_id=llama_device,
             n_gpu_layers=self.config.fast_n_gpu_layers if is_gpu else 0,
+        )
+        # 自动探测并幂等绑定可选 streamvox_core；缺失时为 None，零开销回退现有 Python 路径。
+        self.native_core = bind_native_core_for_model(load_native_core(), self.fast_model)
+        self._fast_embed_table_f32 = (
+            np.ascontiguousarray(self.assets.fast_embeddings, dtype=np.float32)
+            if self.native_core is not None
+            else None
         )
 
         self.slow_adapter_pool = GgufAdapterPool(self.slow_model)
@@ -382,6 +393,7 @@ class S2ProRuntime:
             context_config=fast_ctx_cfg,
             loop_spec=fast_loop_spec,
             adapter_pool=self.fast_adapter_pool,
+            native_core=self.native_core,
         )
 
     def _load_external_subset_projector(self) -> SubsetHeadProjector | None:
@@ -659,7 +671,7 @@ class S2ProRuntime:
                         logit_slice=self._slow_logit_slice,
                     )
                     fast_hidden = np.zeros((self.assets.fast_embedding_dim,), dtype=np.float32)
-                    warmup_sampler = UnifiedSampler(seed=0)
+                    warmup_sampler = UnifiedSampler(seed=0, native_core=getattr(self, "native_core", None))
                     warmup_fast_params = SamplingParams(
                         do_sample=True,
                         temperature=self.config.generation_sample.temperature,
@@ -731,13 +743,30 @@ class S2ProRuntime:
             长度为 ``num_codebooks`` 的独立 ``int64`` 一维码本向量。
         """
         assert self.fast_stage is not None
-        self.fast_stage.reset_frame()
-
         codes = np.empty((self.num_codebooks,), dtype=np.int64)
         first_code = int(np.clip(semantic_token - self.tokenizer.semantic_begin_id, 0, self.codebook_size - 1))
         codes[0] = first_code
         if self.num_codebooks <= 1:
             return codes
+
+        # 非 STRICT_FP32 档且命中 streamvox_core 时，单次 C-ABI 紧循环跑完 2-token prefill + 8 步 Fast 深度解码。
+        if self.fast_merge_prefill and self.fast_stage.uses_native_core and self._fast_embed_table_f32 is not None:
+            self._fast_prefill_buf[0, 0] = hidden_state
+            self._fast_prefill_buf[0, 1] = self.assets.get_fast_embedding(first_code)
+            sub_codes, _accum, _steps = self.fast_stage.decode_frame(
+                self._fast_prefill_buf,
+                n_steps=self.num_codebooks - 1,
+                sampler=sampler,
+                sampling_params=fast_params,
+                seq_ids=(0,),
+                step_input_mode="embed",
+                embed_tables=self._fast_embed_table_f32,
+                embed_stride_elems=0,
+            )
+            codes[1:] = sub_codes
+            return codes
+
+        self.fast_stage.reset_frame()
 
         if self.fast_merge_prefill:
             # 非 STRICT_FP32 档将 pos=0 (hidden) 与 pos=1 (first_code) 合并为单次 2-token prefill，
@@ -990,7 +1019,7 @@ class S2ProRuntime:
                     producer_cancelled = True
                     return
                 assert self.slow_stage is not None
-                sampler = UnifiedSampler(seed=seed)
+                sampler = UnifiedSampler(seed=seed, native_core=getattr(self, "native_core", None))
                 prefix_pos = role_prefix_len
 
                 for batch_idx, batch_text in enumerate(batches):
@@ -1196,6 +1225,8 @@ class S2ProRuntime:
         self.fast_model = None
         self.codec_encoder = None
         self.vocoder_stream = None
+        self.native_core = None
+        self._fast_embed_table_f32 = None
 
 
 __all__ = [

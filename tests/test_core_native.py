@@ -1519,3 +1519,463 @@ def test_review_regressions_context_sync_lock_vocab_and_strict_guards() -> None:
             step_input_mode="token",
         )
     tiny_slice_stage.close()
+
+
+# ---------------------------------------------------------------------------
+# 7. 四大离散深度家族运行时自动探测与透传 load_native_core()（含 Q8_0 与 None 回退）
+# ---------------------------------------------------------------------------
+
+
+def test_qwen3_predictor_and_runtime_native_core_q8_0_and_fallback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """验证 Qwen3 自动探测 load_native_core()：保留原始 Q8_0 拆头、绑定 llama 并透传 Stage/Sampler，缺失时无损回退。"""
+    import json
+    from streamvox.assets.safetensors_io import save_safetensors
+    from streamvox.backends.device import PrecisionPolicy, build_execution_plan
+    from streamvox.backends.llama.runtime import LlamaContextConfig
+    from streamvox.families.base import RuntimeRequest
+    from streamvox.families.qwen3 import (
+        QWEN3_CLONE_06B_SPEC,
+        Qwen3Assets,
+        Qwen3CodePredictor,
+        Qwen3TTSClone06BFamily,
+        build_predictor_sampling_params,
+        discover_predictor_split_heads,
+    )
+    from tests.test_family_qwen3 import (
+        _FakeAdapterPool,
+        _FakeVocoderRunner,
+        _StubTokenizer,
+        _create_fake_qwen3_core_dir,
+    )
+
+    hidden_dim = 32
+    head_vocab = 16
+    core_dir = _create_fake_qwen3_core_dir(tmp_path / "src_core", hidden_dim=hidden_dim)
+    assets = Qwen3Assets(core_dir)
+
+    rng = np.random.default_rng(77)
+    raw_q8_heads: dict[str, np.ndarray] = {}
+    for idx in range(15):
+        w = rng.standard_normal((head_vocab, hidden_dim)).astype(np.float32) * 0.25
+        blob, _ref = _quantize_f32_to_q8_0(w)
+        row_bytes = (hidden_dim // GGML_Q8_0_BLOCK_SIZE) * GGML_Q8_0_BLOCK_BYTES
+        raw_q8_heads[f"head_{idx}"] = np.frombuffer(blob, dtype=np.uint8).reshape(head_vocab, row_bytes).copy()
+
+    pred_gguf = core_dir / "qwen3_tts_predictor.q8_0.gguf"
+    slim_gguf = core_dir / "qwen3_tts_predictor.q8_0_split_heads.gguf"
+    slim_st = core_dir / "qwen3_tts_predictor.q8_0_split_heads.safetensors"
+    slim_gguf.write_bytes(b"slim-pred")
+    save_safetensors(
+        slim_st,
+        raw_q8_heads,
+        metadata={
+            "head_count": "15",
+            "head_size": str(head_vocab),
+            "n_embd": str(hidden_dim),
+            "external_dtype": "raw",
+            "output_ggml_type": "Q8_0",
+        },
+    )
+
+    # 1. preserve_raw_q8_0=True 保留原始 Q8_0 字节不反量化；False 维持原有 FP32 路径。
+    split_q8 = discover_predictor_split_heads(pred_gguf, preserve_raw_q8_0=True)
+    assert split_q8 is not None
+    assert split_q8.q8_0_head_weights is not None and len(split_q8.q8_0_head_weights) == 15
+    assert split_q8.head_weights == ()
+    assert split_q8.hidden_dim == hidden_dim and split_q8.head_vocab_size == head_vocab
+
+    split_f32 = discover_predictor_split_heads(pred_gguf, preserve_raw_q8_0=False)
+    assert split_f32 is not None
+    assert split_f32.q8_0_head_weights is None and len(split_f32.head_weights) == 15
+
+    # 2. Qwen3CodePredictor：命中 native_core 时自动 bind_llama(model.api) + from_q8_0 + 整帧单次 C 循环等价。
+    stub = FakeCoreCLib()
+    bridge = NativeCoreBridge(stub)
+
+    class _NativeAwareDepthModel(_FakeDepthModel):
+        def __init__(self) -> None:
+            super().__init__(vocab_size=1, hidden_size=hidden_dim)
+            self.n_embd = hidden_dim
+            self.n_embd_inp = hidden_dim
+            self.n_embd_out = hidden_dim
+            self.n_layer = 4
+            self.api = SimpleNamespace(llama=SimpleNamespace(_handle=0x4321))
+
+        def close(self) -> None:
+            pass
+
+    model_native = _NativeAwareDepthModel()
+    model_py = _NativeAwareDepthModel()
+    ctx_cfg = LlamaContextConfig(n_ctx=64, n_batch=2, n_ubatch=2, embeddings=True)
+
+    pred_native = Qwen3CodePredictor(
+        model=model_native,  # type: ignore[arg-type]
+        assets=assets,
+        context_config=ctx_cfg,
+        split_head_assets=split_q8,
+        native_core=bridge,
+    )
+    pred_py = Qwen3CodePredictor(
+        model=model_py,  # type: ignore[arg-type]
+        assets=assets,
+        context_config=ctx_cfg,
+        split_head_assets=split_f32,
+        native_core=None,
+    )
+    assert stub.bind_llama_calls == [0x4321]
+    assert pred_native.stage.uses_native_core is True
+    assert pred_native.stage.split_heads is not None and pred_native.stage.split_heads.is_q8_0 is True
+    assert pred_py.stage.uses_native_core is False
+    assert pred_py.stage.split_heads is not None and pred_py.stage.split_heads.is_q8_0 is False
+
+    master_hidden = rng.standard_normal((hidden_dim,)).astype(np.float32)
+    greedy = build_predictor_sampling_params(do_sample=False, temperature=0.0)
+    codes_n, sum_n = pred_native.predict_frame(
+        master_hidden,
+        code_0=3,
+        sampler=UnifiedSampler(seed=0, native_core=bridge),
+        sampling_params=greedy,
+    )
+    codes_p, sum_p = pred_py.predict_frame(
+        master_hidden,
+        code_0=3,
+        sampler=UnifiedSampler(seed=0, native_core=None),
+        sampling_params=greedy,
+    )
+    assert np.array_equal(codes_n, codes_p)
+    np.testing.assert_allclose(sum_n, sum_p, atol=1e-5)
+    assert len(stub.depth_frame_calls) == 1
+    assert stub.depth_frame_calls[0]["head_mode"] == SVX_HEAD_MODE_SPLIT_Q8_0
+    pred_native.close()
+    pred_py.close()
+
+    # 3. Qwen3Runtime 自动探测 load_native_core() 并透传至 Predictor/Stage/UnifiedSampler，缺失时安全回退 None。
+    bundle_root = tmp_path / "qwen_bundle"
+    ckpt = bundle_root / "ckpt"
+    core = ckpt / "clone_0.6B"
+    emb_dir = core / "embeddings"
+    emb_dir.mkdir(parents=True, exist_ok=True)
+    for npy_file in (core_dir / "embeddings").glob("*.npy"):
+        (emb_dir / npy_file.name).write_bytes(npy_file.read_bytes())
+    (ckpt / "tokenizer.json").write_text("{}", encoding="utf-8")
+    (ckpt / "qwen3_tts_decoder.fp16.onnx").write_bytes(b"onnx")
+    (core / "qwen3_tts_talker.q5_k.gguf").write_bytes(b"talker")
+    (core / "qwen3_tts_predictor.q8_0_split_heads.gguf").write_bytes(b"slim-pred")
+    (core / "qwen3_tts_predictor.q8_0_split_heads.safetensors").write_bytes(slim_st.read_bytes())
+    (bundle_root / "manifest.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 2,
+                "model": QWEN3_CLONE_06B_SPEC.model_name,
+                "assets": [
+                    {"path": "ckpt/tokenizer.json", "sha256": "0" * 64, "role": "runtime_required"},
+                    {"path": "ckpt/qwen3_tts_decoder.fp16.onnx", "sha256": "0" * 64, "role": "runtime_required"},
+                    {"path": "ckpt/clone_0.6B/qwen3_tts_talker.q5_k.gguf", "sha256": "0" * 64, "role": "runtime_required"},
+                    {"path": "ckpt/clone_0.6B/qwen3_tts_predictor.q8_0_split_heads.gguf", "sha256": "0" * 64, "role": "runtime_optional"},
+                    {"path": "ckpt/clone_0.6B/qwen3_tts_predictor.q8_0_split_heads.safetensors", "sha256": "0" * 64, "role": "runtime_optional"},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    monkeypatch.setattr("streamvox.families.qwen3.vocoder.OrtGraphRunner", lambda *a, **kw: _FakeVocoderRunner(backend="cpu"))
+    monkeypatch.setattr("streamvox.families.qwen3.runtime.Tokenizer.from_file", lambda _p: _StubTokenizer())
+    monkeypatch.setattr("streamvox.families.qwen3.runtime.LlamaModel", lambda *_a, **_kw: _NativeAwareDepthModel())
+    monkeypatch.setattr("streamvox.families.qwen3.runtime.GgufAdapterPool", lambda *_a, **_kw: _FakeAdapterPool())
+
+    family = Qwen3TTSClone06BFamily()
+    plan = build_execution_plan("cpu", families=("llama", "onnx"), precision=PrecisionPolicy.LOSSLESS)
+
+    stub_rt = FakeCoreCLib()
+    bridge_rt = NativeCoreBridge(stub_rt)
+    monkeypatch.setattr("streamvox.families.qwen3.runtime.load_native_core", lambda: bridge_rt)
+    rt_on = family.load_runtime(RuntimeRequest(model_dir=bundle_root, execution_plan=plan, verify_model_sha256=False))
+    try:
+        assert rt_on.native_core is bridge_rt
+        assert rt_on.predictor is not None
+        assert rt_on.predictor.stage.native_core is bridge_rt
+        assert rt_on.predictor.stage.split_heads is not None and rt_on.predictor.stage.split_heads.is_q8_0 is True
+        assert rt_on.runtime_info.metadata["native_core"] == "true"
+        assert stub_rt.bind_llama_calls == [0x4321]
+    finally:
+        rt_on.shutdown()
+
+    monkeypatch.setattr("streamvox.families.qwen3.runtime.load_native_core", lambda: None)
+    rt_off = family.load_runtime(RuntimeRequest(model_dir=bundle_root, execution_plan=plan, verify_model_sha256=False))
+    try:
+        assert rt_off.native_core is None
+        assert rt_off.predictor is not None
+        assert rt_off.predictor.stage.native_core is None
+        assert rt_off.predictor.stage.split_heads is not None and rt_off.predictor.stage.split_heads.is_q8_0 is False
+        assert rt_off.runtime_info.metadata["native_core"] == "false"
+    finally:
+        rt_off.shutdown()
+    assets.close()
+
+
+def test_breeze_runtime_auto_wire_native_core_q8_0_and_fallback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """验证 Breeze 运行时自动探测 load_native_core()：绑定 llama、保留 Q8_0 拆头并透传至 DepthStage 与 Sampler。"""
+    from streamvox.assets.safetensors_io import save_safetensors
+    from streamvox.backends.device import (
+        LlamaBackendResolution,
+        OnnxBackendResolution,
+        PrecisionPolicy,
+        build_execution_plan,
+    )
+    from streamvox.families.base import RuntimeRequest
+    from streamvox.families.breeze import BreezeTTS2GGUFFamily
+    from tests.test_family_breeze import (
+        _FakeAdapterPool as _BreezeFakePool,
+        _FakeLlamaModel as _BreezeFakeModel,
+        _FakeTextEncoder as _BreezeFakeText,
+        _FakeTokenizer as _BreezeFakeTok,
+        _FakeVocoder as _BreezeFakeVocoder,
+        _build_fake_breeze_bundle,
+    )
+
+    depth_hidden = 32
+    vocab_size = 10
+    breeze_bundle = _build_fake_breeze_bundle(
+        tmp_path / "breeze",
+        with_split_heads=True,
+        depth_hidden=depth_hidden,
+        vocab_size=vocab_size,
+    )
+    # 将拆头 Safetensors 替换为原始 Q8_0 块，验证命中 native_core 时保留 Q8_0、缺失时透明反量化。
+    rng = np.random.default_rng(101)
+    row_bytes = (depth_hidden // GGML_Q8_0_BLOCK_SIZE) * GGML_Q8_0_BLOCK_BYTES
+    q8_tensors: dict[str, np.ndarray] = {
+        "token_embd": np.frombuffer(
+            _quantize_f32_to_q8_0(rng.standard_normal((16 * vocab_size, depth_hidden)).astype(np.float32) * 0.1)[0],
+            dtype=np.uint8,
+        )
+        .reshape(16 * vocab_size, row_bytes)
+        .copy()
+    }
+    for idx in range(15):
+        blob, _ = _quantize_f32_to_q8_0(rng.standard_normal((vocab_size, depth_hidden)).astype(np.float32) * 0.2)
+        q8_tensors[f"head_{idx}"] = np.frombuffer(blob, dtype=np.uint8).reshape(vocab_size, row_bytes).copy()
+    save_safetensors(
+        breeze_bundle / "ckpt" / "depth_split_heads.safetensors",
+        q8_tensors,
+        metadata={
+            "external_dtype": "raw",
+            "n_embd": str(depth_hidden),
+            "head_count": "15",
+            "head_size": str(vocab_size),
+            "token_embd_ggml_type": "Q8_0",
+            "output_ggml_type": "Q8_0",
+        },
+    )
+
+    breeze_close_log: list[str] = []
+    monkeypatch.setattr(
+        "streamvox.families.breeze.runtime.select_llama_backend",
+        lambda **_: LlamaBackendResolution("cpu", None, (), "test"),
+    )
+    monkeypatch.setattr(
+        "streamvox.families.breeze.runtime.select_onnx_backend",
+        lambda **_: OnnxBackendResolution("cpu", None, "test"),
+    )
+    monkeypatch.setattr("streamvox.families.breeze.runtime.Tokenizer.from_file", staticmethod(lambda _p: _BreezeFakeTok()))
+    monkeypatch.setattr("streamvox.families.breeze.runtime.CpuTextEncoder", lambda *_a, **_kw: _BreezeFakeText(hidden_size=8))
+    monkeypatch.setattr("streamvox.families.breeze.runtime.BreezeStreamingVocoder", lambda *_a, **_kw: _BreezeFakeVocoder(breeze_close_log))
+
+    def _make_breeze_model(path: Path, *, backend: str, device_id: int = 0) -> _BreezeFakeModel:
+        model = _BreezeFakeModel(path, backend=backend, device_id=device_id, close_log=breeze_close_log)
+        if "backbone" not in model.path.name:
+            model.n_embd_inp = depth_hidden
+            model.n_embd_out = depth_hidden
+        model.api = SimpleNamespace(llama=SimpleNamespace(_handle=0xB001))  # type: ignore[attr-defined]
+        return model
+
+    monkeypatch.setattr("streamvox.families.breeze.runtime.LlamaModel", _make_breeze_model)
+    monkeypatch.setattr("streamvox.families.breeze.runtime.GgufAdapterPool", lambda m: _BreezeFakePool(m, breeze_close_log))
+
+    breeze_stub = FakeCoreCLib()
+    breeze_bridge = NativeCoreBridge(breeze_stub)
+    breeze_family = BreezeTTS2GGUFFamily()
+    plan = build_execution_plan("cpu", families=("llama", "onnx"), precision=PrecisionPolicy.LOSSLESS)
+
+    monkeypatch.setattr("streamvox.families.breeze.runtime.load_native_core", lambda: breeze_bridge)
+    breeze_rt_on = breeze_family.load_runtime(
+        RuntimeRequest(model_dir=breeze_bundle, execution_plan=plan, verify_model_sha256=False)
+    )
+    try:
+        assert breeze_rt_on.native_core is breeze_bridge
+        assert breeze_rt_on._depth_stage is not None and breeze_rt_on._depth_stage.native_core is breeze_bridge
+        assert breeze_rt_on._depth_stage.split_heads is not None
+        assert breeze_rt_on._depth_stage.split_heads.native_core is breeze_bridge
+        assert breeze_rt_on._depth_stage.split_heads.is_q8_0 is True
+        assert breeze_rt_on.runtime_info.metadata["native_core"] == "true"
+        assert breeze_stub.bind_llama_calls == [0xB001]
+        # 端到端合成校验：UnifiedSampler 与 Q8_0 拆头均走 native_core。
+        chunks = list(
+            breeze_family.synthesize(
+                breeze_rt_on,
+                text="测试原生加速",
+                voice=breeze_family.create_default_voice(breeze_rt_on),
+                max_new_tokens=2,
+                chunk_frames=1,
+                do_sample=False,
+            )
+        )
+        assert len(chunks) >= 1
+        assert len(breeze_stub.q8_0_calls) >= 15
+        assert len(breeze_stub.sample_calls) >= 16
+    finally:
+        breeze_rt_on.shutdown()
+
+    monkeypatch.setattr("streamvox.families.breeze.runtime.load_native_core", lambda: None)
+    breeze_rt_off = breeze_family.load_runtime(
+        RuntimeRequest(model_dir=breeze_bundle, execution_plan=plan, verify_model_sha256=False)
+    )
+    try:
+        assert breeze_rt_off.native_core is None
+        assert breeze_rt_off._depth_stage is not None and breeze_rt_off._depth_stage.native_core is None
+        assert breeze_rt_off._depth_stage.split_heads is not None
+        assert breeze_rt_off._depth_stage.split_heads.is_q8_0 is False
+        assert breeze_rt_off.runtime_info.metadata["native_core"] == "false"
+    finally:
+        breeze_rt_off.shutdown()
+
+
+def test_s2pro_runtime_auto_wire_native_core_and_fallback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """验证 S2-Pro 运行时自动探测并绑定 load_native_core() 至 Fast Stage 与 Sampler，缺失时安全回退 None。"""
+    from streamvox.backends.device import PrecisionPolicy, build_execution_plan
+    from streamvox.families.base import RuntimeRequest
+    from streamvox.families.s2_pro import S2Pro4BGGUFFamily
+    from tests.test_family_s2_pro import _create_fake_s2pro_bundle, _patch_s2pro_backends
+
+    s2_bundle, tok_meta = _create_fake_s2pro_bundle(tmp_path / "s2pro")
+    sem0 = tok_meta["semantic_begin_id"]
+    im_end = tok_meta["im_end_id"]
+    fakes_s2 = _patch_s2pro_backends(monkeypatch, tok_meta=tok_meta, slow_script=[sem0 + 1, im_end])
+    orig_s2_ctor = __import__("streamvox.families.s2_pro.runtime", fromlist=["LlamaModel"]).LlamaModel
+
+    def _s2_model_with_api(path: Path, **kw: object) -> object:
+        m = orig_s2_ctor(path, **kw)
+        m.api = SimpleNamespace(llama=SimpleNamespace(_handle=0x5201))
+        return m
+
+    monkeypatch.setattr("streamvox.families.s2_pro.runtime.LlamaModel", _s2_model_with_api)
+
+    s2_stub = FakeCoreCLib()
+    s2_bridge = NativeCoreBridge(s2_stub)
+    s2_family = S2Pro4BGGUFFamily()
+    plan = build_execution_plan("cpu", families=("llama", "onnx"), precision=PrecisionPolicy.LOSSLESS)
+
+    monkeypatch.setattr("streamvox.families.s2_pro.runtime.load_native_core", lambda: s2_bridge)
+    s2_rt_on = s2_family.load_runtime(RuntimeRequest(model_dir=s2_bundle, execution_plan=plan))
+    try:
+        assert s2_rt_on.native_core is s2_bridge
+        assert s2_rt_on.fast_stage is not None and s2_rt_on.fast_stage.native_core is s2_bridge
+        assert s2_rt_on.runtime_info.metadata["native_core"] == "true"
+        assert s2_stub.bind_llama_calls == [0x5201]
+        codes = s2_rt_on.generate_fast_codes(
+            sem0 + 2,
+            np.ones((16,), dtype=np.float32),
+            sampler=UnifiedSampler(seed=0, native_core=s2_bridge),
+            fast_params=SamplingParams(do_sample=False),
+        )
+        assert codes.shape == (10,) and int(codes[0]) == 2
+        assert len(s2_stub.sample_calls) >= 9
+    finally:
+        s2_rt_on.shutdown()
+
+    monkeypatch.setattr("streamvox.families.s2_pro.runtime.load_native_core", lambda: None)
+    s2_rt_off = s2_family.load_runtime(RuntimeRequest(model_dir=s2_bundle, execution_plan=plan))
+    try:
+        assert s2_rt_off.native_core is None
+        assert s2_rt_off.fast_stage is not None and s2_rt_off.fast_stage.native_core is None
+        assert s2_rt_off.runtime_info.metadata["native_core"] == "false"
+        assert fakes_s2["fast_model"] is not None
+    finally:
+        s2_rt_off.shutdown()
+
+
+def test_moss_gguf_runner_auto_wire_native_core_and_fallback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """验证 MOSS-TTS-Nano GGUF 执行器自动探测并透传 load_native_core() 至 Local Stage/拆头/Sampler，缺失时回退 None。"""
+    from streamvox.backends.device import ExecutionTarget, LlamaBackendResolution, PrecisionPolicy
+    from streamvox.families.moss_tts_nano import (
+        MossGgufRunner,
+        MossTTSNanoConfig,
+        resolve_moss_cpu_thread_partition,
+    )
+    from tests.test_family_moss import (
+        FakeLlamaModel as _MossFakeModel,
+        _make_fake_bundle as _make_moss_bundle,
+        _make_fake_gguf_assets as _make_moss_gguf_assets,
+    )
+
+    moss_bundle = _make_moss_bundle(tmp_path / "moss", n_vq=4, vocab_size=32, hidden=8)
+    moss_assets = _make_moss_gguf_assets(tmp_path / "moss", n_vq=4, vocab_size=32, hidden=8)
+    moss_stub = FakeCoreCLib()
+    moss_bridge = NativeCoreBridge(moss_stub)
+
+    g_model_on = _MossFakeModel(hidden_size=8)
+    l_model_on = _MossFakeModel(hidden_size=8)
+    l_model_on.api.llama = SimpleNamespace(_handle=0xA055)  # type: ignore[attr-defined]
+    monkeypatch.setattr("streamvox.families.moss_tts_nano.gguf_runner.load_native_core", lambda: moss_bridge)
+    runner_on = MossGgufRunner(
+        model_name="moss-tts-nano-onnx",
+        bundle=moss_bundle,
+        gguf_assets=moss_assets,
+        config=MossTTSNanoConfig(),
+        llama_target=ExecutionTarget(family="llama", mode="cpu"),
+        precision=PrecisionPolicy.LOSSLESS,
+        thread_partition=resolve_moss_cpu_thread_partition(is_llm_gpu=False, is_codec_gpu=False),
+        global_model=g_model_on,
+        local_model=l_model_on,
+        llama_resolution=LlamaBackendResolution("cpu", None, (), "test"),
+    )
+    try:
+        assert runner_on.native_core is moss_bridge
+        assert runner_on._local_stage is not None and runner_on._local_stage.native_core is moss_bridge
+        assert runner_on._local_stage.split_heads is not None and runner_on._local_stage.split_heads.native_core is moss_bridge
+        assert runner_on._sampler.native_core is moss_bridge
+        assert moss_stub.bind_llama_calls == [0xA055]
+        frame = runner_on._sample_local_frame(
+            np.ones((1, 8), dtype=np.float32),
+            text_params=SamplingParams(do_sample=False),
+            audio_params=SamplingParams(do_sample=False),
+            seen_sets=[set() for _ in range(4)],
+        )
+        assert frame is not None and frame.shape == (4,)
+        assert len(moss_stub.linear_calls) == 4
+        assert len(moss_stub.sample_calls) == 5
+    finally:
+        runner_on.close()
+
+    monkeypatch.setattr("streamvox.families.moss_tts_nano.gguf_runner.load_native_core", lambda: None)
+    runner_off = MossGgufRunner(
+        model_name="moss-tts-nano-onnx",
+        bundle=moss_bundle,
+        gguf_assets=moss_assets,
+        config=MossTTSNanoConfig(),
+        llama_target=ExecutionTarget(family="llama", mode="cpu"),
+        precision=PrecisionPolicy.LOSSLESS,
+        thread_partition=resolve_moss_cpu_thread_partition(is_llm_gpu=False, is_codec_gpu=False),
+        global_model=_MossFakeModel(hidden_size=8),
+        local_model=_MossFakeModel(hidden_size=8),
+        llama_resolution=LlamaBackendResolution("cpu", None, (), "test"),
+    )
+    try:
+        assert runner_off.native_core is None
+        assert runner_off._local_stage is not None and runner_off._local_stage.native_core is None
+        assert runner_off._sampler.native_core is None
+    finally:
+        runner_off.close()

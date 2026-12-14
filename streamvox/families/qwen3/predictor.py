@@ -6,6 +6,7 @@ from typing import Sequence
 
 import numpy as np
 
+from ...backends.core_native import NativeCoreBridge, bind_native_core_for_model
 from ...backends.llama.lora import GgufAdapterPool
 from ...backends.llama.runtime import LlamaContextConfig, LlamaModel
 from ...stages.base import MountedAdapter
@@ -59,6 +60,7 @@ class Qwen3CodePredictor:
         adapter_pool: 可选 GGUF LoRA 句柄池。
         split_head_assets: 探测到的离线拆头权重；为空时走 2,048 切片回退路径。
         gpu_ops: 可选共享 ``GpuLinearOps`` 执行器。
+        native_core: 可选 ``streamvox_core`` 原生加速桥接器；命中时优先保留原始 Q8_0 拆头并走整帧紧循环。
     """
 
     def __init__(
@@ -70,18 +72,18 @@ class Qwen3CodePredictor:
         adapter_pool: GgufAdapterPool | None = None,
         split_head_assets: PredictorSplitHeadAssets | None = None,
         gpu_ops: GpuLinearOps | None = None,
+        native_core: NativeCoreBridge | None = None,
     ) -> None:
         self.assets = assets
         self._num_codebooks = assets.num_codebooks
+        bound_core = bind_native_core_for_model(native_core, model)
+        self.native_core: NativeCoreBridge | None = bound_core
+
         use_split_heads = split_head_assets is not None
-        projector = (
-            SplitHeadProjector(
-                split_head_assets.head_weights,
-                gpu_ops=gpu_ops,
-                op_prefix="qwen3_pred_head",
-            )
-            if split_head_assets is not None
-            else None
+        projector = self._build_split_head_projector(
+            split_head_assets,
+            gpu_ops=gpu_ops,
+            native_core=bound_core,
         )
         loop_spec = DepthLoopSpec(
             num_codebooks=self._num_codebooks,
@@ -97,13 +99,51 @@ class Qwen3CodePredictor:
             loop_spec=loop_spec,
             adapter_pool=adapter_pool,
             split_heads=projector,
+            native_core=bound_core,
         )
         self.using_split_heads: bool = use_split_heads
+
+        # 仅在启用原生整帧循环时构建连续 15 路 Predictor 查表矩阵，未启用时保持零额外内存占用。
+        self._native_embed_tables: np.ndarray | None = (
+            np.ascontiguousarray(np.stack(assets.emb_tables_1024[1 : self._num_codebooks], axis=0), dtype=np.float32)
+            if bound_core is not None and self._num_codebooks > 1
+            else None
+        )
 
         # 预分配单帧复用缓冲，避免高频 AR 热循环中每帧重复分配小数组。
         self._prefill_buf = np.empty((1, 2, assets.predictor_dim), dtype=np.float32)
         self._summed_buf = np.empty((assets.hidden_dim,), dtype=np.float32)
         self._codes_buf = np.empty((self._num_codebooks,), dtype=np.int64)
+
+    @staticmethod
+    def _build_split_head_projector(
+        split_head_assets: PredictorSplitHeadAssets | None,
+        *,
+        gpu_ops: GpuLinearOps | None,
+        native_core: NativeCoreBridge | None,
+    ) -> SplitHeadProjector | None:
+        """按是否命中 ``streamvox_core`` 与原始 Q8_0 拆头选择最优投影器。"""
+        if split_head_assets is None:
+            return None
+        # 启用原生核心时禁用 gpu_ops 托管，以保留原始 Q8_0 字节并允许整帧 C 紧循环连续打包。
+        projector_gpu_ops = None if native_core is not None else gpu_ops
+        if split_head_assets.q8_0_head_weights is not None:
+            if split_head_assets.hidden_dim is None or split_head_assets.head_vocab_size is None:
+                raise ValueError("Q8_0 拆头资产缺少 hidden_dim 或 head_vocab_size 元数据。")
+            return SplitHeadProjector.from_q8_0(
+                split_head_assets.q8_0_head_weights,
+                hidden_dim=split_head_assets.hidden_dim,
+                head_vocab_size=split_head_assets.head_vocab_size,
+                gpu_ops=projector_gpu_ops,
+                op_prefix="qwen3_pred_head",
+                native_core=native_core,
+            )
+        return SplitHeadProjector(
+            split_head_assets.head_weights,
+            gpu_ops=projector_gpu_ops,
+            op_prefix="qwen3_pred_head",
+            native_core=native_core,
+        )
 
     @property
     def adapter_fingerprint(self) -> str:
@@ -150,6 +190,30 @@ class Qwen3CodePredictor:
 
         self._codes_buf[0] = c0
         np.copyto(self._summed_buf, self.assets.get_codec_embedding(0, c0))
+        if self._num_codebooks <= 1:
+            return self._codes_buf.copy(), self._summed_buf
+
+        # 命中可选 streamvox_core 时走单次整帧原生紧循环；0.6B 原地完成嵌入累加，1.7B 仅回收主干 2048 维累加。
+        if self.stage.uses_native_core and self._native_embed_tables is not None:
+            can_native_accum = not self.assets.has_projection
+            sub_codes, accum, _steps = self.stage.decode_frame(
+                self._prefill_buf,
+                n_steps=self._num_codebooks - 1,
+                sampler=sampler,
+                sampling_params=sampling_params,
+                seq_ids=(0,),
+                step_input_mode="embed",
+                embed_tables=self._native_embed_tables,
+                base_accum_embed=self._summed_buf if can_native_accum else None,
+                accumulate_embed=can_native_accum,
+            )
+            self._codes_buf[1:] = sub_codes
+            if accum is not None:
+                np.copyto(self._summed_buf, accum)
+            else:
+                for idx in range(self._num_codebooks - 1):
+                    self._summed_buf += self.assets.get_codec_embedding(idx + 1, int(sub_codes[idx]))
+            return self._codes_buf.copy(), self._summed_buf
 
         self.stage.reset_frame()
         logits, _hidden = self.stage.prefill_frame(

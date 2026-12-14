@@ -9,6 +9,7 @@ from .core_native import (
     SvxDepthFrameConfig,
     SvxDepthFrameIO,
     SvxSamplerConfig,
+    bind_native_core_for_model,
     is_native_core_available,
 )
 from .cuda import (
@@ -139,6 +140,7 @@ __all__ = [
     "SvxDepthFrameIO",
     "SvxSamplerConfig",
     "ThreadPlan",
+    "bind_native_core_for_model",
     "build_execution_plan",
     "default_llama_bin_root",
     "detect_cpu_topology",

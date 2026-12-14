@@ -10,6 +10,7 @@ from typing import Any, Iterator, Sequence
 import numpy as np
 
 from ...assets.safetensors_io import load_safetensors
+from ...backends.core_native import NativeCoreBridge, bind_native_core_for_model, load_native_core
 from ...backends.device import (
     ExecutionTarget,
     LlamaBackendResolution,
@@ -108,6 +109,7 @@ class MossGgufRunner:
         self._audio_pad_token_id = int(tts_cfg["audio_pad_token_id"])
         self._audio_assistant_slot_token_id = int(tts_cfg["audio_assistant_slot_token_id"])
         self._audio_end_token_id = int(tts_cfg["audio_end_token_id"])
+        self._native_core: NativeCoreBridge | None = None
         self._sampler = UnifiedSampler(seed=1234)
         self._closed = False
 
@@ -164,6 +166,10 @@ class MossGgufRunner:
             self._global_adapter_pool = GgufAdapterPool(self._global_model)
             self._local_adapter_pool = GgufAdapterPool(self._local_model)
 
+            # 自动探测并幂等绑定可选 streamvox_core；缺失时为 None，零开销回退现有纯 Python/cuBLAS 路径。
+            self._native_core = bind_native_core_for_model(load_native_core(), self._local_model)
+            self._sampler = UnifiedSampler(seed=1234, native_core=self._native_core)
+
             kv_type = GGML_TYPE_F32 if precision == PrecisionPolicy.STRICT_FP32 else GGML_TYPE_F16
             use_flash_attn = precision != PrecisionPolicy.STRICT_FP32
             resolved_n_ctx = max(512, int(n_ctx if n_ctx is not None else config.default_n_ctx))
@@ -218,6 +224,7 @@ class MossGgufRunner:
                 ),
                 adapter_pool=self._local_adapter_pool,
                 split_heads=split_heads,
+                native_core=self._native_core,
             )
             self._pos0_arr = np.asarray([0], dtype=np.int32)
             self._seq0_arr = np.asarray([0], dtype=np.int32)
@@ -240,6 +247,11 @@ class MossGgufRunner:
     def active_adapter_ids(self) -> tuple[str, ...]:
         """返回当前已挂载的 LoRA 适配器标识元组。"""
         return tuple(mount.adapter_id for mount in self._active_mounts)
+
+    @property
+    def native_core(self) -> NativeCoreBridge | None:
+        """返回可选探测并绑定的 ``NativeCoreBridge``，未启用时返回 None。"""
+        return self._native_core
 
     def _load_external_embeddings_and_heads(self, safetensors_path: Path) -> SplitHeadProjector:
         """零拷贝映射外置嵌入表与 17 路输出头，并将控制位头裁剪为 2 行精确投影。"""
@@ -278,7 +290,12 @@ class MossGgufRunner:
             np.ascontiguousarray(tensors[f"audio_lm_heads.{q}"], dtype=np.float32)
             for q in range(self._n_vq)
         ]
-        return SplitHeadProjector(audio_heads, gpu_ops=self._gpu_ops, op_prefix="moss_audio_head")
+        return SplitHeadProjector(
+            audio_heads,
+            gpu_ops=None if self._native_core is not None else self._gpu_ops,
+            op_prefix="moss_audio_head",
+            native_core=self._native_core,
+        )
 
     def _embed_rows(self, rows: np.ndarray) -> np.ndarray:
         """将 ``[L, n_vq + 1]`` 整型行矩阵合成为 ``[L, hidden]`` 连续 ``float32`` 嵌入。"""
@@ -604,6 +621,7 @@ class MossGgufRunner:
         self._text_embedding = None
         self._audio_embeddings = ()
         self._assistant_slot_emb = None
+        self._native_core = None
         self._active_mounts = ()
         self._known_keys["global_lm"].clear()
         self._known_keys["local_lm"].clear()

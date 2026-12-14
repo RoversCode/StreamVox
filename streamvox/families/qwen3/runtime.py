@@ -16,6 +16,7 @@ from tokenizers import Tokenizer
 from ...assets.model_bundle import BundleValidationResult, validate_local_bundle
 from ...assets.safetensors_io import load_safetensors
 from ...assets.voice_bundle import VoiceProfile
+from ...backends.core_native import NativeCoreBridge, bind_native_core_for_model, load_native_core
 from ...backends.cuda import CudaStream
 from ...backends.device import (
     BackendStatus,
@@ -210,6 +211,7 @@ class Qwen3Runtime:
         self._loaded_predictor_keys: set[AdapterKey] = set()
 
         self.gpu_ops: GpuLinearOps | None = None
+        self.native_core: NativeCoreBridge | None = None
         self.tokenizer: Tokenizer | None = None
         self.assets: Qwen3Assets | None = None
         self.prompt_builder: Qwen3PromptBuilder | None = None
@@ -299,8 +301,15 @@ class Qwen3Runtime:
         if not talker_path.is_file():
             raise FileNotFoundError(f"缺失 Qwen3 Talker GGUF：{talker_path}")
 
+        # 自动探测可选 Phase 2 纯 C-ABI 原生核心；缺失时为 None，零开销回退现有 Python/cuBLAS 路径。
+        self.native_core = load_native_core()
+
         # 先探测 *_split_heads 精简变体，兼容移除原版 30,720 词表 GGUF 的 ModelBundle v2 目录。
-        split_head_assets = discover_predictor_split_heads(predictor_path, variants=validation.variants)
+        split_head_assets = discover_predictor_split_heads(
+            predictor_path,
+            variants=validation.variants,
+            preserve_raw_q8_0=self.native_core is not None,
+        )
         if split_head_assets is None and not predictor_path.is_file():
             raise FileNotFoundError(f"缺失 Qwen3 Predictor GGUF：{predictor_path}")
         effective_predictor_path = split_head_assets.slim_gguf_path if split_head_assets is not None else predictor_path
@@ -317,6 +326,7 @@ class Qwen3Runtime:
             device_id=llama_dev_id,
             n_gpu_layers=self.config.predictor_n_gpu_layers,
         )
+        self.native_core = bind_native_core_for_model(self.native_core, self.predictor_model)
 
         pool_bytes = self.config.adapter_pool_mb * 1024 * 1024
         self.talker_adapter_pool = GgufAdapterPool(self.talker_model, max_bytes=pool_bytes)
@@ -365,6 +375,7 @@ class Qwen3Runtime:
             adapter_pool=self.predictor_adapter_pool,
             split_head_assets=split_head_assets,
             gpu_ops=self.gpu_ops,
+            native_core=self.native_core,
         )
 
         raw_decoder_path = ckpt_dir / paths.decoder_filename
@@ -433,6 +444,7 @@ class Qwen3Runtime:
                 "n_ctx": str(self.config.n_ctx),
                 "chunk_size": str(self.config.chunk_size),
                 "predictor_mode": "split_heads" if self.predictor.using_split_heads else "slice_2048",
+                "native_core": str(self.native_core is not None).lower(),
                 "fast_verified": str(validation.fast_verified).lower(),
             },
         )
@@ -497,7 +509,7 @@ class Qwen3Runtime:
                 try:
                     _logits, master_hidden, _hit = self.talker.prefill(prompt_data, seq_id=0)
                     code_0 = int(prompt_codes[0, 0]) if prompt_codes.size > 0 else 0
-                    warmup_sampler = UnifiedSampler(seed=0)
+                    warmup_sampler = UnifiedSampler(seed=0, native_core=getattr(self, "native_core", None))
                     self.predictor.predict_frame(
                         master_hidden,
                         code_0,
@@ -894,8 +906,9 @@ class Qwen3Runtime:
         max_steps = max_ctx_steps if raw_max_steps is None else int(raw_max_steps)
         max_steps = max(0, min(max_steps, max_ctx_steps))
 
-        talker_sampler = UnifiedSampler(seed=None if seed is None else int(seed))
-        predictor_sampler = UnifiedSampler(seed=None if sub_seed is None else int(sub_seed))
+        native_core = getattr(self, "native_core", None)
+        talker_sampler = UnifiedSampler(seed=None if seed is None else int(seed), native_core=native_core)
+        predictor_sampler = UnifiedSampler(seed=None if sub_seed is None else int(sub_seed), native_core=native_core)
         penalty_window = TalkerPenaltyWindow(penalty_last_n)
 
         t_prefill0 = time.perf_counter()
@@ -978,6 +991,7 @@ class Qwen3Runtime:
         self.codec_encoder = None
         self.speaker_encoder = None
         self.gpu_ops = None
+        self.native_core = None
         self._cuda_stream = None
         self.prompt_builder = None
         self.assets = None

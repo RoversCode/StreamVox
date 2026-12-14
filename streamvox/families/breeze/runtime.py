@@ -18,6 +18,13 @@ from tokenizers import Tokenizer
 from ...assets.model_bundle import BundleValidationResult, ModelBundleError, validate_local_bundle
 from ...assets.safetensors_io import load_safetensors
 from ...assets.voice_bundle import VoiceProfile
+from ...backends.core_native import (
+    GGML_Q8_0_BLOCK_BYTES,
+    GGML_Q8_0_BLOCK_SIZE,
+    NativeCoreBridge,
+    bind_native_core_for_model,
+    load_native_core,
+)
 from ...backends.device import (
     BackendStatus,
     ExecutionPlan,
@@ -300,6 +307,7 @@ class BreezeRuntime:
         self._audio_embedding_fallback: OrtGraphRunner | None = None
         self._depth_conditioner_fallback: OrtGraphRunner | None = None
         self._linear_ops: GpuLinearOps | None = None
+        self._native_core: NativeCoreBridge | None = None
         self._audio_embed_table: np.memmap | None = None
         self._depth_token_embd: np.ndarray | None = None
         self._tokenizer: Tokenizer | None = None
@@ -396,6 +404,7 @@ class BreezeRuntime:
                 "text_encoder_bf16": str(bool(self._text_encoder and self._text_encoder.uses_bf16)).lower(),
                 "audio_encoder_backend": self.audio_encoder_backend,
                 "depth_split_heads": str(self._split_heads_enabled).lower(),
+                "native_core": str(self._native_core is not None).lower(),
                 "backbone_n_ubatch": str(self.precision_config.backbone_n_ubatch),
                 "flash_attn": str(self.precision_config.flash_attn).lower(),
                 "kv_precision": "float32" if self.precision_config.kv_type == 0 else "float16",
@@ -663,6 +672,8 @@ class BreezeRuntime:
             backend=self.gguf_backend,
             device_id=self.llama_device_id,
         )
+        # 自动探测并幂等绑定可选 streamvox_core；缺失或失败时为 None，零开销回退纯 Python/cuBLAS。
+        self._native_core = bind_native_core_for_model(load_native_core(), self._backbone_model)
         self._backbone_adapter_pool = GgufAdapterPool(self._backbone_model)
         # llama.cpp 的 n_ctx 为全部 n_seq_max 序列共享总槽位数，CFG batch=2 须按 2 倍分配。
         backbone_cfg = LlamaContextConfig(
@@ -699,6 +710,7 @@ class BreezeRuntime:
             backend=self.gguf_backend,
             device_id=self.llama_device_id,
         )
+        self._native_core = bind_native_core_for_model(self._native_core, self._depth_model)
         self._depth_adapter_pool = GgufAdapterPool(self._depth_model)
 
         depth_total_ctx = self.num_codebooks * 2
@@ -729,7 +741,13 @@ class BreezeRuntime:
             loop_spec=loop_spec,
             adapter_pool=self._depth_adapter_pool,
             split_heads=split_projector,
+            native_core=self._native_core,
         )
+
+    @property
+    def native_core(self) -> NativeCoreBridge | None:
+        """返回可选探测并绑定的 ``NativeCoreBridge``，未启用时返回 None。"""
+        return getattr(self, "_native_core", None)
 
     def _try_load_depth_split_heads(
         self,
@@ -756,6 +774,35 @@ class BreezeRuntime:
             ggml_type=emb_ggml_type,
             n_embd=n_embd,
         )
+
+        # 命中 streamvox_core 且拆头为原始 Q8_0 块时保留原块字节，零 FP32 展开直通原生 GEMV。
+        use_raw_q8_0 = (
+            self._native_core is not None
+            and ext_dtype.strip().lower() == "raw"
+            and out_ggml_type.strip().upper() == "Q8_0"
+            and n_embd % GGML_Q8_0_BLOCK_SIZE == 0
+        )
+        if use_raw_q8_0:
+            expected_bytes = head_size * (n_embd // GGML_Q8_0_BLOCK_SIZE) * GGML_Q8_0_BLOCK_BYTES
+            raw_heads: list[np.ndarray] = []
+            for idx in range(head_count):
+                key = f"head_{idx}"
+                if key not in tensors:
+                    return None
+                raw = np.ascontiguousarray(tensors[key], dtype=np.uint8)
+                if raw.nbytes != expected_bytes:
+                    return None
+                raw_heads.append(raw)
+            projector = SplitHeadProjector.from_q8_0(
+                raw_heads,
+                hidden_dim=n_embd,
+                head_vocab_size=head_size,
+                gpu_ops=None,
+                op_prefix="breeze_depth_head",
+                native_core=self._native_core,
+            )
+            return gguf_path, token_embd, projector
+
         heads: list[np.ndarray] = []
         for idx in range(head_count):
             key = f"head_{idx}"
@@ -769,7 +816,12 @@ class BreezeRuntime:
                     n_embd=n_embd,
                 )
             )
-        projector = SplitHeadProjector(heads, gpu_ops=self._linear_ops, op_prefix="breeze_depth_head")
+        projector = SplitHeadProjector(
+            heads,
+            gpu_ops=None if self._native_core is not None else self._linear_ops,
+            op_prefix="breeze_depth_head",
+            native_core=self._native_core,
+        )
         return gguf_path, token_embd, projector
 
     def _build_backend_status(self) -> BackendStatus:
@@ -1121,7 +1173,7 @@ class BreezeRuntime:
                         m.adapter_id for m in effective_mounts if round(m.scale, 4) != 0.0
                     )
 
-                sampler = UnifiedSampler(seed=seed)
+                sampler = UnifiedSampler(seed=seed, native_core=getattr(self, "_native_core", None))
                 backbone_params = SamplingParams(
                     do_sample=do_sample,
                     temperature=temperature,
@@ -1290,10 +1342,36 @@ class BreezeRuntime:
         sampler: UnifiedSampler,
         depth_params: SamplingParams,
     ) -> np.ndarray:
-        """在单帧内补齐其余 15 个声学码本，自动走拆头嵌入路径或联合词表切片路径。"""
+        """在单帧内补齐其余 15 个声学码本，自动走原生整帧循环、拆头嵌入路径或联合词表切片路径。"""
         assert self._depth_stage is not None
         batch_size = len(seq_ids)
         condition = self._project_depth_condition(backbone_hidden)
+
+        # 命中 streamvox_core 且已拆头（非 STRICT_FP32 档）时，合并 [condition, first_code_emb] 走单次 C 紧循环。
+        if (
+            self._depth_stage.uses_native_core
+            and self._depth_token_embd is not None
+            and self.precision != PrecisionPolicy.STRICT_FP32
+        ):
+            prefill = np.empty((batch_size, 2, self.depth_hidden_size), dtype=np.float32)
+            prefill[:, 0, :] = condition
+            prefill[:, 1, :] = self._depth_token_embd[int(first_code)]
+            embed_slice = self._depth_token_embd[self.vocab_size : (self.num_codebooks - 1) * self.vocab_size]
+            sub_codes, _accum, _steps = self._depth_stage.decode_frame(
+                prefill,
+                n_steps=self.num_codebooks - 1,
+                sampler=sampler,
+                sampling_params=depth_params,
+                seq_ids=seq_ids,
+                step_input_mode="embed",
+                embed_tables=embed_slice,
+                embed_stride_elems=self.vocab_size * self.depth_hidden_size,
+            )
+            frame = np.empty((self.num_codebooks,), dtype=np.int64)
+            frame[0] = int(first_code)
+            frame[1:] = sub_codes
+            return frame
+
         self._depth_stage.reset_frame()
         self._depth_stage.prefill_frame(condition[:, None, :], seq_ids=seq_ids, extract_output=False)
 
@@ -1503,6 +1581,7 @@ class BreezeRuntime:
                     mmap_obj.close()
                 self._audio_embed_table = None
             self._depth_token_embd = None
+            self._native_core = None
             self._tokenizer = None
         finally:
             self._lock.release()

@@ -91,3 +91,33 @@ def test_preparation_preserves_unknown_user_files(tmp_path, monkeypatch):
     with pytest.raises(ValueError, match="未知文件"):
         native_assets.prepare_native_assets(tmp_path, destination)
     assert personal.read_text(encoding="utf-8") == "keep"
+
+
+def test_preparation_and_validation_allow_optional_streamvox_core_coexistence(tmp_path, monkeypatch):
+    """目标目录已放置可选 streamvox_core 库与独立清单时应放行校验并原样保留，同时继续拦断其他未知文件。"""
+    archives, openmp = make_archives(tmp_path, monkeypatch)
+    fixtures = iter([*archives, openmp])
+    monkeypatch.setattr(native_assets, "download_archive", lambda *_: next(fixtures))
+
+    destination = tmp_path / "bin_with_core"
+    destination.mkdir()
+    core_dll = destination / "streamvox_core.dll"
+    core_so = destination / "libstreamvox_core.so"
+    core_manifest = destination / "streamvox-core-manifest.json"
+    core_dll.write_bytes(b"optional-core-win")
+    core_so.write_bytes(b"optional-core-linux")
+    core_manifest.write_text('{"abi_version": 1}\n', encoding="utf-8")
+
+    prepared = native_assets.prepare_native_assets(tmp_path, destination)
+    assert prepared == destination
+    native_assets.validate_native_directory(destination)
+    # 确认可选核心资产未被覆盖或删除，且绝未混入必选 NATIVE_DLL_SHA256。
+    assert core_dll.read_bytes() == b"optional-core-win"
+    assert core_so.read_bytes() == b"optional-core-linux"
+    assert core_manifest.read_text(encoding="utf-8") == '{"abi_version": 1}\n'
+    assert "streamvox_core.dll" not in native_assets.NATIVE_DLL_SHA256
+
+    # 额外塞入非批准文件仍必须被严格拦截。
+    (destination / "stray.dll").write_bytes(b"stray")
+    with pytest.raises(ValueError, match="精确包含"):
+        native_assets.validate_native_directory(destination)

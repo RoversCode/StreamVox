@@ -561,6 +561,13 @@ def test_split_gguf_heads_q8_raw_block_alignment_and_all_targets(tmp_path: Path)
     assert Path(breeze_res["meta_path"]).name == "depth_split_heads.json"
     assert breeze_res["verification"]["passed"] is True
     assert breeze_res["verification"]["cos_similarity"] > 0.9999
+    # 落盘 *_split_heads.json 中的源/产物路径必须仅为相对文件名，杜绝写入本机绝对路径。
+    breeze_disk_meta = json.loads(Path(breeze_res["meta_path"]).read_text(encoding="utf-8"))
+    assert breeze_disk_meta["source_gguf"] == "depth.gguf"
+    assert breeze_disk_meta["slim_gguf"] == "depth_split_heads.gguf"
+    assert breeze_disk_meta["external_safetensors"] == "depth_split_heads.safetensors"
+    assert breeze_disk_meta["meta_path"] == "depth_split_heads.json"
+    assert str(tmp_path) not in Path(breeze_res["meta_path"]).read_text(encoding="utf-8")
 
     # 校验原始 Q8_0 字节逐位等价。
     orig_r = gguf.GGUFReader(str(breeze_src))
@@ -590,6 +597,12 @@ def test_split_gguf_heads_q8_raw_block_alignment_and_all_targets(tmp_path: Path)
     assert Path(qwen_res["slim_gguf"]).name == "qwen3_predictor_split_heads.gguf"
     assert Path(qwen_res["external_safetensors"]).name == "qwen3_predictor_split_heads.safetensors"
     assert Path(qwen_res["meta_path"]).name == "qwen3_predictor_split_heads.json"
+    qwen_disk_meta = json.loads(Path(qwen_res["meta_path"]).read_text(encoding="utf-8"))
+    assert qwen_disk_meta["source_gguf"] == "qwen3_predictor.gguf"
+    assert qwen_disk_meta["slim_gguf"] == "qwen3_predictor_split_heads.gguf"
+    assert qwen_disk_meta["external_safetensors"] == "qwen3_predictor_split_heads.safetensors"
+    assert qwen_disk_meta["meta_path"] == "qwen3_predictor_split_heads.json"
+    assert str(tmp_path) not in Path(qwen_res["meta_path"]).read_text(encoding="utf-8")
     slim_r = gguf.GGUFReader(qwen_res["slim_gguf"])
     assert "tokenizer.ggml.tokens" not in slim_r.fields
     assert int(slim_r.fields["qwen3.vocab_size"].contents()) == 1
@@ -614,6 +627,12 @@ def test_split_gguf_heads_q8_raw_block_alignment_and_all_targets(tmp_path: Path)
     assert Path(slow_res["subset_head_map"]).name == "slow_hf_q8_0_subset_head_map.json"
     assert slow_res["verification"]["passed"] is True
     assert slow_res["verification"]["cos_similarity"] > 0.99999
+    slow_disk_map = json.loads(Path(slow_res["subset_head_map"]).read_text(encoding="utf-8"))
+    assert slow_disk_map["source_gguf"] == "slow_hf_q8_0.gguf"
+    assert slow_disk_map["slim_gguf"] == "slow_hf_q8_0_subset_head.gguf"
+    assert slow_disk_map["external_safetensors"] == "slow_hf_q8_0_subset_head_token_embd.safetensors"
+    assert slow_disk_map["subset_head_map"] == "slow_hf_q8_0_subset_head_map.json"
+    assert str(tmp_path) not in Path(slow_res["subset_head_map"]).read_text(encoding="utf-8")
 
     src_r = gguf.GGUFReader(str(slow_src))
     dst_r = gguf.GGUFReader(slow_res["slim_gguf"])

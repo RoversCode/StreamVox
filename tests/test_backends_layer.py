@@ -52,10 +52,9 @@ from streamvox_runtime import native_loader
 
 
 def _find_llama_bin_dir() -> Path | None:
-    """定位本机可用的 llama.cpp b8683 原生库目录（兼容主仓与共享工作树）。"""
+    """定位本机可用的 llama.cpp b8683 原生库目录（兼容仓库根目录与环境变量覆盖）。"""
     candidates = [
         Path(__file__).resolve().parents[1] / "streamvox" / "bin",
-        Path(r"g:\Workspace\projects\streamvox-code\streamvox\bin"),
     ]
     env_dir = os.getenv("STREAMVOX_NATIVE_BIN_DIR")
     if env_dir:

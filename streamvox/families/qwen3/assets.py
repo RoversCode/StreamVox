@@ -9,6 +9,7 @@ from typing import Mapping
 import numpy as np
 
 from ...assets.safetensors_io import load_safetensors
+from ...backends.core_native import GGML_Q8_0_BLOCK_BYTES, GGML_Q8_0_BLOCK_SIZE
 from ...backends.ort.session import OrtSessionConfig, OrtSessionFactory
 from ...stages.gpu_ops import GpuLinearOps
 from ...utils.log import logger
@@ -22,11 +23,23 @@ CODEBOOK_VOCAB_SIZE = 2048
 
 @dataclass(frozen=True, slots=True)
 class PredictorSplitHeadAssets:
-    """封装离线切出的 Qwen3 Predictor ``*_split_heads`` 变体路径与外置头权重。"""
+    """封装离线切出的 Qwen3 Predictor ``*_split_heads`` 变体路径与外置头权重。
+
+    Args:
+        slim_gguf_path: 瘦身 ``vocab_size=1`` GGUF 路径。
+        safetensors_path: 外置 15 组位置输出头 Safetensors 路径。
+        head_weights: FP32 拆头权重矩阵元组；启用原始 Q8_0 直算模式时为空元组。
+        q8_0_head_weights: 可选原始 GGML Q8_0 拆头字节块元组，供 ``streamvox_core`` 零展开直算。
+        hidden_dim: 拆头输入隐藏维度。
+        head_vocab_size: 单个拆头输出词表大小。
+    """
 
     slim_gguf_path: Path
     safetensors_path: Path
     head_weights: tuple[np.ndarray, ...]
+    q8_0_head_weights: tuple[np.ndarray, ...] | None = None
+    hidden_dim: int | None = None
+    head_vocab_size: int | None = None
 
 
 def _dequantize_split_head_tensor(raw_tensor: np.ndarray, *, external_dtype: str, ggml_type_name: str) -> np.ndarray:
@@ -46,21 +59,67 @@ def _dequantize_split_head_tensor(raw_tensor: np.ndarray, *, external_dtype: str
     return np.ascontiguousarray(dequantized, dtype=np.float32)
 
 
+def _load_raw_q8_0_split_heads(
+    tensors: Mapping[str, np.ndarray],
+    meta: Mapping[str, str],
+    *,
+    head_count: int,
+    st_path: Path,
+) -> tuple[tuple[np.ndarray, ...], int, int] | None:
+    """保留原始 GGML Q8_0 拆头字节块并校验块对齐，避免在启用 ``streamvox_core`` 时做 FP32 展开。"""
+    raw_heads: list[np.ndarray] = []
+    hidden_dim: int | None = int(meta["n_embd"]) if "n_embd" in meta else None
+    head_vocab: int | None = None
+
+    for idx in range(head_count):
+        key = f"head_{idx}"
+        if key not in tensors:
+            logger.warning("[qwen3] 拆头权重缺少 %s，回退至标准 Predictor GGUF：%s", key, st_path)
+            return None
+        raw = np.ascontiguousarray(tensors[key], dtype=np.uint8)
+        if raw.ndim != 2 or raw.shape[0] <= 0 or raw.shape[1] <= 0:
+            logger.warning("[qwen3] 原始 Q8_0 拆头 %s 形状非法 %s，回退至标准 Predictor GGUF。", key, raw.shape)
+            return None
+        cur_vocab, row_bytes = int(raw.shape[0]), int(raw.shape[1])
+        if hidden_dim is None:
+            if row_bytes % GGML_Q8_0_BLOCK_BYTES != 0:
+                logger.warning("[qwen3] 原始 Q8_0 拆头 %s 行宽 %d 不对齐，回退标准路径。", key, row_bytes)
+                return None
+            hidden_dim = (row_bytes // GGML_Q8_0_BLOCK_BYTES) * GGML_Q8_0_BLOCK_SIZE
+        expected_row_bytes = (hidden_dim // GGML_Q8_0_BLOCK_SIZE) * GGML_Q8_0_BLOCK_BYTES
+        if hidden_dim <= 0 or hidden_dim % GGML_Q8_0_BLOCK_SIZE != 0 or row_bytes != expected_row_bytes:
+            logger.warning("[qwen3] 原始 Q8_0 拆头 %s 块布局与 hidden_dim=%d 不匹配。", key, hidden_dim)
+            return None
+        if head_vocab is None:
+            head_vocab = cur_vocab
+        elif cur_vocab != head_vocab:
+            logger.warning("[qwen3] 原始 Q8_0 拆头 %s 词表数 %d 与首头 %d 不一致。", key, cur_vocab, head_vocab)
+            return None
+        raw_heads.append(raw)
+
+    if not raw_heads or hidden_dim is None or head_vocab is None:
+        return None
+    return tuple(raw_heads), hidden_dim, head_vocab
+
+
 def discover_predictor_split_heads(
     predictor_gguf_path: Path,
     *,
     variants: Mapping[str, Path] | None = None,
+    preserve_raw_q8_0: bool = False,
 ) -> PredictorSplitHeadAssets | None:
     """自动探测同目录或模型变体索引中的 ``*_split_heads`` 精简 Predictor 变体。
 
     业务意图：
     若本地模型包已经通过离线拆头工具生成 ``<stem>_split_heads.gguf``（``vocab_size=1``）与
     ``<stem>_split_heads.safetensors``（15×2,048 外置头），则自动启用零废算拆头路径；
+    命中 ``streamvox_core`` 且外置头为原始 Q8_0 块时可透传 ``preserve_raw_q8_0=True`` 保留原始字节；
     存量包缺失该变体时静默返回 None，由调用方自动回退至 2,048 切片采样路径。
 
     Args:
         predictor_gguf_path: 原始 30,720 词表 Predictor GGUF 路径。
         variants: ``validate_local_bundle`` 返回的可选变体映射。
+        preserve_raw_q8_0: 为 True 且外置权重为 ``raw`` + ``Q8_0`` 时保留原始量化块字节供原生 GEMV 直算。
 
     Returns:
         检测到完整配对资产时返回 ``PredictorSplitHeadAssets``，否则返回 None。
@@ -86,6 +145,27 @@ def discover_predictor_split_heads(
     head_count = int(meta.get("head_count", str(SPLIT_HEAD_COUNT)))
     external_dtype = str(meta.get("external_dtype", "fp32")).strip().lower()
     ggml_type_name = str(meta.get("output_ggml_type", "F32")).strip()
+
+    # 仅在启用原生核心且源格式为原始 Q8_0 块时跳过反量化，直接保留字节给 SplitHeadProjector.from_q8_0。
+    if preserve_raw_q8_0 and external_dtype == "raw" and ggml_type_name.upper() == "Q8_0":
+        raw_loaded = _load_raw_q8_0_split_heads(tensors, meta, head_count=head_count, st_path=st_path)
+        if raw_loaded is None:
+            return None
+        raw_heads, hidden_dim, head_vocab = raw_loaded
+        logger.info(
+            "[qwen3] 命中 Predictor 离线拆头变体：%s（%d×%d 外置头，格式=raw/Q8_0 原生直算）",
+            slim_path.name,
+            len(raw_heads),
+            head_vocab,
+        )
+        return PredictorSplitHeadAssets(
+            slim_gguf_path=slim_path,
+            safetensors_path=st_path,
+            head_weights=(),
+            q8_0_head_weights=raw_heads,
+            hidden_dim=hidden_dim,
+            head_vocab_size=head_vocab,
+        )
 
     weights: list[np.ndarray] = []
     for idx in range(head_count):
@@ -114,6 +194,8 @@ def discover_predictor_split_heads(
         slim_gguf_path=slim_path,
         safetensors_path=st_path,
         head_weights=tuple(weights),
+        hidden_dim=int(weights[0].shape[1]),
+        head_vocab_size=int(weights[0].shape[0]),
     )
 
 

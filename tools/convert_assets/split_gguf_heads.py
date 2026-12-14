@@ -475,12 +475,16 @@ def split_gguf_heads(
         subset_map = {
             "schema_version": 1,
             "target": target,
+            "source_gguf": src_path.name,
             "orig_vocab_size": orig_vocab,
             "subset_vocab_size": len(selected_rows),
             "n_embd": n_embd,
             "output_ggml_type": output_weight.tensor_type.name,
             "token_ids_meta": tok_meta,
             "row_indices": selected_rows,
+            "slim_gguf": slim_path.name,
+            "external_safetensors": ext_path.name,
+            "subset_head_map": map_path.name,
         }
         map_path.write_text(json.dumps(subset_map, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
@@ -582,7 +586,15 @@ def split_gguf_heads(
             "external_safetensors_sha256": sha256_file(ext_path),
             "meta_path": str(meta_path),
         }
-        meta_path.write_text(json.dumps(summary, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        # 落盘元数据仅保存相对文件名，彻底杜绝将本机绝对路径写入可分发的 JSON 文件。
+        disk_meta = {
+            **summary,
+            "source_gguf": src_path.name,
+            "slim_gguf": slim_path.name,
+            "external_safetensors": ext_path.name,
+            "meta_path": meta_path.name,
+        }
+        meta_path.write_text(json.dumps(disk_meta, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
     if verify:
         summary["verification"] = verify_split_gguf_heads(src_path, summary)
