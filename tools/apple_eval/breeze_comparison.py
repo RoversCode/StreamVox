@@ -54,7 +54,7 @@ def prefix(a, b):
     return (int(diff[0]), False) if diff.size else (16 * n, len(a) == len(b))
 
 
-def compare(cache, source, candidate):
+def compare(cache, source, candidate, sentences=(3, 7, 16, 23)):
     from streamvox.assets.safetensors_io import load_safetensors
     from tools.apple_checkpoints.export import source_for
     from .language import paired_languages, force_reader
@@ -77,9 +77,7 @@ def compare(cache, source, candidate):
             report["config"][k] != setup[k] for k in ("model_manifest", "references", "options", "corpus")
         ):
             raise ValueError("Unrelated report metadata")
-        rows = select(
-            read(paths / (folder.name + "-records.json")), base["references"], (3, 7, 16, 23), (17, 2026)
-        )
+        rows = select(read(paths / (folder.name + "-records.json")), base["references"], sentences, (17, 2026))
         for row in rows:
             if digest(folder / (row["case"] + ".wav")) != row["sha256"]:
                 raise ValueError("Changed audio")
@@ -152,8 +150,9 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     for name in ("cache", "reference", "candidate", "out"):
         p.add_argument("--" + name, type=Path, required=True)
+    p.add_argument("--sentences", type=lambda s: [int(x) for x in s.split(",")], default=(3, 7, 16, 23))
     args = p.parse_args()
-    result = compare(args.cache, args.reference, args.candidate)
+    result = compare(args.cache, args.reference, args.candidate, args.sentences)
     write(args.out, result)
     print(result["n"], result["reference_codes"], result["micro_cer"])
 

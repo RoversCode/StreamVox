@@ -348,6 +348,8 @@ for dtype in float32 bfloat16; do
 done
 ~~~
 
+如需区别批量张量尺寸造成的误差，可在两次 teacher 命令中都加 `--align 128`。只在序列右侧补零，让批次总词元数是 128 的倍数，因果掩码使计分位置无法看到额外的输入。报告保留实际形状与计分形状。
+
 使用自建语料时把校准说话人 ID 以逗号分隔传给 `teacher --exclude`。慢模型最后一层只保留 4,096 个语音候选和结束符。快模型第一位置提供条件，后九个位置分别核对 4,096 个分数。右侧补齐的输入不计分。激活、KV 和条件向量可能包含声音信息，只在本机保存。该组固定历史得到的 KL 不反映后续采样分叉，须另做整句测试。
 
 #### 同精度的批次顺序检查
@@ -389,6 +391,20 @@ python -m tools.apple_eval.breeze_comparison --cache "$CACHE" \
 ~~~
 
 工具检查预先选定的四条语句与完整的音色、种子组合，并在这 48 条上重新计算跨句声纹。参考音的 16 个码本逐项核对。PyTorch 和 NumPy 的随机数流不同，这组实验包含分词、文本编码、采样和声码器等多项差异。整句输出没有流式首包时间。
+
+#### 核对文本编码与混读
+
+如果专名或中英切换出现分歧，先核对文本词元本身，再比较编码后的向量。在固定的 6 份合成参考文本、24 句语言复核集和 4 段长文上，对上游 PyTorch MPS 的原始 BF16 和 FP32 计算分别计分。第一步使用与整句对照相同的独立环境，第二步使用 MLX。词元编号和边界有任一处不匹配就停止比较。原始向量只供本地核验。
+
+~~~sh
+PYTORCH_ENABLE_MPS_FALLBACK=0 HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 \
+    "$BPY" -m tools.apple_eval.breeze_text teacher --code "$BREEZE_CODE" \
+    --original "$ORIGINAL/breeze" --design "$DATA/design" --output "$CACHE/text"
+python -m tools.apple_eval.breeze_text check --teacher "$CACHE/text" \
+    --model "$OUT/breeze" --design "$DATA/design" --output "$CACHE/text-result.json"
+~~~
+
+原试验中的混读项是第 16 句，编号从 0 开始。扩展测试将 `breeze_reference`、`breeze_draws render` 和 `breeze_comparison` 的 `--sentences` 统一设为 `16,17,18,19`，另选输出目录。若已准备两种转写器的结果，使用下文的 `mandarin` 分析，先看整个集合，再用 `--sentences 17,18,19` 单独检查后续三句。参考文本含中文或只有英文的子集各自统计。不同受控版本使用同一批语音时，不能把这些复核项相加作为独立样本量。
 
 ### 两路引导的主干推理
 
@@ -450,6 +466,8 @@ python -m tools.apple_eval.mandarin --cache "$CACHE" --out "$CACHE/mandarin.json
     "$(basename "$RUN_A")" "$(basename "$RUN_B")"
 ~~~
 
+已经生成 Whisper 缓存时加上 `--with-whisper`，同时比较独立识别结果。工具核对版本、音频摘要和语言标签。
+
 工具分别汇总所有含汉字的句子、混读句、不含拉丁字母的中文句。混读中逐个取出汉字和拉丁字母的错误率只用于查找异常。字母拼写、音译和口音都可能增加识别错误，最终仍要试听两侧的同一句话。
 
 ### 查看各层累积误差和概率分布
@@ -466,3 +484,21 @@ python -m tools.apple_eval.precision_report \
 ~~~
 
 本地打开 `numerics/index.html`。图中各投影单独与同一参照输入比较，整层误差则包含此前各层的偏差。选择某一层查看详细读数，在概率表中切换平均 KL、尾部 KL 和首选改变率。页面和 CSV 中只含汇总数据，不包含激活、说话人 ID 或文本。模型原始文件和代码版本应与试验记录一起保存。若有多份输入，仅合并相同来源、校准集和生成历史的结果。
+
+
+### 短语音与连续识别
+
+在 StreamVox 源码目录调用下列命令。短句清单选自固定版本 [AISHELL-3](https://www.openslr.org/93/) 测试集，筛出年龄组 C、D 且完整转写为一至三个字的 344 段录音。它们与原有测试清单按录音摘要互斥。第二条命令只下载这部分缺失的材料，已有完整本地文件时可省略 `--download`。
+
+~~~sh
+python -m tools.apple_eval.datasets --aishell "$AISHELL" --out "$RUN" --download
+python -m tools.apple_eval.datasets --aishell "$AISHELL" --out "$RUN" --brief --download
+~~~
+
+采集参见 NearMate 的 `tools/apple_eval`。SDK 的 `recognition` 读取离线报告，按录音 SHA-256、说话人、时长和数量重新校验。字符级、英文单词级指标由总编辑数除以总目标长度得到。区间用说话人整组重抽样，保留每位说话人的全部录音。
+
+~~~sh
+python -m tools.apple_eval.recognition --official "$CACHE/asr-upstream" --out "$CACHE/asr-upstream.json"
+python -m tools.apple_eval.recognition --paired "$CACHE/asr-timed.json" \
+    --speech "$RUN/asr-balanced" "$RUN/asr-librispeech" --out "$CACHE/asr-timed-summary.json"
+~~~

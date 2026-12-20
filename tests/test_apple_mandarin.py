@@ -41,6 +41,8 @@ def test_mandarin_keeps_both_readers_and_separates_mixed_text(tmp_path):
     assert all_rows["automatic"]["candidate_edits"] == 3
     assert all_rows["chinese"]["candidate_edits"] == 0
     mixed = data["groups"]["mixed"]
+    assert data["groups"]["mixed_en_prompt"] == mixed
+    assert "mixed_zh_prompt" not in data["groups"]
     assert mixed["automatic"]["chars"] == 5
     assert mixed["auto_han"]["candidate_edits"] == 0
     assert mixed["auto_latin"]["candidate_edits"] == 1
@@ -61,3 +63,26 @@ def test_mandarin_rejects_unmatched_or_wrong_cache(tmp_path):
     (p.parent / "recognizer.json").write_text(json.dumps(dict(weights={}, language="Chinese")))
     with pytest.raises(ValueError, match="recognizer"):
         compare(tmp_path, ("raw", "other"))
+
+
+def test_independent_reader_bound_to_digest_and_language(tmp_path):
+    from tools.apple_eval.cross_asr import REV, key
+
+    panel(tmp_path)
+    folder = tmp_path / "whisper"
+    folder.mkdir()
+    for i in (0, 1, 4, 5):
+        sha = str(i) * 64
+        text = "你好" if i % 4 == 0 else "打开 GPU" if i == 1 else "打开 CPU"
+        (folder / (key(sha, "zh") + ".json")).write_text(
+            json.dumps(dict(sha256=sha, revision=REV, language="zh", text=text))
+        )
+    probe = compare(tmp_path, ("raw", "other"), whisper=True)
+    assert probe["groups"]["mixed"]["whisper"]["candidate_edits"] == 1
+    assert probe["groups"]["mixed"]["whisper_han"]["candidate_edits"] == 0
+    assert probe["groups"]["mixed"]["whisper_latin"]["candidate_edits"] == 1
+    assert probe["groups"]["all"]["whisper"]["max_edits"] == [0, 1]
+    file = folder / (key("5" * 64, "zh") + ".json")
+    file.write_text(json.dumps(dict(sha256="5" * 64, revision=REV, language="en", text="other")))
+    with pytest.raises(ValueError, match="independent"):
+        compare(tmp_path, ("raw", "other"), whisper=True)

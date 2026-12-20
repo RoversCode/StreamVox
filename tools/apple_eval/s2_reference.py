@@ -12,6 +12,7 @@ import dataclasses
 import gc
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import runpy
@@ -82,6 +83,18 @@ def compare(reference, observed, scores=False):
     return {k: stats(v) for k, v in metrics.items()}
 
 
+def align_tokens(values, targets, alignment):
+    """Keep all original positions and append only causally invisible right padding."""
+    if alignment < 1:
+        raise ValueError("Require a positive row alignment")
+    count, width, _ = values.shape
+    unit = alignment // math.gcd(count, alignment)
+    extra = -width % unit
+    if not extra:
+        return values, targets
+    return np.pad(values, ((0, 0), (0, extra), (0, 0))), targets + (targets // width) * extra
+
+
 def place(values, targets, shift):
     """Relocate intact histories. The saved probes stay in the original order."""
     size, length, _ = values.shape
@@ -116,6 +129,7 @@ def teacher(args):
         backend="mps",
         trace_count=len(files),
         batch_shift=args.shift,
+        row_alignment=args.align,
         traces_sha256=hashlib.sha256("".join(map(digest, files)).encode()).hexdigest(),
         weights=pin,
         stages={},
@@ -144,7 +158,8 @@ def teacher(args):
                 )
                 cfg = dataclasses.replace(config, **{name: getattr(config, "fast_" + name) for name in fields})
             values, targets = batch(files, src.numpy("audio_decoder.embeddings.weight") if fast else None)
-            trial, locations = place(values, targets, args.shift)
+            padded, real = align_tokens(values, targets, args.align)
+            trial, locations = place(padded, real, args.shift)
             x = torch.from_numpy(trial).to("mps", dtype=dtype)
             idx = torch.from_numpy(locations).long().to("mps")
             if not torch.equal(x.cpu(), torch.from_numpy(trial).to(dtype=dtype)):
@@ -153,7 +168,7 @@ def teacher(args):
             def selected(hidden):
                 return hidden.reshape(-1, cfg.dim).index_select(0, idx)
 
-            length = values.shape[1]
+            length = trial.shape[1]
             # Keep upstream BF16 sine/cosine rounding even for FP32 matmuls.
             freqs = source["precompute_freqs_cis"](length, cfg.head_dim, cfg.rope_base).to("mps")
             mask = torch.ones((1, 1, length, length), device="mps", dtype=torch.bool).tril()
@@ -189,6 +204,7 @@ def teacher(args):
                 blocks=count,
                 positions=len(targets),
                 shape=values.shape,
+                execution_shape=trial.shape,
                 logits=saved["logits"].shape,
                 sha256=digest(path),
             )
@@ -307,6 +323,13 @@ def main():
         p.add_argument("--" + name, type=Path, required=True)
     p.add_argument("--dtype", choices=("float32", "bfloat16"), default="float32")
     p.add_argument("--exclude", default="SSB0784,SSB1055")
+    p.add_argument(
+        "--align",
+        type=int,
+        choices=(1, 128),
+        default=1,
+        help="Align flattened token rows with right padding before comparing MPS batches",
+    )
     p.add_argument("--shift", type=int, default=0, help="Rotate whole batch rows to test position sensitivity")
     p = modes.add_parser("replay")
     for name in ("teacher", "model", "output"):

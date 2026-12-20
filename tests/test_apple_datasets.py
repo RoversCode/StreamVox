@@ -36,3 +36,13 @@ def test_english_is_stratified_and_independent_of_archive_order():
     assert clips == select_english(dict(reversed(list(transcripts.items()))))
     assert len(set(clips)) == 12
     assert sum(k.startswith("101-") for k in clips) == 6
+
+
+def test_short_speech_uses_complete_test_recordings_outside_other_groups():
+    from collections import Counter
+    from tools.apple_eval.datasets import short_aishell_list
+
+    rows = short_aishell_list()
+    assert len(rows) == 344 and len(Counter(r["clip"][:7] for r in rows)) == 40
+    assert all(r["cohort"] == "short" and r["split"] == "test" for r in rows)
+    assert not {r["sha256"] for r in aishell_list()} & {r["sha256"] for r in rows}

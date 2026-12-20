@@ -23,7 +23,8 @@ CONTENT = {
 TEST_CLEAN = "39fde525e59672dc6d1551919b1478f724438a95aa55f874b576be21967e6c23"
 
 
-def aishell_list(path=Path(__file__).with_name("aishell-3.tsv")):
+def aishell_list(path=Path(__file__).with_name("aishell-3.tsv"), *, brief=False):
+    cohorts = {"short"} if brief else {"calibration", "clone", "balanced", "test"}
     with path.open("r", encoding="utf-8") as stream:
         rows = list(csv.DictReader(stream, delimiter="\t"))
     hashes, names = set(), set()
@@ -31,7 +32,7 @@ def aishell_list(path=Path(__file__).with_name("aishell-3.tsv")):
         if not (
             r["split"] in CONTENT
             and r["gender"] in {"male", "female"}
-            and r["cohort"] in {"calibration", "clone", "balanced", "test"}
+            and r["cohort"] in cohorts
             and re.fullmatch(r"SSB\d{8}", r["clip"])
             and re.fullmatch(r"[a-f0-9]{64}", r["sha256"])
             and r["sha256"] not in hashes
@@ -44,6 +45,15 @@ def aishell_list(path=Path(__file__).with_name("aishell-3.tsv")):
     calibration = {r["clip"][:7] for r in rows if r["cohort"] == "calibration"}
     if any(r["cohort"] in {"clone", "balanced"} and r["clip"][:7] in calibration for r in rows):
         raise ValueError("TTS calibration speaker in held-out set")
+    return rows
+
+
+def short_aishell_list():
+    """Complete one to three character recordings, never cropped prefixes."""
+    rows = aishell_list(Path(__file__).with_name("aishell-short.tsv"), brief=True)
+    seen = {r["sha256"] for r in aishell_list()}
+    if any(r["split"] != "test" or r["sha256"] in seen or r["test_index"] for r in rows):
+        raise ValueError("Expected an independent short-speech set")
     return rows
 
 
@@ -123,7 +133,7 @@ def english(archive, out):
         raise ValueError("Missing audio in test-clean")
 
 
-def aishell(root, out, download, extra):
+def aishell(root, out, download, extra, *, brief=False):
     def require(file, sha):
         target = root / file
         if not target.exists() and download:
@@ -141,10 +151,12 @@ def aishell(root, out, download, extra):
             raise ValueError(f"Unverified AISHELL-3 file {target}")
         return target
 
-    rows = aishell_list()
+    rows = short_aishell_list() if brief else aishell_list()
     subjects, calibration = [], []
     transcripts = {}
     for split, sha in CONTENT.items():
+        if brief and split != "test":
+            continue
         with require(split + "/content.txt", sha).open("r", encoding="utf-8") as stream:
             for line in stream:
                 fields = line.split()
@@ -157,6 +169,12 @@ def aishell(root, out, download, extra):
         name = f"{split}/wav/{sp}/{clip}.wav"
         file = require(name, r["sha256"])
         text = transcripts[split, clip + ".wav"]
+        if brief:
+            if not 0 < len(text) <= 3:
+                raise ValueError("Unexpected short transcript")
+            save_clip(out / "asr-short-zh", i, sp, sex, text, "aishell/" + name, file.read_bytes())
+            i += 1
+            continue
         if r["cohort"] in {"clone", "calibration"}:
             with wave.open(str(file)) as w:
                 entry = dict(
@@ -177,6 +195,8 @@ def aishell(root, out, download, extra):
             save_clip(
                 out / "asr-aishell", int(r["test_index"]), sp, sex, text, "aishell/" + name, file.read_bytes()
             )
+    if brief:
+        return
     if extra:
         subjects = json.loads(extra.read_bytes()) + subjects
     write(out / "voices.json", subjects)
@@ -187,16 +207,21 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--out", required=True, type=Path)
     p.add_argument("--aishell", type=Path)
+    p.add_argument(
+        "--brief", action="store_true", help="Prepare only the complete AISHELL short-utterance control"
+    )
     p.add_argument("--download", action="store_true", help="Fetch missing AISHELL-3 clips and transcripts")
     p.add_argument("--extra", type=Path, help="Optional client-supplied reference list with rights to use")
     p.add_argument("--test-clean", type=Path)
     args = p.parse_args()
     if not (args.aishell or args.test_clean):
         p.error("Pass --aishell or --test-clean")
+    if args.brief and (not args.aishell or args.extra or args.test_clean):
+        p.error("Use --brief with --aishell only")
     if args.test_clean:
         english(args.test_clean, args.out)
     if args.aishell:
-        aishell(args.aishell, args.out, args.download, args.extra)
+        aishell(args.aishell, args.out, args.download, args.extra, brief=args.brief)
 
 
 if __name__ == "__main__":

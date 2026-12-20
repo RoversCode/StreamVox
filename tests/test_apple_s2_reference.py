@@ -119,3 +119,18 @@ def test_rotation_check_requires_the_same_reference_and_distinct_positions(tmp_p
     with pytest.raises(ValueError, match="cache"):
         (moved / "s2_fast.npz").write_bytes(b"incomplete")
         comparison.order_effect(original, moved)
+
+
+@pytest.mark.parametrize("size,width,expected", [(24, 275, 288), (144, 10, 16), (16, 24, 24), (1, 5, 128)])
+def test_right_zero_padding_preserves_original_ids_and_causal_order(size, width, expected):
+    x = np.arange(size * width * 2).reshape(size, width, 2)
+    pos = np.array([0, width - 1, x.shape[0] * width - 1], dtype=np.int32)
+    padded, ids = comparison.align_tokens(x, pos, 128)
+    assert padded.shape == (size, expected, 2)
+    assert (padded[:, width:] == 0).all()
+    np.testing.assert_array_equal(padded[:, :width], x)
+    ordered, selected = comparison.place(padded, ids, 11)
+    np.testing.assert_array_equal(ordered.reshape(-1, 2)[selected], x.reshape(-1, 2)[pos])
+    assert comparison.align_tokens(x, pos, 1)[0] is x
+    with pytest.raises(ValueError):
+        comparison.align_tokens(x, pos, 0)

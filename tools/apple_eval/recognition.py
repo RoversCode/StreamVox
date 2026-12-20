@@ -95,9 +95,9 @@ def paired(file, folders, limit=None):
         if not 0 < limit <= len(labels):
             raise ValueError("Invalid ASR sample size")
         # Replay exactly the permutation used before running the timed pair.
-        keys=list(labels)
+        keys = list(labels)
         np.random.default_rng(20261220).shuffle(keys)
-        labels={k:labels[k] for k in keys[:limit]}
+        labels = {k: labels[k] for k in keys[:limit]}
     data = read(file)
     groups = defaultdict(list)
     for row in data["rows"]:
@@ -124,6 +124,8 @@ def paired(file, folders, limit=None):
         input_sha256=digest(file),
         gguf=data["gguf"],
         valid_tail=data.get("valid_tail", False),
+        runtime=data.get("runtime", False),
+        language=data.get("language"),
         backend_sampling=data.get("backend_sampling", False),
         groups=compare(groups),
     )
