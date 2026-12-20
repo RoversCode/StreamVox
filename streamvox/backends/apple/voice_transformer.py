@@ -458,12 +458,10 @@ class VoiceTransformer:
             offset=offset,
         )
 
-    def _block(self, x, layer, offset, cache=None, valid=None, last=False, project=_linear):
-        pre, qkv, qn, kn, out, post, gate_up, down = layer
-        batch, length, _ = x.shape
+    def _attention(self, y, qn, kn, offset, cache, valid):
+        batch, length, _ = y.shape
         q_width = self.n_heads * self.head_dim
         kv_width = self.n_kv * self.head_dim
-        y = project(mx.fast.rms_norm(x, pre, self.eps), qkv)
         q, k, v = mx.split(y, [q_width, q_width + kv_width], axis=-1)
         q, k, v = (a.reshape(batch, length, -1, self.head_dim).transpose(0, 2, 1, 3) for a in (q, k, v))
         if qn is not None:
@@ -482,6 +480,13 @@ class VoiceTransformer:
         mask = valid if valid is not None else ("causal" if length > 1 else None)
         y = mx.fast.scaled_dot_product_attention(q, k, v, scale=self.head_dim**-0.5, mask=mask)
         y = y.transpose(0, 2, 1, 3).reshape(batch, length, q_width)
+        return y, k, v
+
+    def _block(self, x, layer, offset, cache=None, valid=None, last=False, project=_linear):
+        pre, qkv, qn, kn, out, post, gate_up, down = layer
+        length = x.shape[1]
+        y = project(mx.fast.rms_norm(x, pre, self.eps), qkv)
+        y, k, v = self._attention(y, qn, kn, offset, cache, valid)
         if last and length > 1:
             y, x = y[:, -1:, :], x[:, -1:, :]
         x = x + project(y, out)

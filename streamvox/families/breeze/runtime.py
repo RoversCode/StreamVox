@@ -1040,7 +1040,7 @@ class BreezeRuntime:
             self._backbone_stage.prefix_cache.finish_request(succeeded=True, target_seq_ids=(0,))
 
     def warmup_for_init(self) -> None:
-        """在初始化阶段最小化预热 CUDA 文本、主干与 CFG=1/4 两种深度分支形状。"""
+        """在 CUDA 或 MLX 后端预热文本编码、主干和单路及双路深度解码。"""
         if self._warmed_up:
             return
         if self._apple_worker is None and (self.gguf_backend != "cuda" or self.onnx_backend != "cuda"):
