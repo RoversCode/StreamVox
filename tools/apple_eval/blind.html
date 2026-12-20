@@ -38,7 +38,7 @@ footer{padding:5px 0 24px}.meter{height:4px;background:#dde5de;flex:1;border-rad
 <p class="dim" id="scope" hidden></p>
 <div class="spread"><span id="index"></span><div class="meter"><div id="progress"></div></div><small id="info"></small></div>
 <section class="panel" id="panel">
-<div class="spread"><span id="speaker" class="dim"></span><button id="reveal">揭晓本组</button></div>
+<div class="spread"><span id="speaker" class="dim"></span><div class="group"><label class="dim">试听范围 <select id="tail"><option value="0">从头听</option><option value="3">最后 3 秒</option><option value="7">最后 7 秒</option></select></label><button id="reveal">揭晓本组</button></div></div>
 <p id="text"></p>
 <div class="players">
 <button data-i="2"><b>参考音</b><span>R　▶</span></button>
@@ -58,7 +58,7 @@ footer{padding:5px 0 24px}.meter{height:4px;background:#dde5de;flex:1;border-rad
 </section>
 <p id="empty" hidden>没有符合条件的音频，请调整筛选。</p>
 <footer class="dim">
-<p><kbd>R</kbd> 原声　<kbd>A</kbd> <kbd>B</kbd> <kbd>X</kbd> 切换播放　<kbd>←</kbd> <kbd>→</kbd> 上下组。按住 <kbd>Shift</kbd> 再切换 A、B 或 X 可从相同秒数继续听。音速、音量和采样率保持原样。</p>
+<p><kbd>R</kbd> 原声　<kbd>A</kbd> <kbd>B</kbd> <kbd>X</kbd> 切换播放　<kbd>←</kbd> <kbd>→</kbd> 上下组。按住 <kbd>Shift</kbd> 再切换 A、B 或 X 可从相同秒数继续听。选择收尾片段时每条音轨从自己的结尾倒数，参考音仍从头开始。音速、音量和采样率保持原样。</p>
 <p>优先复核包括时长异常、重复、漏读或声纹偏移等自动报警。识别和声纹模型也会出错，请以实际听感为准。</p>
 <p>所有音频和评分都留在这台电脑。浏览器可能清理本地记录，建议完成后导出评分。恢复评分只会补入同一实验中本机尚未回答的组。</p>
 <p>评分前先听 A 和 B。音色题还需播放参考音，ABX 题还需播放 X。页面记录音轨是否开始播放，无法确认是否听完。ABX 排除两段音频完全相同的组。揭晓答案或查看汇总后，已评分组的后续改票会标记为非盲评。</p>
@@ -166,10 +166,13 @@ function filter(){
 function play(i,follow=false){
  if(!active)return
  const player=$("player")
- const offset=follow && track!==2 && i!==2 && !player.ended ? player.currentTime : 0
+ const offset=follow && track>=0 && track!==2 && i!==2 && !player.ended ? player.currentTime : null
+ const tail=i===2 ? 0 : Number($("tail").value)
  stop();const id=serial
  player.onloadedmetadata=()=>{
-  if(offset && id===serial && offset<player.duration)player.currentTime=offset
+  if(id!==serial||!Number.isFinite(player.duration))return
+  const start=offset!=null&&offset<player.duration ? offset : tail ? Math.max(0,player.duration-tail) : 0
+  if(start>0)player.currentTime=start
  }
  player.addEventListener("playing",()=>{
   if(id!==serial)return
@@ -184,7 +187,7 @@ function play(i,follow=false){
  player.play().catch(()=>{if(serial===id)$("message").textContent="无法播放，请确认 audio 文件夹和页面在一起。"})
 }
 for(const b of document.querySelectorAll("[data-i]"))b.onclick=e=>play(Number(b.dataset.i),e.shiftKey)
-for(const el of document.querySelectorAll("select"))el.onchange=filter
+for(const el of document.querySelectorAll("nav select"))el.onchange=filter
 for(const bar of document.querySelectorAll(".bar")){
  const k=bar.dataset.key
  for(const val of k==="abx"?["A","B","不确定"]:["A","B","差不多","都不好"]){
@@ -276,6 +279,7 @@ function navigate(){
  const group=pair?.group||link.get("group")
  if(group&&Object.hasOwn(dataset.groups,group))$("compare").value=group
  for(const key of ["voice","kind","status"])$(key).value=""
+ if(["0","3","7"].includes(link.get("tail")))$("tail").value=link.get("tail")
  if(["marked","changed"].includes(link.get("status"))&&!pair)$("status").value=link.get("status")
  filter()
  if(pair){pos=filtered.indexOf(pair);render()}
