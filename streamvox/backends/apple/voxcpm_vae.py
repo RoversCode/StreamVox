@@ -52,7 +52,7 @@ def _weights(path: Path, encoder: bool):
 def _snake(x, alpha):
     # 使用原始 alpha，周期非线性保留单精度再交给卷积，避免大角度截断。
     z = mx.sin(x * alpha)
-    return (x + z * z / alpha).astype(mx.float16)
+    return (x + z * z / (alpha + 1e-9 if x.dtype == mx.float32 else alpha)).astype(x.dtype)
 
 
 class AudioEncoder:
@@ -72,6 +72,8 @@ class AudioEncoder:
 
         def conv(x, p, stride=1, dilation=1, groups=1):
             weight = w[p + ".weight"]
+            if weight.dtype != x.dtype:
+                x = x.astype(weight.dtype)
             if weight.shape[1] == 1:
                 return x @ weight[:, 0, :].T + w[p + ".bias"]
             left = (weight.shape[1] - 1) * dilation + 1 - stride
@@ -89,7 +91,7 @@ class AudioEncoder:
                 output = self._encode(audio[:, :, begin:i + 28 * 2560], w)
                 parts.append(output[:, (i - begin) // 2560:])
             return np.concatenate(parts, axis=1)
-        x = conv(mx.array(audio.transpose(0, 2, 1), dtype=mx.float16), "block.0")
+        x = conv(mx.array(audio.transpose(0, 2, 1), dtype=w["block.0.weight"].dtype), "block.0")
         for i, stride in enumerate((2, 5, 8, 8), 1):
             block = f"block.{i}.block."
             for j, dilation in enumerate((1, 3, 9)):

@@ -101,10 +101,10 @@ download_model(
 | 模型 ID | 主要 GPU 阶段 | 权重与输出 |
 | --- | --- | --- |
 | `moss-tts-nano-onnx` | MLX 全局、局部模型、16 个音频头及音频编码和解码 | BF16 存储，FP32 累加，声码器 FP32，48 kHz。既有模型名用于保持音色兼容。 |
-| `qwen3-tts-clone-0.6b-gguf`、`qwen3-tts-clone-1.7b-gguf` | llama.cpp Metal 执行 Talker，MLX 执行 15 级预测器和因果声码器 | 从官方权重导出 F16 GGUF，预测器 FP32 累加。说话人和参考音频编码使用 ONNX，24 kHz。 |
-| `voxcpm2-gguf` | Metal 双语言模型，MLX 参考编码、局部编码、扩散和音频解码 | 复用通用 Q8_0 GGUF，局部网络保留 FP32 计算，保留扩散时间表和 48 kHz 输出。 |
+| `qwen3-tts-clone-0.6b-gguf`、`qwen3-tts-clone-1.7b-gguf` | llama.cpp Metal 执行 Talker，MLX 执行 15 级预测器和因果声码器 | 从官方权重导出 F16 GGUF，预测器 FP32 累加。MLX 执行 ECAPA-TDNN 声纹和 Mimi 参考音编码，24 kHz。 |
+| `voxcpm2-gguf` | Metal 双语言模型，MLX 参考编码、局部编码、扩散和音频解码 | 复用通用 Q8_0 GGUF，前两级参考下采样和局部网络保留 FP32 计算，保留扩散时间表和 48 kHz 输出。 |
 | `s2-pro-4b-gguf` | MLX Slow、Fast、音频编码与解码 | 从上游权重离线校准的 8 位投影、独立输出头和全部 10 个码本，44.1 kHz。 |
-| `breeze-tts-2-gguf` | MLX 文本编码、主干、深度模型及声码器 | 离线校准的 8 位和 FP16 混合投影。完整 16 个码本，参考音频编码使用 ONNX，24 kHz。 |
+| `breeze-tts-2-gguf` | MLX 文本编码、主干、深度模型及声码器 | 离线校准的 8 位和 FP16 混合投影。完整 16 个码本，MLX 执行上游 FP32 Mimi 参考音编码，24 kHz。 |
 | `qwen3-asr-0.6b` | MLX 分块卷积、注意力，llama.cpp Metal 语言解码 | 预合并的 FP16 编码器和原 F16 GGUF。提供给识别运行时，不能作为 TTS 模型传给 `TTSEngine`。 |
 
 首包到达后是否能连续播放，取决于之后每一包的时间。在 M5 16 GB 设备上，建议优先试用 MOSS 或 Qwen3-TTS 进行低延迟对话。S2-Pro 需预先合成或保留较长的播放缓冲，Breeze 的持续速度可能不足。合成服务应保留引擎和同一音色的只读前缀，关闭迭代器后再提交下一轮。需要 S2-Pro、Breeze 或 MOSS 的自定义 GGUF LoRA、外接子集头或 VoxCPM2 的 LocDiT LoRA 时，请选择兼容的通用包并显式设置 `precision="lossless"`。

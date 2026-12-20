@@ -26,3 +26,38 @@ def test_vox_higher_precision_requires_both_verified_graphs(tmp_path):
         language_model_files(tmp_path, [a])
     with pytest.raises(ValueError):
         language_model_files(tmp_path, [a, b, tmp_path / "residual_lm_q8_0.gguf"])
+
+
+def test_vox_probe_retains_teacher_prefix_rng_and_reference_horizon():
+    from tools.apple_eval.vox_probe import Trajectory
+    from tools.apple_eval.probe import Observations
+
+    def window(i):
+        return dict(
+            prefix_patch=np.ones((4, 64), "f") * i,
+            lm_hidden=np.array([1.0, 2.0, 3.0]),
+            residual_hidden=np.array([2.0, 3.0, 4.0]),
+            inference_timesteps=10,
+            cfg_value=2.0,
+        )
+
+    first = Trajectory()
+    for i in range(2):
+        first.append(window(i), np.ones((4, 64), "f") * (i + 1), np.array([1 - i, i]))
+    baseline = first.arrays()
+    replay = Trajectory(baseline)
+    for i in range(2):
+        patch, stop = replay.append(window(i), np.ones((4, 64), "f") * 33, np.array([0.0, 1.0]))
+        assert stop.argmax() == i and np.all(patch == i + 1)
+    results = Observations()
+    replay.score(results)
+    report = results.export()
+    assert report["stop"]["argmax_flip"]["mean"] == 0.5
+    assert report["latent"]["relative_l2"]["mean"] > 1
+    assert report["residual_hidden"]["relative_l2"]["mean"] == 0
+    with pytest.raises(ValueError):
+        Trajectory(baseline).append(window(1), patch, stop)
+    with pytest.raises(ValueError):
+        Trajectory(baseline).append(dict(window(0), inference_timesteps=4), patch, stop)
+    with pytest.raises(ValueError):
+        Trajectory(baseline).score(results)

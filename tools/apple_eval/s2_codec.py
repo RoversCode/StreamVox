@@ -16,7 +16,7 @@ from .generate import write
 from .qwen_codec import score
 
 
-def reference(original):
+def reference(original, *, include_encoder=False):
     import torch
     import torch.nn.functional as F
 
@@ -42,12 +42,12 @@ def reference(original):
     def affine(x, key):
         return F.linear(x, get(key + ".weight"), get(key + ".bias"))
 
-    def conv(x, key, *, up=0, dilation=1, groups=1):
+    def conv(x, key, *, up=0, dilation=1, groups=1, stride=1):
         w, b = get(key + ".weight"), get(key + ".bias")
         if up:
             return F.conv_transpose1d(x, w, b, stride=up)[..., : x.shape[-1] * up].contiguous()
-        z = F.pad(x, (dilation * (w.shape[-1] - 1), 0))
-        return F.conv1d(z, w, b, dilation=dilation, groups=groups)
+        z = F.pad(x, (dilation * (w.shape[-1] - 1) + 1 - stride, 0))
+        return F.conv1d(z, w, b, dilation=dilation, groups=groups, stride=stride)
 
     def snake(x, key):
         a = get(key + ".alpha")
@@ -56,20 +56,19 @@ def reference(original):
     def rms(x, name):
         return x * torch.rsqrt(torch.mean(x.square(), dim=-1, keepdim=True) + 1e-5) * get(name + ".weight")
 
-    def transformer(x):
-        name = "quantizer.post_module"
+    def transformer(x, name="quantizer.post_module", layers=8, window=128):
         n = x.shape[1]
         rot = get(name + ".freqs_cis")[:n].reshape(1, n, 1, 32, 2)
         delta = torch.arange(n, device="mps")
         delta = delta[:, None] - delta[None, :]
-        active = (delta >= 0) & (delta < 128)
+        active = (delta >= 0) & (delta < window)
 
         def rotate(y):
             l, r = y.reshape(1, n, 16, 32, 2).unbind(-1)
             c, s = rot.unbind(-1)
             return torch.stack([l * c - r * s, l * s + r * c], -1).flatten(3).transpose(1, 2)
 
-        for i in range(8):
+        for i in range(layers):
             root = f"{name}.layers.{i}."
             h = rms(x, root + "attention_norm")
             q, k, v = F.linear(h, get(root + "attention.wqkv.weight")).chunk(3, dim=-1)
@@ -119,7 +118,50 @@ def reference(original):
         y = torch.tanh(conv(snake(x, "decoder.model.5"), "decoder.model.6.conv"))
         return y[0, 0].cpu().numpy()
 
-    return decode
+    @torch.inference_mode()
+    def encode(audio):
+        if audio.ndim != 1 or not 0 < audio.size <= 344064:
+            raise ValueError("Exceeds the reference clip size")
+        x = torch.from_numpy(np.ascontiguousarray(audio, dtype="f")).to("mps").reshape(1, 1, -1)
+        x = F.pad(x, (0, -audio.size % 2048))
+        x = conv(x, "encoder.block.0.conv")
+        for i, stride in enumerate((2, 4, 8, 8)):
+            root = f"encoder.block.{i + 1}.block."
+            for j, dilation in enumerate((1, 3, 9)):
+                r = root + f"{j}.block."
+                y = conv(snake(x, r + "0"), r + "1.conv", dilation=dilation)
+                x = x + conv(snake(y, r + "2"), r + "3.conv")
+            x = conv(snake(x, root + "3"), root + "4.conv", stride=stride)
+        x = transformer(x.transpose(1, 2), "encoder.block.4.block.5", 4, 512).transpose(1, 2)
+        x = conv(snake(x, "encoder.block.5"), "encoder.block.6.conv")
+        for i in range(2):
+            root = f"quantizer.downsample.{i}."
+            x = conv(x, root + "0.conv", stride=2)
+            k = root + "1."
+            y = conv(x, k + "dwconv.conv", groups=1024).transpose(1, 2)
+            y = F.layer_norm(y, (1024,), get(k + "norm.weight"), get(k + "norm.bias"), 1e-6)
+            y = affine(F.gelu(affine(y, k + "pwconv1")), k + "pwconv2") * get(k + "gamma")
+            x = x + y.transpose(1, 2)
+        x = transformer(x.transpose(1, 2), "quantizer.pre_module", 8, 128)
+        codes = []
+        margins = []
+        for i in range(10):
+            part = "semantic_quantizer.quantizers.0" if i == 0 else f"quantizer.quantizers.{i - 1}"
+            key = "quantizer." + part
+            table = get(key + ".codebook.weight")
+            z = F.linear(x, get(key + ".in_proj.weight").squeeze(2), get(key + ".in_proj.bias"))
+            a, b = F.normalize(z, dim=-1), F.normalize(table, dim=-1)
+            distance = (a * a).sum(-1, keepdim=True) - 2 * (a @ b.T) + (b * b).sum(-1)
+            idx = distance.argmin(dim=-1)
+            codes.append(idx)
+            best = torch.topk(distance, 2, dim=-1, largest=False).values
+            margins.append(best[..., 1] - best[..., 0])
+            if i < 9:
+                chosen = z + (F.embedding(idx, table) - z)
+                x = x - F.linear(chosen, get(key + ".out_proj.weight").squeeze(2), get(key + ".out_proj.bias"))
+        return torch.stack(codes, dim=1)[0].cpu().numpy(), torch.stack(margins, dim=1)[0].cpu().numpy()
+
+    return (encode, decode) if include_encoder else decode
 
 
 def run(args):

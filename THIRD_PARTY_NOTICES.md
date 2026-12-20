@@ -18,7 +18,7 @@ Windows 原生资产准备流程采用 conda-forge LLVM 包中的 `libomp.dll` �
 
 ## Python 运行依赖
 
-Apple Silicon 通过 [MLX](https://github.com/ml-explore/mlx) 与 mlx-metal（MIT）调用 Metal。ONNX Runtime 执行 ONNX 计算图，NumPy 和 SoundFile 等依赖负责数组与音频处理，ModelScope 负责模型仓库访问。安装器分别取得这些 Python 发行包，它们的 LICENSE 和 NOTICE 由各自发行包携带。准确依赖和锁定版本见项目配置。[pyproject.toml](pyproject.toml) · [uv.lock](uv.lock)
+Apple Silicon 通过 [MLX](https://github.com/ml-explore/mlx) 与 mlx-metal（[MIT](third_party/licenses/mlx-MIT.txt)）调用 Metal。ONNX Runtime 执行 ONNX 计算图，NumPy 和 SoundFile 等依赖负责数组与音频处理，ModelScope 负责模型仓库访问。安装器分别取得这些 Python 发行包，它们的 LICENSE 和 NOTICE 由各自发行包携带。准确依赖和锁定版本见项目配置。[pyproject.toml](pyproject.toml) · [uv.lock](uv.lock)
 
 SDK 的正常运行使用 llama.cpp 与 ONNX Runtime。需要 Torch、torchaudio、torchvision 的参考导出和数值对照工具使用独立开发环境，并按各自依赖的原始条款使用。
 
@@ -26,7 +26,7 @@ SDK 的正常运行使用 llama.cpp 与 ONNX Runtime。需要 Torch、torchaudio
 
 StreamVox 接入 Qwen3-TTS、Fish Speech / S2-Pro、VoxCPM、MOSS-TTS-Nano 和 Breeze TTS 2。模型权重由模型目录提供，GGUF 与 ONNX 转换后的权重仍按原始模型许可使用。注册名、原始权利人、下载来源及商业使用范围集中记录在模型许可表。[模型许可与来源](docs/model-licenses.md)
 
-S2-Pro 的 Fish Audio Research License 要求单独取得商业用途许可，并保留相应模型归属说明。Built with Fish Audio。原许可要求的声明如下。
+S2-Pro 的 [Fish Audio Research License](third_party/licenses/s2-pro-model.txt) 要求单独取得商业用途许可，并保留相应模型归属说明。Built with Fish Audio。原许可要求的声明如下。
 
 > This model is licensed under the Fish Audio Research License, Copyright © 39 AI, INC. All Rights Reserved.
 
@@ -51,3 +51,12 @@ S2-Pro 的 Fish Audio Research License 要求单独取得商业用途许可，�
 ## 示例与参考音频
 
 公开示例代码属于 StreamVox。示例使用的参考录音由使用者自行准备，并确认录音、声音和文本的使用权。运行步骤使用占位路径和对应转写，替换为自己的素材后执行。
+
+
+## Apple Silicon 独立模型包
+
+**Built with Fish Audio**。独立的 S2-Pro 检查点从原始权重导出，使用离线校准的投影和流式声码器。[模型许可全文](third_party/licenses/s2-pro-model.txt)。
+
+**Derived from Breeze TTS 2 by BreezeBlue and licensed for research and non-commercial use only.** 独立的 StreamVox 24k Dual Apple 检查点采用 MLX 投影、原始 FP32 参考音编码权重和分块解码器。模型目录随附 [完整许可](third_party/licenses/24k-dual-model.txt) 和变更说明。
+
+模型许可只适用于相应的模型材料。SDK 自有代码的 Apache-2.0 许可不授予相关模型的商业使用权。通用包和 Apple 原生包分别登记来源版本与文件摘要。详情见 [macOS 模型指南](docs/macos.md)。

@@ -160,7 +160,7 @@ def _tables(src, root, *, fused=False):
     return projected
 
 
-def convert(b, original: Path, mode: str):
+def convert(b, original: Path, mode: str, *, mimi=False,speaker=False):
     requested = mode
     causal = mode.endswith(("-stream", "-stream32"))
     fused = causal or mode in {"fp16-mlx", "q8-mlx"}
@@ -168,8 +168,18 @@ def convert(b, original: Path, mode: str):
     if mode not in {"fp16", "q8"}:
         raise ValueError("Qwen native export requires fp16 or q8")
     src = Tensors(original, b.sources["upstream"])
+    if speaker:
+        from .speaker import pack_speaker
+
+        pack_speaker(b,src)
+    if mimi:
+        from .mimi import pack_mimi
+
+        pack_mimi(b,original)
     for name in sorted(b.inputs):
-        if name.endswith(("tokenizer.json", "_speaker_encoder.fp16.onnx", "_codec_encoder.fp16.onnx")):
+        if name.endswith("tokenizer.json") or (not speaker and name.endswith("_speaker_encoder.fp16.onnx")) or (
+            not mimi and name.endswith("_codec_encoder.fp16.onnx")
+        ):
             b.reuse(name)
     if causal:
         from .qwen_codec import pack_decoder
@@ -192,6 +202,8 @@ def convert(b, original: Path, mode: str):
             "predictor": "GGUF F16 / MLX" if fused else fmt,
             "tables": "BF16/FP16/FP32",
             "codec": "FP32" if requested.endswith("32") else "FP16/FP32",
+            **({"speaker_encoder":"ECAPA-TDNN BF16, FP32 compute"} if speaker else {}),
+            **({"reference_encoder":"Mimi MLX FP32"} if mimi else {}),
         },
         mode=requested,
     )

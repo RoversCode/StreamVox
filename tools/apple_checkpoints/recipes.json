@@ -4,10 +4,11 @@
       "moments.npz": "7317a438f54ceecaff76da36181a4218907fb5c501b20975298b5d30031a0256",
       "plan.json": "fc619f1d0054a7d37658510f0be45fefe75620e7fba430825a397ee65338641a"
     },
-    "expected_manifest_sha256": "b790fc649a4cce4099e310064b66aa2adfce89606dba3999e197352108a1eb47",
+    "expected_manifest_sha256": "da31e141514c89fb76b025024efc3fd32b552318ab1ac34838a81c4e446c3309",
     "license": {
       "LICENSE": "f158b88cd51473925e1ce8c39f4c7c9e419304ad71371896c4ff18fa1351dca2"
     },
+    "mimi": true,
     "mode": "q8"
   },
   "moss-tts-nano-onnx": {
@@ -19,12 +20,16 @@
     "mode": "bf16"
   },
   "qwen3-tts-clone-0.6b-gguf": {
-    "expected_manifest_sha256": "5976ef4b13f4edf3ff28cd0e6f9f08c2d9900f0a9dd9ea686129cc935dd93154",
-    "mode": "fp16-stream"
+    "expected_manifest_sha256": "060c4c1f48d81782226714ab06f9a99984826080386b77ad1a3bcd5eb7c3eca1",
+    "mimi": true,
+    "mode": "fp16-stream",
+    "speaker": true
   },
   "qwen3-tts-clone-1.7b-gguf": {
-    "expected_manifest_sha256": "7ecf039ffd8e367fca0ed7b8430d7f61a9979332ae1cbded03537ed6231098b1",
-    "mode": "fp16-stream"
+    "expected_manifest_sha256": "9bec6e4c9648f81ed06bd0b026eda095ca3183de1d97c07d18e949eea9a1356a",
+    "mimi": true,
+    "mode": "fp16-stream",
+    "speaker": true
   },
   "s2-pro-4b-gguf": {
     "calibration": {
@@ -38,7 +43,7 @@
     "mode": "q8"
   },
   "voxcpm2-gguf": {
-    "expected_manifest_sha256": "39cc3ac44a77dffc3d9ac7abcb991e5493da562e600bb78ca16c0f3ab5407441",
-    "mode": "bf16"
+    "expected_manifest_sha256": "7ede2613cffcbd49c2b0cac01898fb56592357b2941cc4b0c4e6fecb92a0b49d",
+    "mode": "q8-reference"
   }
 }

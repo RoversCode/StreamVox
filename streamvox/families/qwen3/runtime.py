@@ -315,8 +315,12 @@ class Qwen3Runtime:
         self.assets = Qwen3Assets(core_dir, gpu_ops=self.gpu_ops, precomputed=precomputed, fused_predictor=fused_predictor)
         self.prompt_builder = Qwen3PromptBuilder(self.tokenizer, self.assets)
 
-        codec_enc_path = ckpt_dir / paths.codec_encoder_filename
-        spk_enc_path = core_dir / paths.speaker_encoder_filename
+        encoder = apple_components(validation, ckpt_dir, "mimi_encoder", enabled=bool(native))
+        codec_enc_path = encoder.get("mimi_encoder",ckpt_dir / paths.codec_encoder_filename)
+        speaker = apple_components(validation, ckpt_dir, "speaker_encoder", enabled=bool(native))
+        spk_enc_path = speaker.get("speaker_encoder", core_dir / paths.speaker_encoder_filename)
+        if native and (codec_enc_path not in declared or spk_enc_path not in declared):
+            raise ValueError("Qwen3 native checkpoint is missing a reference encoder")
         if apple:
             # 读取已有音色时不启动参考音频和说话人编码器。
             self._reference_paths = codec_enc_path, spk_enc_path
@@ -460,7 +464,9 @@ class Qwen3Runtime:
             onnx_backend=onnx_res.backend,
             onnx_device_id=onnx_res.device_index,
             onnx_sessions=onnx_sessions,
-            mlx_stages=("predictor","codec_decoder") if fused else (("codec_decoder",) if apple else ()),
+            mlx_stages=(("predictor","codec_decoder") if fused else (("codec_decoder",) if apple else ()))
+                       + (("codec_encoder",) if encoder else ())
+                       + (("speaker_encoder",) if speaker else ()),
         )
 
         compat_fp = validation.compat_fingerprint or _compute_compat_fingerprint(
@@ -677,10 +683,20 @@ class Qwen3Runtime:
             if self._reference_paths is not None:
                 # 逐个释放临时会话，复制少量特征，避免输出张量继续持有整个 ORT 工作区。
                 codec_path, speaker_path = self._reference_paths
-                with closing(Qwen3CodecEncoder(codec_path)) as codec:
-                    prompt_codes = codec.encode(wav).copy()
-                with closing(Qwen3SpeakerEncoder(speaker_path, sample_rate=self.sample_rate)) as speaker:
-                    speaker_embedding = speaker.encode(wav).copy()
+                if codec_path.name == "mimi_encoder.mlx.json":
+                    from ...backends.apple.mimi import encode_reference
+
+                    prompt_codes = encode_reference(codec_path,wav)
+                else:
+                    with closing(Qwen3CodecEncoder(codec_path)) as codec:
+                        prompt_codes = codec.encode(wav).copy()
+                if speaker_path.name == "speaker_encoder.mlx.json":
+                    from ...backends.apple.speaker import embed
+
+                    speaker_embedding = embed(speaker_path, wav)
+                else:
+                    with closing(Qwen3SpeakerEncoder(speaker_path, sample_rate=self.sample_rate)) as speaker:
+                        speaker_embedding = speaker.encode(wav).copy()
             else:
                 if self.codec_encoder is None or self.speaker_encoder is None:
                     raise RuntimeError("Qwen3 create_voice 需要同时加载 CodecEncoder 与 SpeakerEncoder。")

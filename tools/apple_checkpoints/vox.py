@@ -105,3 +105,46 @@ def original_lms(builder, original):
             ):
                 raise ValueError(f"VoxCPM2 original tensor was not preserved: {t.name}")
         print(f"Verified original BF16 data: {name}, {len(used)} learned tensors", flush=True)
+
+
+def encoder_precision(key):
+    """Reference encoding is particularly sensitive to small signals entering the first strides."""
+    if key.endswith(".alpha") or key.startswith(("block.0.", "block.1.", "block.2.")):
+        return "float32"
+    return "float16"
+
+
+def original_encoder(builder, original):
+    """Fold weight norm once from upstream. Retain the early FP32 layers and FP32 periodic coefficients."""
+    import mlx.core as mx
+    import torch
+    from .export import verified_weight
+
+    src=builder.sources["upstream"]
+    raw=verified_weight(original,src,"audiovae.pth")
+    obj=torch.load(raw,weights_only=True,map_location="cpu")
+    data=obj.get("state_dict",obj)
+    params={}
+    for name,t in data.items():
+        if not name.startswith("encoder.") or name.startswith("encoder.fc_logvar.") or name.endswith(".weight_g"):
+            continue
+        key=name.removeprefix("encoder.")
+        if t.dtype!=torch.float32:
+            raise ValueError(f"Unexpected original precision: {name}")
+        if key.endswith(".weight_v"):
+            t=torch._weight_norm(t,data[name.removesuffix("_v")+"_g"],0)
+            key=key.removesuffix("_v")
+            t=t.transpose(1,2).contiguous()
+        elif key.endswith(".alpha"):
+            t=t.reshape(-1)
+        elif not key.endswith(".bias"):
+            raise ValueError(f"Unexpected layer: {name}")
+        dtype=mx.float32 if encoder_precision(key)=="float32" else mx.float16
+        params[key]=mx.array(t.numpy(),dtype=dtype)
+    if len(params)!=88 or params["block.0.weight"].shape!=(128,7,1) or params["fc_mu.weight"].shape!=(64,3,2048):
+        raise ValueError(f"Unexpected VoxCPM2 encoder structure ({len(params)} tensors)")
+    mx.eval(params)
+    builder.pack("vox_encoder",{"w":params},{
+        "file":"audiovae.pth","sha256":src["files"]["audiovae.pth"]["sha256"],
+        "layout":"NLC","fp32":["block.0","block.1","block.2","*.alpha"],
+    })

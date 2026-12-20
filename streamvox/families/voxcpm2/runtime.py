@@ -683,7 +683,7 @@ class VoxCPM2GGUFRuntime:
         assert self.flow_dit is not None and self.pipeline is not None
         assert self._linear_dims is not None
 
-        logger.info("[voxcpm2] 开始初始化预热：ONNX + CUDA Graph + 双 GGUF LM")
+        logger.info("[voxcpm2] 开始预热双 GGUF 语言模型、LocEnc、LocDiT 和 AudioVAE")
         try:
             # 1. 预热 AudioVAE encoder 与 LocEnc（同时捕获单 patch CUDA Graph）。
             warmup_wave = np.zeros((self.assets.patch_size * self.assets.chunk_size,), dtype=np.float32)

@@ -188,7 +188,7 @@ def table(path, src, key):
     np.save(path, raw, allow_pickle=False)
 
 
-def convert(b, original: Path, mode: str, plan: Path | None, calibration: Path | None):
+def convert(b, original: Path, mode: str, plan: Path | None, calibration: Path | None, *, mimi=False):
     mx.set_cache_limit(128 << 20)
     src = Tensors(original, b.sources["upstream"])
     override = json.loads(plan.read_bytes()) if plan else {}
@@ -216,12 +216,18 @@ def convert(b, original: Path, mode: str, plan: Path | None, calibration: Path |
     else:
         from .breeze import frontend
 
-        frontend(b, src, mode)
+        if mimi:
+            from .mimi import pack_mimi
+
+            pack_mimi(b,original)
+        frontend(b, src, mode,mimi=mimi)
         stages = ("breeze_backbone", "breeze_depth")
         from .qwen_codec import pack_breeze
 
         pack_breeze(b, original)
     precision = {"tables": "BF16", "decoder": "FP16/FP32", "encoder": "FP32"}
+    if mimi:
+        precision["encoder"]="Mimi MLX FP32"
     for stage in stages:
         count = _MODELS[NATIVE_MODELS[stage]].blocks
         dtype, schedule = plan_for(mode, stage, count, override)

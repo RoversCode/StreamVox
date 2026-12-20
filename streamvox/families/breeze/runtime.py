@@ -335,6 +335,7 @@ class BreezeRuntime:
             bundle, self.ckpt, "breeze_text", "breeze_backbone", "breeze_depth", "breeze_decoder",
             enabled=self.precision is PrecisionPolicy.APPLE_MIXED,
         )
+        self._native.update(apple_components(bundle,self.ckpt,"mimi_encoder",enabled=bool(self._native)))
         self._validate_required_assets(bundle)
 
         self.config = json.loads((self.ckpt / "config.json").read_text(encoding="utf-8"))
@@ -382,7 +383,9 @@ class BreezeRuntime:
         )
 
         self.text_encoder_backend = self._resolve_text_encoder_backend(bundle, text_encoder_backend)
-        self.audio_encoder_backend = self._resolve_audio_encoder_backend(audio_encoder_backend)
+        self.audio_encoder_backend = (
+            "mlx" if "mimi_encoder" in self._native else self._resolve_audio_encoder_backend(audio_encoder_backend)
+        )
 
         self._split_heads_enabled = False
         self._text_variant_map = self._build_text_variant_map(bundle)
@@ -426,7 +429,8 @@ class BreezeRuntime:
         """核对核心运行资产均已纳入已校验清单，并允许单/双路径文本与拆头变体。"""
         declared = {path.resolve() for path in bundle.asset_paths}
         if getattr(self, "_native", None):
-            required = {"config.json", "tokenizer.json", "codec_metadata.json", "audio_encoder.onnx",
+            encoder="mimi_encoder.mlx.json" if "mimi_encoder" in self._native else "audio_encoder.onnx"
+            required = {"config.json", "tokenizer.json", "codec_metadata.json", encoder,
                         "breeze_lookup.npy", "breeze_audio.npy", "breeze_conditioner.npy"}
             if any(self.ckpt / name not in declared for name in required):
                 raise ModelBundleError("Breeze 原生模型缺少必要的查表、投影或编码文件")
@@ -897,7 +901,8 @@ class BreezeRuntime:
         return BackendStatus(
             llama_backend=self.gguf_backend if self._apple_worker is None else None,
             llama_device_id=self.llama_device_id if self.gguf_backend != "cpu" and self._apple_worker is None else None,
-            mlx_stages=("text_encoder", "backbone", "depth", "vocoder") if self._apple_worker is not None else (),
+            mlx_stages=(("text_encoder", "backbone", "depth", "vocoder")
+                        + (("audio_encoder",) if "mimi_encoder" in self._native else ())) if self._apple_worker is not None else (),
             onnx_backend=self.onnx_backend,
             onnx_device_id=self.onnx_device_id if self.onnx_backend != "cpu" else None,
             onnx_sessions=sessions,
@@ -934,6 +939,10 @@ class BreezeRuntime:
         """
         with self._exclusive_guard("encode_reference"):
             self._ensure_open()
+            if "mimi_encoder" in getattr(self, "_native", {}):
+                from ...backends.apple.mimi import encode_reference
+
+                return self._apple_worker.call(encode_reference, self._native["mimi_encoder"], audio)
             if self._audio_encoder_runner is None:
                 # audio_encoder.onnx 包含 1D 卷积，严格使用原始 FP32 图避开 ORT CUDA BF16 Conv 限制。
                 cfg = OrtSessionConfig(

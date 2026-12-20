@@ -19,6 +19,14 @@ StreamVox 自有代码采用 Apache-2.0。安装包（wheel）提供代码和原
 | `moss-tts-nano-onnx` | [MOSS-TTS-Nano](https://github.com/OpenMOSS/MOSS-TTS-Nano) / [100M 权重](https://huggingface.co/OpenMOSS-Team/MOSS-TTS-Nano-100M)，OpenMOSS Team、Fudan University、SII、MOSI | [ChengHee/moss-tts-nano-onnx](https://modelscope.cn/models/ChengHee/moss-tts-nano-onnx) | Apache-2.0，商业使用按完整条款履行义务。 |
 | `breeze-tts-2-gguf` | [BreezeBlue/breeze-tts-2](https://huggingface.co/BreezeBlue/breeze-tts-2/tree/3e28c5151381a722f1d8661b4118c298caa77aa4)，BreezeBlue | [ChengHee/Breeze-TTS-2-GGUF](https://www.modelscope.cn/models/ChengHee/Breeze-TTS-2-GGUF) | 模型权重、衍生模型及自托管输出仅供研究与非商业用途，完整条款见模型目录的 `MODEL_LICENSE`。 |
 
+## Apple Silicon 模型变体
+
+Apple 专用变体使用[固定清单](../streamvox/assets/apple-models.json)中的独立仓库。下文的 GGUF 配套说明适用于通用包。Apple 变体的转换改动保存在模型目录的 NOTICE 和 manifest.json。S2-Pro 和 StreamVox 24k Dual Apple 均只供研究与非商业使用。
+
+**Built with Fish Audio**。参见 [S2-Pro 模型许可副本](../third_party/licenses/s2-pro-model.txt)。
+
+**Derived from Breeze TTS 2 by BreezeBlue and licensed for research and non-commercial use only.** 参见 [24k 双层模型许可副本](../third_party/licenses/24k-dual-model.txt)。
+
 ## Breeze TTS 2
 
 该模型采用固定检查点 `3e28c5151381a722f1d8661b4118c298caa77aa4`，转换实现参考源码提交 `daa6cb2efe5471f09369229f322d20bb956cb3c3`。主干和深度解码器保存为 Q8_0 GGUF，其余组件保存为 FP32 ONNX。[检查点](https://huggingface.co/BreezeBlue/breeze-tts-2/tree/3e28c5151381a722f1d8661b4118c298caa77aa4) · [参考源码](https://github.com/breezeblue-ai/breeze-tts/tree/daa6cb2efe5471f09369229f322d20bb956cb3c3)

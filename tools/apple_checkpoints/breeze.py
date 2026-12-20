@@ -6,8 +6,10 @@ import numpy as np
 from .voice import table
 
 
-def frontend(b, src, mode):
-    for name in ["tokenizer.json", "config.json", "audio_encoder.onnx", "codec_metadata.json"]:
+def frontend(b, src, mode, *, mimi=False):
+    if not mimi:
+        b.reuse("audio_encoder.onnx")
+    for name in ["tokenizer.json", "config.json", "codec_metadata.json"]:
         b.reuse(name)
     table(b.ckpt / "breeze_lookup.npy", src, "text_encoder.embed_tokens.weight")
     table(b.ckpt / "breeze_audio.npy", src, "depth_decoder.model.embed_tokens.weight")
