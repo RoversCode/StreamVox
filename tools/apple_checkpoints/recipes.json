@@ -1,15 +1,11 @@
 {
   "breeze-tts-2-gguf": {
-    "calibration": {
-      "moments.npz": "7317a438f54ceecaff76da36181a4218907fb5c501b20975298b5d30031a0256",
-      "plan.json": "fc619f1d0054a7d37658510f0be45fefe75620e7fba430825a397ee65338641a"
-    },
-    "expected_manifest_sha256": "da31e141514c89fb76b025024efc3fd32b552318ab1ac34838a81c4e446c3309",
+    "expected_manifest_sha256": "9413c97a0562486dec56da76e14f371ce406751d5f757876d670a72b065843d4",
     "license": {
       "LICENSE": "f158b88cd51473925e1ce8c39f4c7c9e419304ad71371896c4ff18fa1351dca2"
     },
     "mimi": true,
-    "mode": "q8"
+    "mode": "bf16-indexed-depth"
   },
   "moss-tts-nano-onnx": {
     "expected_manifest_sha256": "dd88597d49090a4ca2b3e57a860b5fed174de0257339ccd38299b4c2c961be99",
@@ -36,7 +32,8 @@
       "moments.npz": "2aa3f1a5f3d1a3623efef9b860d6991e16d1ff4aca974871ac84914e5e60b038",
       "plan.json": "793b53625d3fc608c05ac9d8cfcdec3d8c03449b0049ba4e4a90e6f9ea707588"
     },
-    "expected_manifest_sha256": "9b55e375cc25d8f8d9f71e07f01d0025ed6bc5521ee3008c885d77718f13be4c",
+    "expected_manifest_sha256": "eee0e691a5b924564e18510f9dbc57dc926440dc5110f098c97aece7b2eb5979",
+    "fp32_dac": true,
     "license": {
       "LICENSE.md": "aa7d9206e9d710590987a3636934f643529c00cd490323594e6206aaa0c32d80"
     },

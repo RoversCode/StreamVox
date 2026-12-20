@@ -125,13 +125,14 @@ class BreezeTextEncoder:
 
         for i, (pre, qkv, qn, kn, out, post, pre_ffn, gate_up, down, post_ffn) in enumerate(self.layers):
             y = rms(x, pre).astype(self.dtype)
-            q, k, v = mx.split(y @ qkv, [1024, 1280], axis=-1)
+            q, k, v = mx.split(_linear(y, qkv) if isinstance(qkv, tuple) else y @ qkv, [1024, 1280], axis=-1)
             q, k, v = (a.reshape(batch, length, -1, 256).transpose(0, 2, 1, 3) for a in (q, k, v))
             full = (i + 1) % 6 == 0
             q = rotary(rms(q, qn), full)
             k = rotary(rms(k, kn), full)
             y = mx.fast.scaled_dot_product_attention(q, k, v, scale=1 / 16, mask=padding if full else local)
-            x = x + rms(y.transpose(0, 2, 1, 3).reshape(batch, length, -1) @ out, post)
+            y = y.transpose(0, 2, 1, 3).reshape(batch, length, -1)
+            x = x + rms(_linear(y, out) if isinstance(out, tuple) else y @ out, post)
             y = _linear(rms(x, pre_ffn).astype(self.dtype), gate_up)
             gate, up = mx.split(y, 2, axis=-1)
             gate = gate.astype(mx.float32)
@@ -139,7 +140,13 @@ class BreezeTextEncoder:
             gate = gate * (1 + mx.tanh(0.7978845608028654 * (gate + 0.044715 * gate**3))) * 0.5
             y = _linear((gate * up).astype(self.dtype), down)
             x = x + rms(y, post_ffn)
-        result = rms(x, self.final_norm).astype(self.dtype) @ self.projection
+        x = rms(x, self.final_norm).astype(self.dtype)
+        if isinstance(self.layers[0][1], tuple):
+            from .precise import product
+
+            result = product(x, self.projection)
+        else:
+            result = x @ self.projection
         value = np.asarray(result.astype(mx.float32))
         if not np.isfinite(value).all():
             raise RuntimeError("Breeze 文本编码结果包含非有限值")

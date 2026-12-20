@@ -25,7 +25,7 @@ def pack(w, bits, group=32):
         return (mx.contiguous(w),)
     if bits in {"mxfp4", "mxfp8"}:
         return mx.quantize(w, group_size=32, bits=int(bits[-1]), mode=bits)
-    if bits not in (3, 4, 6, 8):
+    if bits not in (2, 3, 4, 6, 8):
         raise ValueError(f"Unsupported precision: {bits}")
     return mx.quantize(w, bits=bits, group_size=group)
 
@@ -38,7 +38,7 @@ def calibrated(w, bits, power):
     supplied by the offline evaluator, never derived from an end user's voice.
     """
     group = 32
-    if bits not in (4, 6, 8) or power.shape != (w.shape[-1],):
+    if bits not in (2, 3, 4, 6, 8) or power.shape != (w.shape[-1],):
         raise ValueError("Wrong precision or input dimension for calibration")
     encoded, scales, biases = pack(w, bits, group)
     weights = power.astype(mx.float32).reshape(1, -1, group)
@@ -140,7 +140,7 @@ def layer(src, stage, i, dtype, schedule, powers=None):
     gate_up = mx.concatenate([gate, up])
     packed = []
     for idx, (w, bits) in enumerate(zip((qkv, out, gate_up, down), schedule, strict=True)):
-        if powers is not None and bits in (4, 6, 8):
+        if powers is not None and bits in (2, 3, 4, 6, 8):
             packed.append(calibrated(w, bits, mx.array(powers[f"{stage}.{i}.{idx}"])))
         else:
             packed.append(pack(w, bits))
@@ -188,7 +188,47 @@ def table(path, src, key):
     np.save(path, raw, allow_pickle=False)
 
 
-def convert(b, original: Path, mode: str, plan: Path | None, calibration: Path | None, *, mimi=False):
+def index_bfloat(weight):
+    from .dictionary import subdivide
+
+    if weight.dtype != mx.bfloat16:
+        raise ValueError("Expected original BF16 input")
+    words = np.asarray(mx.contiguous(weight).view(mx.uint16))
+    return tuple(mx.array(v) for v in subdivide(words))
+
+
+def indexed_layer(tensors, *, full=False):
+    """Replace four original BF16 matrices with verified, reversible storage."""
+    parts = list(tensors)
+    for index in (1, 4, 6, 7):
+        projection = parts[index]
+        if len(projection) != 1 or projection[0].dtype != mx.bfloat16:
+            raise ValueError("Only an original BF16 projection can be indexed")
+        parts[index] = index_bfloat(projection[0])
+    if full:
+        for index in (0, 2, 3, 5):
+            if parts[index] is not None:
+                parts[index] = parts[index].astype(mx.float32)
+    return tuple(parts)
+
+
+def index_stage(mode, stage):
+    """Select only the short, within-frame branch when prompt prefill must stay dense."""
+    if mode == "bf16-indexed-depth":
+        return stage in {"breeze_depth", "s2_fast"}
+    return mode in {"bf16-indexed", "bf16-indexed-fp32"}
+
+
+def convert(
+    b, original: Path, mode: str, plan: Path | None, calibration: Path | None, *, mimi=False, fp32_dac=False
+):
+    requested = mode
+    full = mode == "bf16-indexed-fp32"
+    indexed = any(index_stage(mode, stage) for stage in NATIVE_MODELS)
+    if indexed:
+        if plan or calibration:
+            raise ValueError("Reversible indexing does not use a precision plan or calibration")
+        mode = "bf16"
     mx.set_cache_limit(128 << 20)
     src = Tensors(original, b.sources["upstream"])
     override = json.loads(plan.read_bytes()) if plan else {}
@@ -212,33 +252,41 @@ def convert(b, original: Path, mode: str, plan: Path | None, calibration: Path |
         stages = ("s2_slow", "s2_fast")
         from .s2_codec import convert as export_s2_codec
 
-        export_s2_codec(b, original)
+        export_s2_codec(b, original, full=fp32_dac)
     else:
         from .breeze import frontend
 
         if mimi:
             from .mimi import pack_mimi
 
-            pack_mimi(b,original)
-        frontend(b, src, mode,mimi=mimi)
+            pack_mimi(b, original)
+        frontend(b, src, mode, mimi=mimi, index_text=full)
         stages = ("breeze_backbone", "breeze_depth")
         from .qwen_codec import pack_breeze
 
-        pack_breeze(b, original)
+        pack_breeze(b, original, full=fp32_dac)
     precision = {"tables": "BF16", "decoder": "FP16/FP32", "encoder": "FP32"}
+    if fp32_dac:
+        precision["decoder"] = "FP32"
     if mimi:
-        precision["encoder"]="Mimi MLX FP32"
+        precision["encoder"] = "Mimi MLX FP32"
     for stage in stages:
         count = _MODELS[NATIVE_MODELS[stage]].blocks
         dtype, schedule = plan_for(mode, stage, count, override)
-        state = heads(src, stage, dtype)
+        compute = mx.float32 if full else dtype
+        state = heads(src, stage, compute)
         state["layers"] = (layer(src, stage, i, dtype, row, stats) for i, row in enumerate(schedule))
-        precision[stage] = dict(compute=str(dtype), projections=schedule)
+        precision[stage] = dict(compute=str(compute), projections=schedule)
+        if index_stage(requested, stage):
+            state["layers"] = (indexed_layer(item, full=full) for item in state["layers"])
+            precision[stage]["storage"] = "BF16 / reversible uint12 dictionary"
         b.pack(stage, state, dict(**precision[stage], group_size=32, order=["qkv", "out", "gate_up", "down"]))
         del state
     if not s2:
-        precision["text"] = "BF16/FP32" if mode == "bf16" else "FP16/FP32"
+        precision["text"] = "BF16 indexed / FP32" if full else ("BF16/FP32" if mode == "bf16" else "FP16/FP32")
     from streamvox.assets.verified_files import cached_sha256
 
     extra = {"calibration_sha256": cached_sha256(calibration)} if calibration else {}
-    b.finish(precision, mode=mode, **extra)
+    if indexed and not full:
+        extra["requires"] = ["bfloat-simd"]
+    b.finish(precision, mode=requested, **extra)

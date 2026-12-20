@@ -9,6 +9,7 @@ import mlx.core as mx
 from .sampling import sample
 
 from .precise import product
+from .voxcpm_linear import packed_mode
 
 # An input row stays in registers while fetching four output rows. The BF16->FP32
 # expansion is exact and local to a thread. No expanded weight tensor is allocated.
@@ -20,7 +21,7 @@ _VECTOR = """
         const float4 input(x[i], x[i+1], x[i+2], x[i+3]);
         for (uint j = 0; j < 4; ++j) {
             const uint k = (n + j) * K + i;
-            const float4 weight(w[k], w[k+1], w[k+2], w[k+3]);
+            /*LOAD_VECTOR*/
             a[j] += dot(input, weight);
         }
     }
@@ -37,24 +38,48 @@ _MATRIX = """
     simdgroup_float8x8 acc = make_filled_simdgroup_matrix<float, 8>(0.0f);
     for (uint i = 0; i < K; i += 8) {
         simdgroup_float8x8 a, wt;
-        simdgroup_matrix<bfloat, 8, 8> raw;
         simdgroup_load(a, x + row*K+i, K);
-        simdgroup_load(raw, w + col*K+i, K, ulong2(0,0), true);
-        wt.thread_elements()[0] = float(raw.thread_elements()[0]);
-        wt.thread_elements()[1] = float(raw.thread_elements()[1]);
+        /*LOAD_TILE*/
         simdgroup_multiply_accumulate(acc, a, wt, acc);
     }
     simdgroup_store(acc, y + row*N+col, N);
 """
 
 
-@lru_cache(maxsize=2)
-def _kernel(single):
+_NATIVE = """
+        simdgroup_matrix<bfloat, 8, 8> raw;
+        simdgroup_load(raw, w + col*K+i, K, ulong2(0,0), true);
+        wt.thread_elements()[0] = float(raw.thread_elements()[0]);
+        wt.thread_elements()[1] = float(raw.thread_elements()[1]);
+"""
+
+# Each fragment holds a pair of columns in the transposed matrix.
+_BITS = """
+        const uint lane = thread_index_in_simdgroup;
+        const uint r = ((lane >> 1) & 3) + ((lane >> 2) & 4);
+        const uint c = ((lane >> 1) & 4) + 2 * (lane & 1);
+        const uint p = (col + c) * K + i + r;
+        wt.thread_elements()[0] = as_type<float>(uint(w[p]) << 16);
+        wt.thread_elements()[1] = as_type<float>(uint(w[p+K]) << 16);
+"""
+
+
+@lru_cache(maxsize=4)
+def _kernel(single, mode):
+    if single:
+        load = (
+            "const float4 weight(w[k], w[k+1], w[k+2], w[k+3]);"
+            if mode == "native"
+            else "const float4 weight = as_type<float4>(uint4(w[k], w[k+1], w[k+2], w[k+3]) << 16);"
+        )
+        source = _VECTOR.replace("/*LOAD_VECTOR*/", load)
+    else:
+        source = _MATRIX.replace("/*LOAD_TILE*/", _NATIVE if mode == "native" else _BITS)
     return mx.fast.metal_kernel(
-        name="streamvox_bf16_gemv" if single else "streamvox_bf16_gemm",
+        name=("streamvox_bf16_gemv_" if single else "streamvox_bf16_gemm_") + mode,
         input_names=["x", "w", "b"] if single else ["x", "w"],
         output_names=["y"],
-        source=_VECTOR if single else _MATRIX,
+        source=source,
         header="#include <metal_simdgroup_matrix>\n",
     )
 
@@ -63,12 +88,22 @@ def linear(x, weights):
     w, bias = weights
     if w.dtype != mx.bfloat16 or x.dtype != mx.float32:
         return mx.addmm(bias, x, w.T)
+    mode = packed_mode()
+    if mode is None:
+        raise ValueError("此设备不支持已打包的 BF16 投影")
+    return _project(x, weights, mode)
+
+
+def _project(x, weights, mode):
+    w, bias = weights
+    if mode == "bits":
+        w = w.view(mx.uint16)
     n, k = w.shape
-    m = x.size // k
-    if k % 128 or n % 8 or x.shape[-1] != k:
+    if not x.size or k % 128 or not n or n % 8 or x.shape[-1] != k or n * k >= 2**32:
         raise ValueError("MOSS 投影尺寸不符")
+    m = x.size // k
     if m == 1:
-        return _kernel(True)(
+        return _kernel(True, mode)(
             inputs=[x, w, bias],
             template=[("K", k)],
             grid=(32, n // 4, 1),
@@ -80,7 +115,7 @@ def linear(x, weights):
     rows = x.reshape(m, k)
     if size > m:
         rows = mx.pad(rows, ((0, size - m), (0, 0)))
-    y = _kernel(False)(
+    y = _kernel(False, mode)(
         inputs=[rows, w],
         template=[("N", n), ("K", k)],
         grid=(4 * n, size // 8, 1),
@@ -141,6 +176,8 @@ class MossNetwork:
     def __init__(self, path):
         from .checkpoint import load_component
 
+        if not packed_mode():
+            raise ValueError("此设备不支持 MOSS BF16 投影")
         state = load_component(path, "moss_transformer", {"main", "final", "local", "tail", "text", "audio"})
         self.main, self.final = state["main"], state["final"]
         self.local, self.tail = state["local"], state["tail"]

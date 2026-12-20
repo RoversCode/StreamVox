@@ -1,4 +1,4 @@
-"""VoxCPM2 原始 FP16 AudioVAE 的参考编码与 48 kHz 有状态解码。"""
+"""VoxCPM2 AudioVAE 的参考编码与 48 kHz 有状态解码。"""
 
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ import numpy as np
 
 from .checkpoint import is_checkpoint, load_component
 from .weights import read_weights
+from .precise import projection
 
 _ENCODER = "07c67c215ca853b1097eca342ba46bfbca27dba7ab17e5d1d9e7aef2821b1f70"
 _DECODER = "3d589135cbc10c64c1a8fd7a517a00bcfa8ff10612af020d3d9d58035eeb9498"
@@ -24,7 +25,7 @@ def _weights(path: Path, encoder: bool):
     for name, array in raw.items():
         if not name.startswith(prefix):
             continue
-        key = name[len(prefix):]
+        key = name[len(prefix) :]
         if key.endswith(".weight_g"):
             continue
         if key.endswith(".weight_v"):
@@ -75,7 +76,7 @@ class AudioEncoder:
             if weight.dtype != x.dtype:
                 x = x.astype(weight.dtype)
             if weight.shape[1] == 1:
-                return x @ weight[:, 0, :].T + w[p + ".bias"]
+                return projection(x, weight[:, 0, :].T) + w[p + ".bias"]
             left = (weight.shape[1] - 1) * dilation + 1 - stride
             x = mx.pad(x, ((0, 0), (left, 0), (0, 0)))
             return mx.conv1d(x, weight, stride=stride, dilation=dilation, groups=groups) + w[p + ".bias"]
@@ -88,8 +89,8 @@ class AudioEncoder:
             parts = []
             for i in range(0, audio.shape[2], 28 * 2560):
                 begin = max(0, i - 4 * 2560)
-                output = self._encode(audio[:, :, begin:i + 28 * 2560], w)
-                parts.append(output[:, (i - begin) // 2560:])
+                output = self._encode(audio[:, :, begin : i + 28 * 2560], w)
+                parts.append(output[:, (i - begin) // 2560 :])
             return np.concatenate(parts, axis=1)
         x = conv(mx.array(audio.transpose(0, 2, 1), dtype=w["block.0.weight"].dtype), "block.0")
         for i, stride in enumerate((2, 5, 8, 8), 1):
@@ -121,6 +122,9 @@ class AudioDecoder:
 
     def __init__(self, path: Path):
         self.w = _weights(path, False)
+        self.dtype = self.w["model.0.weight"].dtype
+        if self.dtype not in (mx.float16, mx.float32):
+            raise ValueError("VoxCPM2 声码器的参数精度不符")
         self.shapes = {"state_00_model_0": (1, 64, 6)}
         for i in range(2, 8):
             channels = 2048 >> (i - 2)
@@ -133,19 +137,18 @@ class AudioDecoder:
         self._step = None
 
     def reset_states_zero(self):
-        self.states = [mx.zeros(shape, dtype=mx.float16) for shape in self.shapes.values()]
+        self.states = [mx.zeros(shape, dtype=self.dtype) for shape in self.shapes.values()]
 
     def load_initial_states(self, initial):
         if set(initial) != set(self.shapes) or any(initial[k].shape != s for k, s in self.shapes.items()):
             raise ValueError("VoxCPM2 声码器历史形状不匹配")
-        self.states = [mx.array(initial[key], dtype=mx.float16) for key in self.shapes]
+        self.states = [mx.array(initial[key], dtype=self.dtype) for key in self.shapes]
 
     def snapshot_states(self):
         if self.states is None:
             self.reset_states_zero()
         return {
-            k: np.asarray(v, dtype=np.float32).copy()
-            for k, v in zip(self.shapes, self.states, strict=True)
+            k: np.asarray(v, dtype=np.float32).copy() for k, v in zip(self.shapes, self.states, strict=True)
         }
 
     def _decode(self, x, states):
@@ -155,13 +158,13 @@ class AudioDecoder:
         def history(x):
             old = states[len(new)]
             z = mx.concatenate([old.transpose(0, 2, 1), x], axis=1)
-            new.append(mx.contiguous(z[:, -old.shape[-1]:].transpose(0, 2, 1)))
+            new.append(mx.contiguous(z[:, -old.shape[-1] :].transpose(0, 2, 1)))
             return z
 
         def conv(x, p, dilation=1, groups=1):
             weight = w[p + ".weight"]
             if weight.shape[1] == 1:
-                return x @ weight[:, 0].T + w[p + ".bias"]
+                return projection(x, weight[:, 0].T) + w[p + ".bias"]
             return mx.conv1d(history(x), weight, dilation=dilation, groups=groups) + w[p + ".bias"]
 
         x = conv(conv(x, "model.0", groups=64), "model.1")
@@ -171,7 +174,7 @@ class AudioDecoder:
             block = f"model.{i}.block."
             data = history(_snake(x, w[block + "0.alpha"]))
             # 转置卷积核长恰为步长的两倍。拼接相邻两半并裁去左右各一步。
-            a, b = mx.split(data @ w[block + "1.weight"], 2, axis=-1)
+            a, b = mx.split(projection(data, w[block + "1.weight"]), 2, axis=-1)
             x = (a[:, 1:] + b[:, :-1]).reshape(1, x.shape[1] * stride, -1) + w[block + "1.bias"]
             for j, dilation in enumerate((1, 3, 9), 2):
                 p = block + f"{j}.block."
@@ -190,7 +193,7 @@ class AudioDecoder:
             self._step = mx.compile(self._decode)
         if self.states is None:
             self.reset_states_zero()
-        patch = mx.array(feeds["latent_patch"], dtype=mx.float16)
+        patch = mx.array(feeds["latent_patch"], dtype=self.dtype)
         if patch.shape != (1, 4, 64):
             raise ValueError("VoxCPM2 音频块形状错误")
         pcm, self.states = self._step(patch, self.states)

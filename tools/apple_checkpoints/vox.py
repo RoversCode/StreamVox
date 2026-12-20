@@ -114,37 +114,107 @@ def encoder_precision(key):
     return "float16"
 
 
-def original_encoder(builder, original):
-    """Fold weight norm once from upstream. Retain the early FP32 layers and FP32 periodic coefficients."""
+def original_encoder(builder, original, *, full=False):
+    """Fold weight norm once from upstream, always preserving the first strides and periodic coefficients."""
     import mlx.core as mx
     import torch
     from .export import verified_weight
 
-    src=builder.sources["upstream"]
-    raw=verified_weight(original,src,"audiovae.pth")
-    obj=torch.load(raw,weights_only=True,map_location="cpu")
-    data=obj.get("state_dict",obj)
-    params={}
-    for name,t in data.items():
-        if not name.startswith("encoder.") or name.startswith("encoder.fc_logvar.") or name.endswith(".weight_g"):
+    src = builder.sources["upstream"]
+    raw = verified_weight(original, src, "audiovae.pth")
+    obj = torch.load(raw, weights_only=True, map_location="cpu")
+    data = obj.get("state_dict", obj)
+    params = {}
+    for name, t in data.items():
+        if (
+            not name.startswith("encoder.")
+            or name.startswith("encoder.fc_logvar.")
+            or name.endswith(".weight_g")
+        ):
             continue
-        key=name.removeprefix("encoder.")
-        if t.dtype!=torch.float32:
+        key = name.removeprefix("encoder.")
+        if t.dtype != torch.float32:
             raise ValueError(f"Unexpected original precision: {name}")
         if key.endswith(".weight_v"):
-            t=torch._weight_norm(t,data[name.removesuffix("_v")+"_g"],0)
-            key=key.removesuffix("_v")
-            t=t.transpose(1,2).contiguous()
+            t = torch._weight_norm(t, data[name.removesuffix("_v") + "_g"], 0)
+            key = key.removesuffix("_v")
+            t = t.transpose(1, 2).contiguous()
         elif key.endswith(".alpha"):
-            t=t.reshape(-1)
+            t = t.reshape(-1)
         elif not key.endswith(".bias"):
             raise ValueError(f"Unexpected layer: {name}")
-        dtype=mx.float32 if encoder_precision(key)=="float32" else mx.float16
-        params[key]=mx.array(t.numpy(),dtype=dtype)
-    if len(params)!=88 or params["block.0.weight"].shape!=(128,7,1) or params["fc_mu.weight"].shape!=(64,3,2048):
+        dtype = mx.float32 if full or encoder_precision(key) == "float32" else mx.float16
+        params[key] = mx.array(t.numpy(), dtype=dtype)
+    if (
+        len(params) != 88
+        or params["block.0.weight"].shape != (128, 7, 1)
+        or params["fc_mu.weight"].shape != (64, 3, 2048)
+    ):
         raise ValueError(f"Unexpected VoxCPM2 encoder structure ({len(params)} tensors)")
     mx.eval(params)
-    builder.pack("vox_encoder",{"w":params},{
-        "file":"audiovae.pth","sha256":src["files"]["audiovae.pth"]["sha256"],
-        "layout":"NLC","fp32":["block.0","block.1","block.2","*.alpha"],
-    })
+    builder.pack(
+        "vox_encoder",
+        {"w": params},
+        {
+            "file": "audiovae.pth",
+            "sha256": src["files"]["audiovae.pth"]["sha256"],
+            "layout": "NLC",
+            "fp32": ["*"] if full else ["block.0", "block.1", "block.2", "*.alpha"],
+        },
+    )
+
+
+def original_decoder(builder, original):
+    """Pack the upstream FP32 causal 48 kHz path, retaining convolution weights and biases."""
+    import mlx.core as mx
+    import torch
+    from .export import verified_weight
+
+    source = builder.sources["upstream"]
+    raw = verified_weight(original, source, "audiovae.pth")
+    payload = torch.load(raw, weights_only=True, map_location="cpu")
+    state = payload.get("state_dict", payload)
+    bins = state["decoder.sr_bin_boundaries"].reshape(-1)
+    if bins.tolist() != [20000, 30000, 40000]:
+        raise ValueError("Unexpected VoxCPM2 output sample rate bins")
+    index = int((bins < 48000).sum())
+    params = {}
+    for name, tensor in state.items():
+        if not name.startswith("decoder.") or name.endswith(".weight_g") or name == "decoder.sr_bin_boundaries":
+            continue
+        key = name.removeprefix("decoder.")
+        if tensor.dtype != torch.float32:
+            raise ValueError(f"Unexpected original precision: {name}")
+        if key.endswith(".weight_v"):
+            tensor = torch._weight_norm(tensor, state[name.removesuffix("_v") + "_g"], 0)
+            key = key.removesuffix("_v")
+            tensor = tensor.transpose(1, 2).contiguous()
+            if key.endswith(".block.1.weight") and key.count(".block.") == 1:
+                tensor = tensor.reshape(tensor.shape[0], -1)
+        elif key.endswith(".alpha"):
+            tensor = tensor.reshape(-1)
+        elif key.startswith("sr_cond_model.") and key.endswith("_embed.weight"):
+            if len(tensor) != len(bins) + 1:
+                raise ValueError(f"Invalid rate table: {name}")
+            tensor = tensor[index]
+        elif not key.endswith(".bias"):
+            raise ValueError(f"Unexpected layer: {name}")
+        params[key] = mx.array(tensor.numpy())
+    if (
+        len(params) != 145
+        or params["model.0.weight"].shape != (64, 7, 1)
+        or params["model.9.weight"].shape != (1, 7, 32)
+    ):
+        raise ValueError(f"Unexpected VoxCPM2 decoder structure ({len(params)} tensors)")
+    mx.eval(params)
+    builder.pack(
+        "vox_decoder",
+        {"w": params},
+        {
+            "file": "audiovae.pth",
+            "sha256": source["files"]["audiovae.pth"]["sha256"],
+            "layout": "NLC",
+            "fp32": ["*"],
+            "sample_rate": 48000,
+        },
+    )

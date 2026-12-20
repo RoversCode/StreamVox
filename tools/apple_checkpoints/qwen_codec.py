@@ -113,7 +113,7 @@ def _pack(checkpoint, dtype):
     return {"books": books, "w": weights, "snake": snake, "mats": mats, "rotary": mx.array(freq)}
 
 
-def pack_breeze(b, original):
+def pack_breeze(b, original, *, full=False):
     """Breeze uses the same Qwen codec checkpoint, with FP32 codebook reductions."""
     from safetensors import safe_open
 
@@ -121,7 +121,7 @@ def pack_breeze(b, original):
     pin = b.sources["upstream"]
     weight = verified_weight(original, pin, filename)
     with safe_open(weight, framework="np") as handle:
-        raw = _pack(handle, mx.float16)
+        raw = _pack(handle, mx.float32 if full else mx.float16)
         # Keep the established FP32 codebook interface of the Breeze graph.
         project = []
         books = []

@@ -6,7 +6,7 @@ import mlx.core as mx
 from .export import verified_weight
 
 
-def convert(b, original):
+def convert(b, original, *, full=False):
     import torch
 
     source = b.sources["upstream"]
@@ -15,8 +15,10 @@ def convert(b, original):
     if len(weights) != 541:
         raise ValueError("Unexpected S2 codec revision")
     meta = {"file": "codec.pth", "sha256": source["files"]["codec.pth"]["sha256"], "layout": "causal-nlc-1"}
+    if full:
+        meta = dict(meta, compute="FP32")
     for enc in (True, False):
-        b.pack("s2_encoder" if enc else "s2_decoder", state(weights, encoder=enc), meta)
+        b.pack("s2_encoder" if enc else "s2_decoder", state(weights, encoder=enc, full=full), meta)
 
 
 def state(weights, *, encoder, full=False):

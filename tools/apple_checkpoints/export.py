@@ -187,7 +187,7 @@ def pack_codec(b: Builder, name: str):
         model.close()
 
 
-def pack_vox(b: Builder, *, original=None, reference_encoder=None):
+def pack_vox(b: Builder, *, original=None, reference_encoder=None, full=False):
     import numpy as np
     from streamvox.backends.apple.voxcpm import _LocalTransformer
     from streamvox.backends.apple.voxcpm_linear import supports_packed_weights
@@ -227,7 +227,11 @@ def pack_vox(b: Builder, *, original=None, reference_encoder=None):
         if component == "vox_encoder" and reference_encoder is not None:
             from .vox import original_encoder
 
-            original_encoder(b, reference_encoder)
+            original_encoder(b, reference_encoder, full=full)
+        elif component == "vox_decoder" and full:
+            from .vox import original_decoder
+
+            original_decoder(b, reference_encoder)
         elif component in {"vox_encoder", "vox_decoder"}:
             b.pack(component, {"w": _weights(path, component == "vox_encoder")}, meta)
         else:
@@ -243,9 +247,9 @@ def pack_vox(b: Builder, *, original=None, reference_encoder=None):
             "base_lm": precision,
             "residual_lm": precision,
             "LocEnc/LocDiT": "FP32, lossless bfloat storage",
-            "AudioVAE": (
-                "FP32 first two encoder strides, FP16/FP32 thereafter" if reference_encoder else "FP16/FP32"
-            ),
+            "AudioVAE": "FP32"
+            if full
+            else ("FP32 first two encoder strides, FP16/FP32 thereafter" if reference_encoder else "FP16/FP32"),
             "table": "BF16 (bit-exact)",
         },
         requires=["bfloat-simd"],
@@ -266,8 +270,11 @@ def main():
     p.add_argument("--upstream", type=Path, help="directory of original files from the pinned revision")
     p.add_argument("--audio-tokenizer", type=Path, help="pinned MOSS-Audio-Tokenizer-Nano directory")
     p.add_argument("--mode", default="bf16")
-    p.add_argument("--speaker",action="store_true",help="Pack original Qwen3-TTS ECAPA weights for Metal")
-    p.add_argument("--mimi",action="store_true",help="Pack the pinned 24 kHz reference encoder for Metal")
+    p.add_argument("--speaker", action="store_true", help="Pack original Qwen3-TTS ECAPA weights for Metal")
+    p.add_argument("--mimi", action="store_true", help="Pack the pinned 24 kHz reference encoder for Metal")
+    p.add_argument(
+        "--fp32-dac", action="store_true", help="Keep S2, Breeze or VoxCPM2 waveform projections in FP32"
+    )
     p.add_argument("--plan", type=Path, help="per-layer projection bit schedule")
     p.add_argument("--calibration", type=Path, help="second moments from held-out activation collection")
     args = p.parse_args()
@@ -276,8 +283,12 @@ def main():
         if (args.bundle / "manifest.json").is_file()
         else "qwen3-asr-0.6b"
     )
-    if args.mimi and not (args.upstream and (model=="breeze-tts-2-gguf" or
-              (model.startswith("qwen3-tts-") and args.mode!="reuse"))):
+    if args.fp32_dac and model not in ("s2-pro-4b-gguf", "breeze-tts-2-gguf", "voxcpm2-gguf"):
+        p.error("--fp32-dac requires S2-Pro, Breeze or VoxCPM2")
+    if args.mimi and not (
+        args.upstream
+        and (model == "breeze-tts-2-gguf" or (model.startswith("qwen3-tts-") and args.mode != "reuse"))
+    ):
         p.error("--mimi requires Qwen3-TTS or Breeze and the original --upstream weights")
     if args.speaker and not (args.mimi and model.startswith("qwen3-tts-")):
         p.error("--speaker requires Qwen3-TTS and --mimi")
@@ -294,14 +305,19 @@ def main():
         elif b.model in {"s2-pro-4b-gguf", "breeze-tts-2-gguf"}:
             from .voice import convert
 
-            convert(b, args.upstream, args.mode, args.plan, args.calibration, mimi=args.mimi)
+            convert(
+                b, args.upstream, args.mode, args.plan, args.calibration, mimi=args.mimi, fp32_dac=args.fp32_dac
+            )
         elif b.model == "voxcpm2-gguf":
-            if args.mode in {"bf16-reference","q8-reference"} and not args.upstream:
+            if args.mode in {"bf16-reference", "q8-reference"} and not args.upstream:
                 p.error("VoxCPM2 original tensors require --upstream")
+            if args.fp32_dac and args.mode not in {"bf16-reference", "q8-reference"}:
+                p.error("Full VoxCPM2 AudioVAE requires a reference mode")
             pack_vox(
                 b,
+                full=args.fp32_dac,
                 original=args.upstream if args.mode == "bf16-reference" else None,
-                reference_encoder=args.upstream if args.mode in {"bf16-reference","q8-reference"} else None,
+                reference_encoder=args.upstream if args.mode in {"bf16-reference", "q8-reference"} else None,
             )
         elif b.model.startswith("qwen3-tts-"):
             if args.mode == "reuse":
@@ -309,7 +325,7 @@ def main():
             else:
                 from .qwen import convert
 
-                convert(b, args.upstream, args.mode, mimi=args.mimi,speaker=args.speaker)
+                convert(b, args.upstream, args.mode, mimi=args.mimi, speaker=args.speaker)
         else:
             raise ValueError(f"Unsupported model: {b.model}")
     print(checked_sha256(b.target / "manifest.json"), b.target)

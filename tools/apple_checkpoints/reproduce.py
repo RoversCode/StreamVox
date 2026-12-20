@@ -49,7 +49,7 @@ def reproduce(args):
     ):
         raise ValueError("Select a new, separate output directory")
     specs = source_for(args.model)
-    if args.upstream is None and (args.model!="voxcpm2-gguf" or r["mode"].endswith("-reference")):
+    if args.upstream is None and (args.model != "voxcpm2-gguf" or r["mode"].endswith("-reference")):
         raise ValueError("Pass --upstream for the original model")
     if "audio_tokenizer" in specs and args.audio_tokenizer is None:
         raise ValueError("Pass --audio-tokenizer for the original MOSS codec")
@@ -71,6 +71,8 @@ def reproduce(args):
         ]
         if r.get("speaker"):
             cmd.append("--speaker")
+        if r.get("fp32_dac"):
+            cmd.append("--fp32-dac")
         if r.get("mimi"):
             cmd.append("--mimi")
         if args.upstream:

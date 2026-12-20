@@ -55,11 +55,17 @@ def product(x, weight):
     return y[:, :m, :n].reshape(*x.shape[:-1], n)
 
 
+def projection(x, weight):
+    """Respect FP32 decoder projections without changing global MLX settings."""
+    return product(x, weight) if x.dtype == mx.float32 else x @ weight
+
+
 @lru_cache(maxsize=1)
 def _tiny_projection():
     return mx.fast.metal_kernel(
         name="streamvox_row_pair",
-        input_names=["x", "w"], output_names=["y"],
+        input_names=["x", "w"],
+        output_names=["y"],
         source="""
             const uint n = thread_position_in_grid.y * 4;
             const uint lane = thread_position_in_grid.x;
@@ -89,12 +95,15 @@ def _tiny_projection():
 
 def project_half(x, weight):
     """FP16 权重驻留，1 或 2 行输入共用读带宽，门控异常值及累加全程 FP32。"""
-    n,k=weight.shape
-    m=x.size//k
-    if m not in (1,2) or x.shape[-1]!=k or k%128 or n%4 or weight.dtype not in (mx.float16,mx.bfloat16):
+    n, k = weight.shape
+    m = x.size // k
+    if m not in (1, 2) or x.shape[-1] != k or k % 128 or n % 4 or weight.dtype not in (mx.float16, mx.bfloat16):
         raise ValueError("Unsupported projection geometry")
     return _tiny_projection()(
-        inputs=[x.astype(mx.float32), weight], template=[("M",m),("N",n),("K",k)],
-        grid=(32,n//4,1), threadgroup=(32,1,1),
-        output_shapes=[(*x.shape[:-1],n)],output_dtypes=[mx.float32],
+        inputs=[x.astype(mx.float32), weight],
+        template=[("M", m), ("N", n), ("K", k)],
+        grid=(32, n // 4, 1),
+        threadgroup=(32, 1, 1),
+        output_shapes=[(*x.shape[:-1], n)],
+        output_dtypes=[mx.float32],
     )[0]

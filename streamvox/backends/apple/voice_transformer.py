@@ -67,8 +67,10 @@ _MODELS = {
 }
 
 NATIVE_MODELS = {
-    "s2_slow": "slow_hf_q8_0.gguf", "s2_fast": "fast_hf_q8_0.gguf",
-    "breeze_backbone": "backbone.gguf", "breeze_depth": "depth.gguf",
+    "s2_slow": "slow_hf_q8_0.gguf",
+    "s2_fast": "fast_hf_q8_0.gguf",
+    "breeze_backbone": "backbone.gguf",
+    "breeze_depth": "depth.gguf",
 }
 
 # S2 的输出为共享的文本嵌入矩阵。只有这段连续的语音标记和结束符参与抽样。
@@ -313,9 +315,15 @@ def _matrices(parts, bits, group_size, importance=None):
 def _linear(x, weights):
     if len(weights) == 1:
         return x @ weights[0].T
+    if len(weights) == 3 and weights[1].dtype == mx.uint16:
+        from .indexed import project_bf16
+
+        return project_bf16(x, weights)
     bits = weights[0].shape[-1] * 32 // x.shape[-1]
     if len(weights) == 2:
-        return mx.quantized_matmul(x, *weights, bits=bits, group_size=32, mode="mxfp8" if bits == 8 else "mxfp4")
+        return mx.quantized_matmul(
+            x, *weights, bits=bits, group_size=32, mode="mxfp8" if bits == 8 else "mxfp4"
+        )
     return mx.quantized_matmul(x, *weights, bits=bits, group_size=x.shape[-1] // weights[1].shape[-1])
 
 
@@ -361,10 +369,13 @@ class VoiceTransformer:
             self.rotary_freqs = state["rotary_freqs"]
             self.dtype = self.norm.dtype
             self.head_rows = self.output.shape[0]
-            expected = {"s2_slow": 4097, "s2_fast": 4096, "breeze_backbone": 2052, "breeze_depth": 15*2051}
-            if (len(self.layers) != spec.blocks or self.norm.shape != (spec.width,)
-                    or self.output.shape != (expected[component], spec.width)
-                    or (self.rotary_freqs is not None) != self.is_depth):
+            expected = {"s2_slow": 4097, "s2_fast": 4096, "breeze_backbone": 2052, "breeze_depth": 15 * 2051}
+            if (
+                len(self.layers) != spec.blocks
+                or self.norm.shape != (spec.width,)
+                or self.output.shape != (expected[component], spec.width)
+                or (self.rotary_freqs is not None) != self.is_depth
+            ):
                 raise ValueError("原生自回归层与输出词表不符")
             if self.is_depth:
                 self.rotary_base = None
@@ -426,9 +437,14 @@ class VoiceTransformer:
             return _matrices([w[k] for k in names], 8, 32)
 
         return (
-            norm("attn_norm"), combine("attn_q", "attn_k", "attn_v"),
-            norm("attn_q_norm"), norm("attn_k_norm"), combine("attn_output"),
-            norm("ffn_norm"), combine("ffn_gate", "ffn_up"), combine("ffn_down"),
+            norm("attn_norm"),
+            combine("attn_q", "attn_k", "attn_v"),
+            norm("attn_q_norm"),
+            norm("attn_k_norm"),
+            combine("attn_output"),
+            norm("ffn_norm"),
+            combine("ffn_gate", "ffn_up"),
+            combine("ffn_down"),
         )
 
     def _rotate(self, x, offset):

@@ -9,6 +9,7 @@ import numpy as np
 
 from .checkpoint import is_checkpoint, load_component
 from .weights import read_weights
+from .precise import projection
 
 _DIGEST = "00b6701e8214fd1dd6f9f1e13469b2ec766e47d604061098cc6070b36b313787"
 
@@ -22,6 +23,11 @@ class BreezeCodec:
             state = load_component(path, "breeze_decoder", {"books", "mats", "project", "snakes", "w"})
             self.books = state["books"]
             self.mats = state["mats"]
+            if len(self.mats) != 62:
+                raise ValueError("Breeze 解码器矩阵数量不符")
+            self.dtype = self.mats[0].dtype
+            if self.dtype not in (mx.float16, mx.float32) or any(m.dtype != self.dtype for m in self.mats):
+                raise ValueError("Breeze 解码器矩阵精度不一致")
             self.project = state["project"]
             self.snakes = state["snakes"]
             self.w = state["w"]
@@ -82,7 +88,7 @@ class BreezeCodec:
             layer = w[p + ".conv.weight"]
             b = w[p + ".conv.bias"]
             if key is None:
-                return x @ layer[:, 0, :].T + b
+                return projection(x, layer[:, 0, :].T) + b
             old = states[key]
             y = mx.concatenate([old.transpose(0, 2, 1), x], axis=1)
             out["next_" + key] = mx.contiguous(y[:, -old.shape[-1] :, :].transpose(0, 2, 1))
@@ -94,10 +100,10 @@ class BreezeCodec:
             if key is not None:
                 prev = states[key].transpose(0, 2, 1)
                 out["next_" + key] = mx.contiguous(x[:, -1:, :].transpose(0, 2, 1))
-                a, z = mx.split(mx.concatenate([prev, x], 1) @ mat, 2, axis=-1)
+                a, z = mx.split(projection(mx.concatenate([prev, x], 1), mat), 2, axis=-1)
                 y = a[:, 1:] + z[:, :-1]
             else:
-                y = x @ mat
+                y = projection(x, mat)
             return y.reshape(1, x.shape[1] * s, -1) + b
 
         sn = iter(self.snakes)
@@ -108,12 +114,10 @@ class BreezeCodec:
             return x + t * t * b
 
         selected = self.books[mx.arange(16), codes.reshape(-1)]
-        x = (selected[0] @ self.project[0] + mx.sum(selected[1:], axis=0) @ self.project[1]).astype(
-            self.dtype
-        )
+        x = (selected[0] @ self.project[0] + mx.sum(selected[1:], axis=0) @ self.project[1]).astype(self.dtype)
         x = conv(x.reshape(1, 1, 512), "decoder.pre_conv", "pre_conv")
         p = "decoder.pre_transformer."
-        x = x @ self.mats[0] + w[p + "input_proj.bias"]
+        x = projection(x, self.mats[0]) + w[p + "input_proj.bias"]
         # 当前帧加上至多 71 个历史位置。窗口满后仍沿用绝对位置生成旋转编码。
         mask = mx.arange(72) >= 71 - pos
         rms = lambda x, s: mx.fast.rms_norm(x, w[s + ".weight"], 1e-5)
@@ -130,17 +134,17 @@ class BreezeCodec:
             l = p + f"layers.{i}."
             y = rms(x, l + "input_layernorm")
             q, k, v, o, g, u, d = self.mats[1 + i * 7 : 8 + i * 7]
-            q, k, v = rope(y @ q), rope(y @ k), heads(y @ v)
+            q, k, v = rope(projection(y, q)), rope(projection(y, k)), heads(projection(y, v))
             k = mx.concatenate([states["key_" + str(i)][:, :, 1:], k], axis=2)
             v = mx.concatenate([states["value_" + str(i)][:, :, 1:], v], axis=2)
             out["next_key_" + str(i)] = k
             out["next_value_" + str(i)] = v
             a = mx.fast.scaled_dot_product_attention(q, k, v, scale=0.125, mask=mask)
-            x = x + (a.reshape(1, 1, -1) @ o) * w[l + "self_attn_layer_scale.scale"]
+            x = x + (projection(a.reshape(1, 1, -1), o)) * w[l + "self_attn_layer_scale.scale"]
             y = rms(x, l + "post_attention_layernorm")
-            a = y @ g
-            x = x + ((a * mx.sigmoid(a) * (y @ u)) @ d) * w[l + "mlp_layer_scale.scale"]
-        x = rms(x, p + "norm") @ self.mats[57] + w[p + "output_proj.bias"]
+            a = projection(y, g)
+            x = x + (projection((a * mx.sigmoid(a) * (projection(y, u))), d)) * w[l + "mlp_layer_scale.scale"]
+        x = projection(rms(x, p + "norm"), self.mats[57]) + w[p + "output_proj.bias"]
         # 两次两倍上采样和四级带因果残差的转置卷积，总倍率为 1920。
         for i in range(2):
             layer = f"decoder.upsample.{i}."
@@ -148,9 +152,9 @@ class BreezeCodec:
             prefix = layer + "1."
             y = conv(x, prefix + "dwconv", f"upsample_{i}_depthwise", groups=1024)
             y = mx.fast.layer_norm(y, w[prefix + "norm.weight"], w[prefix + "norm.bias"], 1e-6)
-            y = y @ self.mats[58 + i * 2] + w[prefix + "pwconv1.bias"]
+            y = projection(y, self.mats[58 + i * 2]) + w[prefix + "pwconv1.bias"]
             y = y * (1 + mx.erf(y * (2**-0.5))) * 0.5
-            x = x + (y @ self.mats[59 + i * 2] + w[prefix + "pwconv2.bias"]) * w[prefix + "gamma"]
+            x = x + (projection(y, self.mats[59 + i * 2]) + w[prefix + "pwconv2.bias"]) * w[prefix + "gamma"]
         x = conv(x, "decoder.decoder.0", "decoder_pre_conv")
         for i, s in enumerate((8, 5, 4, 3)):
             prefix = f"decoder.decoder.{i + 1}.block."

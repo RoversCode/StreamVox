@@ -29,8 +29,11 @@ class _LocalTransformer:
             state = load_component(path, "vox_locenc" if encoder else "vox_locdit", names)
             if len(state["layers"]) != 12:
                 raise ValueError("VoxCPM2 局部网络层数不匹配")
-            # 预排布矩阵需要 bfloat SIMD，不能当作普通行主序权重加载。
-            if any(layer[1].dtype == mx.bfloat16 for layer in state["layers"]) and not supports_packed_weights():
+            # 预排布矩阵需要支持按块读取 BF16，不能当作普通行主序权重加载。
+            if (
+                any(layer[1].dtype == mx.bfloat16 for layer in state["layers"])
+                and not supports_packed_weights()
+            ):
                 raise ValueError("此设备不支持已打包的 VoxCPM2 投影，请改用通用检查点。")
             for name in names:
                 setattr(self, name, state[name])
@@ -124,7 +127,24 @@ class LocalEncoder(_LocalTransformer):
         return {"locenc_hidden": self.worker.call(self._apply, feeds["patches"])}
 
     def _apply(self, patches):
-        return np.asarray(self._run(mx.array(patches)))
+        batch, time, _, _ = patches.shape
+        total = batch * time
+        if total <= 25:
+            return np.asarray(self._run(mx.array(patches)))
+        # Each four-frame patch attends only to its own special token and
+        # four features. Bound intermediate lifetimes across a long prompt.
+        # A final singleton must still use the prefill reduction order.
+        values = mx.array(patches).reshape(1, total, 4, 64)
+        result = []
+        for start in range(0, total, 25):
+            block = values[:, start : start + 25]
+            size = block.shape[1]
+            if size == 1:
+                block = mx.concatenate([block, block], axis=1)
+            out = self._run(block)[:, :size]
+            mx.eval(out)
+            result.append(out)
+        return np.asarray(mx.concatenate(result, axis=1).reshape(batch, time, -1))
 
 
 class DiffusionEstimator(_LocalTransformer):
@@ -168,7 +188,8 @@ class DiffusionEstimator(_LocalTransformer):
         state = mx.array(x, dtype=mx.float32)
         batch = state.shape[0]
         condition = (
-            product(mx.array(cond).transpose(0, 2, 1), self.cond_proj) + self.weights["estimator.cond_proj.bias"]
+            product(mx.array(cond).transpose(0, 2, 1), self.cond_proj)
+            + self.weights["estimator.cond_proj.bias"]
         )
         condition = mx.concatenate([condition, condition], axis=0)
         mean = mx.array(mu).reshape(batch, -1, 1024)

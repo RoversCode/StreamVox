@@ -101,7 +101,11 @@ def test_public_recipes_pin_the_source_calibration_and_output(tmp_path):
     ):
         item = recipe(name)
         assert re.fullmatch(r"[a-f0-9]{64}", item["expected_manifest_sha256"])
-        if name.startswith(("s2-", "breeze-")):
+        if name.startswith("breeze-"):
+            assert item["license"] and item["mode"] == "bf16-indexed-depth"
+            assert "calibration" not in item and item["mimi"]
+        if name.startswith("s2-"):
+            assert item["fp32_dac"] and item["mode"] == "q8"
             assert set(item["calibration"]) == {"moments.npz", "plan.json"}
             assert item["license"]
             with pytest.raises(ValueError):

@@ -97,7 +97,7 @@ def test_apple_stream_cancel_replay_and_close(tmp_path, monkeypatch, name, stage
             from contextlib import closing
 
             with closing(stream()) as default:
-                assert next(default).size == 2 * 1920
+                assert next(default).size == 1920
                 assert next(default).size == 1920
             with closing(engine.stream(
                 "我在这里，听见你说话了。", voice="test", seed=42,

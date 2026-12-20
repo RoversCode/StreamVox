@@ -3,10 +3,10 @@
 import mlx.core as mx
 import numpy as np
 
-from .voice import table
+from .voice import table, index_bfloat
 
 
-def frontend(b, src, mode, *, mimi=False):
+def frontend(b, src, mode, *, mimi=False, index_text=False):
     if not mimi:
         b.reuse("audio_encoder.onnx")
     for name in ["tokenizer.json", "config.json", "codec_metadata.json"]:
@@ -31,14 +31,16 @@ def frontend(b, src, mode, *, mimi=False):
             gate_up = mx.concatenate([read(f"mlp.{c}_proj") for c in ("gate", "up")])
             values = (
                 scale("pre_self_attn_layernorm"),
-                mx.contiguous(qkv.T),
+                index_bfloat(qkv) if index_text else mx.contiguous(qkv.T),
                 scale("self_attn.q_norm"),
                 scale("self_attn.k_norm"),
-                mx.contiguous(read("self_attn.o_proj").T),
+                index_bfloat(read("self_attn.o_proj"))
+                if index_text
+                else mx.contiguous(read("self_attn.o_proj").T),
                 scale("post_self_attn_layernorm"),
                 scale("pre_feedforward_layernorm"),
-                (gate_up,),
-                (read("mlp.down_proj"),),
+                index_bfloat(gate_up) if index_text else (gate_up,),
+                index_bfloat(read("mlp.down_proj")) if index_text else (read("mlp.down_proj"),),
                 scale("post_feedforward_layernorm"),
             )
             mx.eval(values)
@@ -48,6 +50,10 @@ def frontend(b, src, mode, *, mimi=False):
         special=src.array("text_encoder.embed_tokens.eoi_embedding", mx.float32),
         layers=blocks(),
         final_norm=src.array("text_encoder.norm.weight", mx.float32) + 1,
-        projection=mx.contiguous(src.array("text_encoder_proj.weight", dtype).T),
+        projection=mx.contiguous(src.array("text_encoder_proj.weight", mx.float32 if index_text else dtype).T),
     )
-    b.pack("breeze_text", state, {"model": "T5Gemma2", "dtype": str(dtype), "norm": "FP32"})
+    b.pack(
+        "breeze_text",
+        state,
+        {"model": "T5Gemma2", "dtype": "BF16 indexed / FP32" if index_text else str(dtype), "norm": "FP32"},
+    )

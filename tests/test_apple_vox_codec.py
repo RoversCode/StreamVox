@@ -56,3 +56,26 @@ def test_vox_encoder_fp32_sensitive_layers_retain_small_inputs():
     y = _snake(x, a)
     assert y.dtype == mx.float32 and np.count_nonzero(np.asarray(y)) == 2
     assert _snake(x.astype(mx.float16), a).dtype == mx.float16
+
+
+@pytest.mark.parametrize("kind", ["float16", "float32"])
+def test_vox_decoder_state_and_latents_keep_native_dtype(monkeypatch, kind):
+    mx = pytest.importorskip("mlx.core")
+    from streamvox.backends.apple import voxcpm_vae as vae
+
+    dt = getattr(mx, kind)
+    monkeypatch.setattr(vae, "_weights", lambda *args: {"model.0.weight": mx.zeros(1, dt)})
+    model = vae.AudioDecoder(None)
+    model.reset_states_zero()
+    assert len(model.states) == 26 and all(x.dtype == dt for x in model.states)
+    saved = model.snapshot_states()
+    model.load_initial_states(saved)
+    assert all(x.dtype == dt for x in model.states)
+
+    def step(x, history):
+        assert x.dtype == dt
+        return x, history
+
+    model._step = step
+    model.step({"latent_patch": np.zeros((1, 4, 64), dtype="f")})
+    model.close()
