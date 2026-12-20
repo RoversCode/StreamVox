@@ -45,3 +45,26 @@ def test_calibrated_candidates_can_only_fall_back_to_higher_precision():
     assert choose_projections(errors, 0.072, bits=4, fallback=[6, 6, 8, 6]) == [4, 4, 4, 4]
     with pytest.raises(ValueError):
         choose_projections(errors, 0.1, bits=6, fallback=[4, 4, 4, 4])
+
+
+def test_sensitivity_refuses_unverified_or_cross_model_candidates():
+    from tools.apple_eval.probe import candidate_config
+
+    upstream = {"repo": "parent", "revision": "fixed"}
+    m = dict(
+        model="s2-pro-4b-gguf",
+        apple={
+            "sources": {"upstream": upstream},
+            "mode": "q8",
+            "precision": {"s2_slow": {"projections": [[8, 0, 8, 8]]}},
+        },
+    )
+    assert candidate_config(m, m["model"], upstream, "s2_slow", 1) == {"0": [8, 0, 8, 8]}
+    for model, source, stage, depth in [
+        ("breeze", upstream, "s2_slow", 1),
+        (m["model"], dict(upstream, revision="wrong"), "s2_slow", 1),
+        (m["model"], upstream, "s2_fast", 1),
+        (m["model"], upstream, "s2_slow", 2),
+    ]:
+        with pytest.raises(ValueError):
+            candidate_config(m, model, source, stage, depth)

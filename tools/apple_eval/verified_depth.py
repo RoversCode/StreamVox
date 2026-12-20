@@ -75,6 +75,10 @@ def _projection():
 
 
 def project(x, w):
+    if len(w) == 4:
+        from .planes import apply
+
+        return apply(x, w)
     if x.ndim != 3 or x.shape[0] != 1 or x.dtype != mx.float16:
         raise ValueError("Expected FP16 verification rows")
     _, m, k = x.shape
@@ -151,6 +155,12 @@ class Verification:
         self.draft.layers = load_component(path, stage + "_draft", {"layers"})["layers"]
         if len(net.layers) != len(self.draft.layers) or net.dtype != mx.float16:
             raise ValueError("Incorrect draft layout")
+        if any(len(layer[1]) == 4 for layer in self.draft.layers):
+            from .planes import PlaneNetwork, ProposalNetwork
+
+            layers = self.draft.layers
+            self.net = PlaneNetwork.share(net, layers)
+            self.draft = ProposalNetwork.share(net, layers)
         self.start = mx.compile(self._first)
         self.sequential = {}
         self.blocks = {}

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 from collections import defaultdict
 from itertools import combinations
 import json
@@ -10,7 +11,7 @@ from pathlib import Path
 
 import numpy as np
 
-from .generate import write
+from .generate import digest, write
 from .metrics import normalize, score_transcript
 
 FIELDS = (
@@ -204,6 +205,21 @@ def trajectory(a, b, voices, curves):
     return matches
 
 
+def session_digest(inputs):
+    """Identify one complete set of recorded settings, measurements and launches."""
+    return hashlib.sha256(json.dumps(inputs, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def fingerprint(folder):
+    return session_digest(
+        {
+            path.name: digest(path)
+            for pattern in ("settings.json", "run-*.json", "*-*-*-*.json")
+            for path in folder.glob(pattern)
+        }
+    )
+
+
 class Store:
     def __init__(self, cache):
         self.root = cache
@@ -321,6 +337,7 @@ def prepare(cache, folders, out):
         report = {
             "model": model,
             "config": cfg,
+            "input_sha256": fingerprint(folder),
             "runs": runs,
             "overall": summary(rows),
             "randomness": seed_variation(rows, data.voices, data.curves),

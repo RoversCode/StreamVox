@@ -14,7 +14,7 @@ from pathlib import Path
 import numpy as np
 
 from .generate import write
-from .report import stats
+from .report import fingerprint, stats
 
 
 def active_weights(stamp, intervals):
@@ -150,6 +150,7 @@ def resource_report(root):
         )
     result = dict(
         model=launches[ordered[0]]["model"],
+        input_sha256=fingerprint(root),
         n=len(rows),
         starts=len(ordered),
         errors=errors,

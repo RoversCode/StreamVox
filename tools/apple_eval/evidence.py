@@ -54,7 +54,13 @@ def index(rows):
     return result
 
 
-def crossed(baseline, candidate, *, draws=4000):
+CHARACTER_RATES = (
+    ("micro_cer", "chars", ("substitutions", "insertions", "deletions")),
+    ("spoken_micro_cer", "spoken_chars", ("spoken_edits",)),
+)
+
+
+def crossed(baseline, candidate, *, draws=4000, rates=CHARACTER_RATES, fields=FIELDS):
     left, right = index(baseline), index(candidate)
     if left.keys() != right.keys() or not left:
         raise ValueError("Both conditions need the exact same trials")
@@ -87,10 +93,7 @@ def crossed(baseline, candidate, *, draws=4000):
         samples = (weights @ cell(numerator))[valid] / size[valid]
         return np.percentile(samples, [2.5, 97.5]).tolist()
 
-    for field, units, edits in (
-        ("micro_cer", "chars", ("substitutions", "insertions", "deletions")),
-        ("spoken_micro_cer", "spoken_chars", ("spoken_edits",)),
-    ):
+    for field, units, edits in rates:
         count = values(left, units)
         if not np.array_equal(count, values(right, units)) or not np.isfinite(count).all() or not count.sum():
             raise ValueError("Transcript scoring is missing or uses different denominators")
@@ -103,7 +106,7 @@ def crossed(baseline, candidate, *, draws=4000):
             delta=float((y - x).sum() / count.sum()),
             ci95=interval(y - x, count),
         )
-    for field in FIELDS:
+    for field in fields:
         x, y = values(left, field), values(right, field)
         valid = np.isfinite(x) & np.isfinite(y)
         if not np.any(valid):

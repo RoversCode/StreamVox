@@ -8,8 +8,15 @@ from __future__ import annotations
 
 import argparse
 import gc
+import os
+import json
 from pathlib import Path
 import time
+
+# Limit this to the standalone benchmark process. Changing a parent
+# application's GPU math policy would invalidate the comparison.
+if __name__ == "__main__":
+    os.environ["MLX_ENABLE_TF32"] = "0"
 
 import mlx.core as mx
 import numpy as np
@@ -20,7 +27,7 @@ from tools.apple_checkpoints.reader import Tensors
 from tools.apple_checkpoints.voice import calibrated, heads, layer, pack, plan_for
 from .generate import digest, write
 from .legacy import MixedPrecision
-from .probe import Observations, choose_projections, differences, distributions
+from .probe import Observations, choose_projections, differences, distributions, candidate_config
 
 SLOTS = (1, 4, 6, 7)
 SCOPES = ("qkv", "out", "gate_up", "down")
@@ -166,7 +173,20 @@ def run_stage(args, src, stage, powers):
     net, spec = _prototype(stage, src)
     inputs, calibration, positions, summary = _read_inputs(args, stage, src, net)
     modes = args.modes.split(",")
-    states = {key: inputs.astype(mx.bfloat16 if key == "bf16" else mx.float16) for key in modes}
+    candidate = None
+    if "candidate" in modes:
+        if args.candidate is None:
+            raise ValueError("Pass --candidate for checkpoint replay")
+        expected = source_for(args.bundle.name)["upstream"]
+        manifest = json.loads((args.candidate / "manifest.json").read_bytes())
+        summary["candidate_schedule"] = candidate_config(
+            manifest, args.bundle.name, expected, stage, spec.blocks
+        )
+        candidate = vt.VoiceTransformer(args.candidate / "ckpt" / (stage + ".mlx.json"))
+    states = {
+        k: inputs.astype(candidate.dtype if k == "candidate" else mx.bfloat16 if k == "bf16" else mx.float16)
+        for k in modes
+    }
     validation = positions[:: max(1, len(positions) // 64)][:64]
     selected = calibration[:: max(1, len(calibration) // 96)][:96]
     summary["schedule"] = {}
@@ -231,6 +251,8 @@ def run_stage(args, src, stage, powers):
                         del test_layer
                     summary["schedule"][str(i)] = row
                     params = tuple(params)
+                elif mode == "candidate":
+                    params = candidate.layers[i]
                 elif mode == "legacy":
                     params, probe = MixedPrecision._layer(net, g, probe)
                     mx.eval(params, [] if probe is None else probe)
@@ -269,6 +291,8 @@ def run_stage(args, src, stage, powers):
             if mode in {"gguf", "legacy"}
             else net.norm.astype(state.dtype)
         )
+        if mode == "candidate":
+            w, norm = candidate.output, candidate.norm
         final = mx.fast.rms_norm(_rows(state, positions), norm, net.eps)
         obs.add(mode + "/final", differences(_host(reference), _host(final)))
         logits = _host(_scores(stage, final, w))
@@ -283,6 +307,8 @@ def run_stage(args, src, stage, powers):
             {k: round(v["mean"], 8) for k, v in results[mode + "/distribution"].items()},
             flush=True,
         )
+    if candidate is not None:
+        candidate.close()
     summary.update(seconds=round(time.perf_counter() - start, 3), statistics=results)
     return summary
 
@@ -296,11 +322,32 @@ def main():
     p.add_argument("--adaptive-bits", type=int, choices=(4, 6, 8), default=8)
     p.add_argument("--threshold6", type=float, default=0.018)
     p.add_argument("--threshold4", type=float, default=0.076)
+    p.add_argument(
+        "--candidate", type=Path, help="Replay projections and heads from a complete on-disk Apple checkpoint"
+    )
     p.add_argument("--stage")
     p.add_argument("--limit", type=int)
     p.add_argument("--depth-frames", type=int, default=6)
     p.add_argument("--calibration-roles", default="SSB0784,SSB1055")
     args = p.parse_args()
+    if args.candidate is not None:
+        from streamvox.assets.model_bundle import validate_local_bundle
+
+        validate_local_bundle(args.candidate, args.bundle.name, verify_model_sha256=True)
+        if "candidate" not in args.modes.split(","):
+            args.modes += ",candidate"
+    if os.environ.get("MLX_ENABLE_TF32") != "0":
+        raise RuntimeError("Run this module in a fresh process with MLX_ENABLE_TF32=0")
+    # Detect unintended TF32 dispatch on the current hardware before trusting
+    # any FP32 reference. This is an arithmetic check, not an inference timing.
+    rng = np.random.default_rng(17)
+    a = rng.standard_normal((25, 1024), dtype="f")
+    b = rng.standard_normal((1152, 1024), dtype="f")
+    ref = a.astype("d") @ b.astype("d").T
+    observed = np.asarray(mx.array(a) @ mx.array(b).T)
+    residual = float(np.linalg.norm(observed - ref) / np.linalg.norm(ref))
+    if not np.isfinite(residual) or residual >= 5e-6:
+        raise RuntimeError(f"Reference matrix precision check failed: {residual}")
     mx.set_cache_limit(192 << 20)
     s2 = args.bundle.name.startswith("s2-")
     stages = ["s2_slow", "s2_fast"] if s2 else ["breeze_backbone", "breeze_depth"]
@@ -311,6 +358,8 @@ def main():
     src = Tensors(args.original, source_for(args.bundle.name)["upstream"])
     powers = {}
     output = dict(
+        reference_math=dict(precision="float32", MLX_ENABLE_TF32=0, matmul_relative_l2=residual),
+        candidate_manifest=digest(args.candidate / "manifest.json") if args.candidate else None,
         sources=digest(args.traces / "fingerprint.json"),
         calibration_roles=args.calibration_roles,
         files={p.name: digest(p) for p in sorted(args.traces.glob("*.npz"))},

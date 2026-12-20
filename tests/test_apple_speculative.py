@@ -26,3 +26,26 @@ def test_truncation_uses_the_correct_order_and_ties():
     p = policy("s2", x)
     assert np.all((p > 0).sum(axis=-1) == 25)
     np.testing.assert_allclose(p.sum(axis=1), 1.0)
+
+
+@pytest.mark.parametrize("bits", [2, 3, 4, 6])
+def test_draft_scale_fit_does_not_change_codes_or_worsen_weighted_error(bits):
+    mx = pytest.importorskip("mlx.core")
+    if not mx.metal.is_available():
+        pytest.skip("requires Metal")
+    from tools.apple_checkpoints.voice import calibrated, pack
+
+    rng = np.random.default_rng(441)
+    w = mx.array(rng.normal(0, 0.03, (72, 256)).astype("f2"))
+    moments = mx.array(rng.uniform(0.001, 2, 256).astype("f4"))
+    initial = pack(w, bits)
+    adjusted = calibrated(w, bits, moments)
+    np.testing.assert_array_equal(np.asarray(initial[0]), np.asarray(adjusted[0]))
+
+    def loss(vals):
+        t = mx.dequantize(
+            vals[0], vals[1].astype(mx.float32), vals[2].astype(mx.float32), bits=bits, group_size=32
+        )
+        return np.asarray((mx.square(w.astype(mx.float32) - t) * moments).reshape(-1, 32).sum(axis=-1))
+
+    assert np.all(loss(adjusted) <= loss(initial) + 1e-7)

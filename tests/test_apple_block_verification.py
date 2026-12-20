@@ -79,3 +79,43 @@ def test_rejection_uses_residual_support_and_rolls_back_kv():
         after = retained(past, 5, pos)
         assert len(after) == 4
         assert all(row.shape == (1, 1, 7 + pos, 1) for row in after)
+
+
+@pytest.mark.parametrize("rows", [1, 2, 3, 4])
+def test_shared_proposal_reconstructs_target_in_the_original_single_row_order(rows):
+    from tools.apple_eval.planes import decompose, restore, high
+    from tools.apple_eval.verified_depth import project
+    from streamvox.backends.apple.voice_transformer import _linear
+
+    rng = np.random.default_rng(947)
+    w = mx.array(rng.normal(0, 0.028, (1024, 1024)).astype("f2"))
+    original = mx.quantize(w, bits=8, group_size=32)
+    shared = decompose(original)
+    assert len(shared) == 4
+    assert sum(t.nbytes for t in shared) == sum(t.nbytes for t in original)
+    np.testing.assert_array_equal(original[0], restore(*shared[:2]))
+    x = mx.array(rng.standard_normal((1, rows, 1024)).astype("f2"))
+    serial = mx.concatenate([_linear(x[:, idx : idx + 1], original) for idx in range(rows)], axis=1)
+    np.testing.assert_array_equal(np.asarray(project(x, shared)), np.asarray(serial))
+    # Changing the low plane cannot change the cheap proposal.
+    y = high(x[:, 0:1], shared)
+    alt = (shared[0], mx.zeros_like(shared[1]), *shared[2:])
+    np.testing.assert_array_equal(np.asarray(y), np.asarray(high(x[:, 0:1], alt)))
+    assert np.isfinite(np.asarray(y)).all()
+    assert not np.array_equal(np.asarray(project(x, alt)), np.asarray(serial))
+    with pytest.raises(ValueError):
+        project(x, (shared[0], shared[1][:-1], *shared[2:]))
+
+
+@pytest.mark.parametrize("k,n", [(1024, 1024), (1536, 2048), (4096, 1536)])
+def test_shared_first_pair_matches_batched_backend_before_serial_steps(k, n):
+    from tools.apple_eval.planes import decompose, prefix
+    from streamvox.backends.apple.voice_transformer import _linear
+
+    rng = np.random.default_rng(1612)
+    w = mx.array(rng.normal(0, 0.028, (n, k)).astype("f2"))
+    original = mx.quantize(w, bits=8, group_size=32)
+    shared = decompose(original)
+    x = mx.array(rng.normal(size=(1, 2, k)).astype("f2"))
+    np.testing.assert_array_equal(np.asarray(prefix(x, shared)), np.asarray(_linear(x, original)))
+    np.testing.assert_array_equal(np.asarray(prefix(x, (w,))), np.asarray(_linear(x, (w,))))

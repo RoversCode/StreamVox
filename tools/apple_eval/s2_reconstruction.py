@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import re
 from pathlib import Path
 
 import numpy as np
@@ -28,6 +29,28 @@ def code_comparison(expected, observed):
         first_changed=np.bincount(first, minlength=10).tolist(),
         per_book=errors.sum(1).tolist(),
     )
+
+
+def store_pair(folder, clip, expected, actual):
+    """Save matched 44.1 kHz previews. Metrics use the original float arrays."""
+    import soundfile as sf
+
+    if (
+        not re.fullmatch("[a-f0-9]{64}", clip)
+        or expected.ndim != 1
+        or not len(expected)
+        or expected.shape != actual.shape
+        or any(not np.isfinite(x).all() for x in (expected, actual))
+    ):
+        raise ValueError("Invalid aligned decoder signals")
+    hashes = {}
+    for key, data in (("original", expected), ("mlx", actual)):
+        path = folder / key / (clip + ".wav")
+        path.parent.mkdir(exist_ok=True, parents=True)
+        pcm = np.clip(np.rint(data * 32768), -32768, 32767).astype("i2")
+        sf.write(path, pcm, 44100, subtype="PCM_16")
+        hashes[key] = digest(path)
+    return hashes
 
 
 def run(args):
@@ -61,6 +84,12 @@ def run(args):
         target = args.out / (clip + ".json")
         if target.exists():
             item = json.loads(target.read_bytes())
+            if args.save_wav and any(
+                (not (args.out / k / (clip + ".wav")).is_file())
+                or digest(args.out / k / (clip + ".wav")) != item.get("preview", {}).get(k)
+                for k in ("original", "mlx")
+            ):
+                raise ValueError("Missing or changed decoder previews. Use a separate output directory.")
             if item["manifest"] != key or item["clip"] != clip:
                 raise ValueError("Mixed checkpoints")
         else:
@@ -96,6 +125,8 @@ def run(args):
                 late=score(expected[len(y) // 2 :], y[len(y) // 2 :]),
                 boundary=score(expected[boundary], y[boundary]),
             )
+            if args.save_wav:
+                item["preview"] = store_pair(args.out, clip, expected, y)
             write(target, item)
             torch.mps.empty_cache()
         results.append(item)
@@ -130,6 +161,11 @@ if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
     for key in ("model", "original", "out"):
         p.add_argument("--" + key, type=Path, required=True)
+    p.add_argument(
+        "--save-wav",
+        action="store_true",
+        help="Use a fresh output folder to retain both decoder previews for private listening",
+    )
     p.add_argument("--limit", type=int, default=240)
     p.add_argument("--speech", type=Path, nargs="+", required=True)
     run(p.parse_args())

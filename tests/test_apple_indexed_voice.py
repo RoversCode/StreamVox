@@ -119,3 +119,18 @@ def test_depth_only_storage_keeps_variable_length_prompt_projections_dense(prima
     assert index_stage("bf16-indexed-fp32", primary)
     assert not index_stage("bf16-indexed-depth", primary)
     assert index_stage("bf16-indexed-depth", depth)
+
+
+def test_timed_depth_replay_omits_calibration_rows_and_rejects_invalid_ids(tmp_path):
+    from tools.apple_eval.depth_replay import frames
+
+    codes = np.tile(np.arange(16,dtype="i"), (12,1))
+    conditions = np.zeros((12,1024), dtype="f")
+    for label in ("exclude","unseen"):
+        np.savez(tmp_path/(label+"-001.npz"), condition=conditions,codes=codes)
+    values = list(frames(tmp_path,4,{"exclude"}))
+    assert len(values) == 4 and np.array_equal(values[0][1],codes[0])
+    codes[0,7] = 2048
+    np.savez(tmp_path/"unseen-001.npz", condition=conditions,codes=codes)
+    with pytest.raises(ValueError):
+        list(frames(tmp_path,4,{"exclude"}))

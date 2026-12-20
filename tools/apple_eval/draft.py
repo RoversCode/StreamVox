@@ -33,23 +33,42 @@ def build(args):
 
     target = VoiceTransformer(args.model / "ckpt" / (args.stage + ".mlx.json"))
     count = len(target.layers)
-    target.close()
     sources = source_for(args.family)
     manifest = json.loads((args.model / "manifest.json").read_bytes())
     meta = manifest["apple"]
     if meta["calibration_sha256"] != digest(args.moments) or meta["sources"]["upstream"] != sources["upstream"]:
         raise ValueError("Use the same pinned source and activation statistics as the target")
-    original = Tensors(args.original, sources["upstream"])
-    with np.load(args.moments, allow_pickle=False) as cal:
-        moments = {k: cal[k] for k in cal.files}
-    state = {"layers": [layer(original, args.stage, i, mx.float16, [4] * 4, moments) for i in range(count)]}
+    if args.share_bytes:
+        from .planes import decompose
+
+        def split(source):
+            row = list(source)
+            for slot in (1, 4, 6, 7):
+                if len(row[slot]) != 1:
+                    row[slot] = decompose(row[slot])
+            return tuple(row)
+
+        bits = 4
+        state = {"layers": [split(original) for original in target.layers]}
+        target.close()
+    else:
+        target.close()
+        original = Tensors(args.original, sources["upstream"])
+        with np.load(args.moments, allow_pickle=False) as cal:
+            moments = {k: cal[k] for k in cal.files}
+        bits = 4 if args.draft_bits is None else args.draft_bits
+        state = {
+            "layers": [layer(original, args.stage, i, mx.float16, [bits] * 4, moments) for i in range(count)]
+        }
     info = {
         "target": args.pin,
         "group_size": 32,
-        "bits": 4,
+        "bits": bits,
         "moments": digest(args.moments),
         "upstream": sources["upstream"]["revision"],
     }
+    if args.share_bytes:
+        info["mapping"] = "q8-high-and-low"
     name = args.stage + "_draft"
     save_component(args.draft, name, state, provenance=info)
     if not _identical(state, load_component(args.draft, name, {"layers"})):
@@ -91,17 +110,20 @@ def check(args):
     @mx.compile
     def teacher(h, ids):
         x = mx.concatenate([h.reshape(1, 1, -1), decoder.embed(ids[0], 0)], axis=1)
-        _, cache = net.forward(x, 0)
-        baseline = []
-        verified = []
+        state, cache = net.forward(x, 0)
+        checked, prefix_cache = decoder.net.forward(x, 0)
+        baseline = [logits(state, 0)]
+        verified = [logits(checked, 0)]
         for j in range(1, depth, args.width):
             end = min(j + args.width, depth)
-            if end - j == 1:
-                break
             xs = [decoder.embed(ids[i], i) for i in range(j, end)]
             ys = mx.concatenate(xs, axis=1)
-            for l, layer in enumerate(net.layers):
-                ys, _, _ = net._block(ys, layer, j + 1, cache[2 * l : 2 * l + 2], project=project)
+            next_cache = []
+            for index, layer in enumerate(decoder.net.layers):
+                past = prefix_cache[2 * index : 2 * index + 2]
+                ys, k, v = decoder.net._block(ys, layer, j + 1, past, project=project)
+                next_cache.extend((k, v))
+            prefix_cache = next_cache
             ys = mx.fast.rms_norm(ys, net.norm, net.eps)
             for i, z in enumerate(xs):
                 state, cache = net.forward(z, j + i + 1, cache)
@@ -154,6 +176,8 @@ def check(args):
         "manifest": args.pin,
         "draft": digest(args.draft),
         "width": args.width,
+        "proposal_bits": json.loads(args.draft.read_bytes())["provenance"]["bits"],
+        "storage": json.loads(args.draft.read_bytes())["provenance"].get("mapping", "separate"),
         "n": len(data),
         "exact_coupled_frames": pairs,
         "logits": elements,
@@ -238,6 +262,17 @@ def main():
     p.add_argument("action", choices=("build", "check", "render"))
     for key in ("original", "moments", "model", "draft", "traces", "out"):
         p.add_argument("--" + key, type=Path, required=key in {"model", "draft"})
+    p.add_argument(
+        "--draft-bits",
+        type=int,
+        choices=(2, 3, 4, 6),
+        help="Offline proposals only. Does not change the verifier or the target distribution.",
+    )
+    p.add_argument(
+        "--share-bytes",
+        action="store_true",
+        help="Offline reversible split of each Q8 target byte, using the high nibble for proposals",
+    )
     p.add_argument("--width", type=int, choices=(2, 3, 4))
     p.add_argument("--mode", choices=("coupled", "residual"), default="residual")
     args, other = p.parse_known_args()
@@ -251,6 +286,10 @@ def main():
     args.width = args.width or (4 if args.s2 else 3)
     if args.action != "render" and other:
         p.error("Unexpected arguments")
+    if args.action != "build" and args.draft_bits is not None:
+        p.error("--draft-bits is only for offline build")
+    if args.share_bytes and (args.action != "build" or args.draft_bits is not None):
+        p.error("Use --share-bytes alone with build")
     if args.action == "build":
         if not args.original or not args.moments:
             p.error("Need --original and --moments")

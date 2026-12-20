@@ -86,3 +86,66 @@ def test_moss_policy_only_varies_the_declared_control_on_the_same_checkpoint():
     for choice, configs, control in invalid:
         with pytest.raises(ValueError):
             validate_policy(choice, configs, control)
+
+
+def test_crossed_word_rates_bind_transcripts_and_separate_prompt_and_holdout():
+    from tools.apple_eval.language import paired_languages
+    from tools.apple_eval.cross_asr import REV, inspect
+
+    records = []
+    first, second = {}, {}
+    refs = {"a": ["", "I have a question."], "b": ["", "我有一个问题。"]}
+    for role in refs:
+        for j, text in enumerate(["A short test.", "Another short test here.", "在这里。"]):
+            for seed in (17, 2026):
+                case = f"{role}-{j}-{seed}"
+                records.append(
+                    dict(
+                        case=case,
+                        role=role,
+                        text=text,
+                        cycle=0,
+                        ix=j,
+                        seed=seed,
+                        sha256=case,
+                        category="英文复核" if j == 0 else "英文",
+                    )
+                )
+                first[case] = dict(sha256=case, **inspect(text, text, text))
+                changed = "A test." if not j and seed == 17 else text
+                second[case] = dict(sha256=case, **inspect(text, changed, changed))
+    a, b = [dict(rows=z, revision=REV) for z in (first, second)]
+    results = paired_languages(records, records, a, b, refs)
+    assert results["all"]["primary_wer"]["candidate"] == pytest.approx(2 / 28)
+    assert results["new_texts"]["secondary_wer"]["delta"] == 0
+    assert results["new_texts"]["n"] == 4
+    assert results["en_prompt"]["n"] == results["zh_prompt"]["n"] == 4
+    assert results["all"]["primary_wer"]["worse"] == 2
+    assert results["all"]["primary_wer"]["words"] == 28
+    assert "Another" not in json.dumps(results)
+    first[case]["sha256"] = "changed"
+    with pytest.raises(ValueError):
+        paired_languages(records, records, a, b, refs)
+
+
+def test_language_constrained_pass_keeps_automatic_results_separate(tmp_path):
+    from tools.apple_eval.cross_asr import REV, inspect
+    from tools.apple_eval.language import force_reader
+    from tools.apple_eval.generate import write
+
+    sentence = "Wait here for me."
+    sha = "a" * 64
+    recordings = [dict(case="one", sha256=sha, text=sentence)]
+    scores = dict(revision=REV, rows={"one": dict(sha256=sha, **inspect(sentence, "回来", "Wait for me."))})
+    write(tmp_path / "recognizer.json", dict(language="auto", weights={"model.gguf": "b" * 64}))
+    with pytest.raises(ValueError):
+        force_reader(recordings, scores, tmp_path)
+    write(tmp_path / "recognizer.json", dict(language="English", weights={"model.gguf": "b" * 64}))
+    write(tmp_path / (sha + ".json"), dict(sha256=sha, text=sentence))
+    known = force_reader(recordings, scores, tmp_path)
+    assert known["rows"]["one"]["primary_words"] == 0
+    assert scores["rows"]["one"]["primary_words"] == 4
+    assert known["rows"]["one"]["secondary_words"] == 1
+    write(tmp_path / (sha + ".json"), dict(sha256="b" * 64, text=sentence))
+    with pytest.raises(ValueError):
+        force_reader(recordings, scores, tmp_path)

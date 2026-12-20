@@ -136,6 +136,8 @@ def compare(args):
         tag = manifest["apple"]["mode"]
         if breeze:
             tag = "breeze-" + tag
+            if manifest["apple"]["precision"]["decoder"] == "FP32":
+                tag += "-fp32"
         out = args.cache / tag
         out.mkdir(exist_ok=True)
         if breeze:

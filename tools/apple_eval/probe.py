@@ -74,3 +74,20 @@ def choose_projections(relative_errors, threshold, bits=8, fallback=None):
     ):
         raise ValueError("Can only restore a higher precision")
     return np.where(data.mean(axis=0) > np.nextafter(threshold, np.inf), fallback, bits).tolist()
+
+
+def candidate_config(manifest, model, upstream, stage, count):
+    """Require a pinned source and an explicit projection schedule per layer."""
+    try:
+        apple = manifest["apple"]
+        schedule = apple["precision"][stage]["projections"]
+        if (
+            manifest["model"] != model
+            or apple["sources"]["upstream"] != upstream
+            or len(schedule) != count
+            or any(not isinstance(row, list) or len(row) != 4 for row in schedule)
+        ):
+            raise ValueError("Candidate source or schedule mismatch")
+    except (TypeError, KeyError) as exc:
+        raise ValueError("Missing candidate data") from exc
+    return {str(i): r for i, r in enumerate(schedule)}
