@@ -157,6 +157,7 @@ class MossNetwork:
         self.reset()
 
     def reset(self):
+        self._guard = None
         self.cache = self.hidden = self.seen = None
         self.pos = 0
 
@@ -220,7 +221,10 @@ class MossNetwork:
             frame.append(token)
             if q < 15:
                 x = self.audio[q, token].astype(self.dtype).reshape(1, 1, -1)
-        return mx.where(finite, stop, -1), mx.stack(frame)
+        # Read the margin with the existing stop flag. No second projection,
+        # frame loop, waveform inspection or additional synchronization.
+        pair = control.reshape(2).astype(mx.float32)
+        return mx.stack([mx.where(finite, stop, -1).astype(mx.float32), pair[1] - pair[0]]), mx.stack(frame)
 
     def _next(self, frame, seen, cache, offset):
         seen = seen | (mx.arange(1024)[None, :] == frame[:, None])
@@ -241,9 +245,15 @@ class MossNetwork:
             options.audio_repetition_penalty,
         )
         mx.eval(stop, frame)
-        signal = stop.item()
+        signal, margin = stop.tolist()
         if signal < 0:
             raise RuntimeError("MOSS 产生了无效的采样分数")
+        if options.end_guard and options.do_sample and options.text_temperature > 0:
+            if self._guard is None:
+                from ...families.moss_tts_nano.endings import EndGuard
+
+                self._guard = EndGuard()
+            signal = self._guard.observe(margin / options.text_temperature, bool(signal))
         if signal:
             return None
         if self.pos == self.cache[0].shape[2]:

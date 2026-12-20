@@ -33,7 +33,7 @@ footer{padding:5px 0 24px}.meter{height:4px;background:#dde5de;flex:1;border-rad
 <nav class="group">
 <label>实验<select id="compare"></select></label><label>说话人<select id="voice"></select></label>
 <label>语料<select id="kind"></select></label><label>筛选<select id="status">
-<option value="">全部样本</option><option value="marked">优先复核</option><option value="empty">尚未评分</option><option value="done">已经评分</option>
+<option value="">全部样本</option><option value="marked">优先复核</option><option value="changed">音频文件有差异</option><option value="empty">尚未评分</option><option value="done">已经评分</option>
 </select></label></nav>
 <div class="spread"><span id="index"></span><div class="meter"><div id="progress"></div></div><small id="info"></small></div>
 <section class="panel" id="panel">
@@ -151,7 +151,8 @@ function render(){
 function filter(){
  filtered=dataset.pairs.filter(x=>x.group===$("compare").value&&(!$("voice").value||x.role===$("voice").value)&&(!$("kind").value||x.category===$("kind").value))
  const state=$("status").value
- if(state)filtered=filtered.filter(r=>state==="marked"?r.flag:state==="done"?rated(r):!rated(r))
+ if(state==="changed")filtered=filtered.filter(r=>r.files[0]!==r.files[1])
+ else if(state)filtered=filtered.filter(r=>state==="marked"?r.flag:state==="done"?rated(r):!rated(r))
  pos=0;render()
 }
 function play(i,follow=false){
@@ -261,7 +262,7 @@ function navigate(){
  const group=pair?.group||link.get("group")
  if(group&&Object.hasOwn(dataset.groups,group))$("compare").value=group
  for(const key of ["voice","kind","status"])$(key).value=""
- if(link.get("status")==="marked"&&!pair)$("status").value="marked"
+ if(["marked","changed"].includes(link.get("status"))&&!pair)$("status").value=link.get("status")
  filter()
  if(pair){pos=filtered.indexOf(pair);render()}
 }

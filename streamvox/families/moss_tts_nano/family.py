@@ -255,6 +255,7 @@ class MossTTSNanoFamily:
             "seed",
             "remove_meaningless_chars",
             "phrase_mode",
+            "end_guard",
             "max_length",
             "min_length",
             "max_new_frames",
@@ -280,9 +281,12 @@ class MossTTSNanoFamily:
                 raise TypeError("seed 必须为整数。")
             normalized["seed"] = int(raw_seed)
 
-        for bool_key in ("remove_meaningless_chars", "do_sample", "track_performance"):
+        for bool_key in ("remove_meaningless_chars", "do_sample", "track_performance", "end_guard"):
             if bool_key in normalized and not isinstance(normalized[bool_key], bool):
                 raise TypeError(f"{bool_key} 必须为布尔值。")
+
+        if normalized.get("end_guard") and normalized.get("do_sample") is False:
+            raise ValueError("end_guard 仅适用于采样模式")
 
         # 控制位温度只影响是否结束，不应同时改变音频 token 的采样分布。
         for key in ("text_temperature", "audio_temperature", "audio_repetition_penalty", "audio_top_p"):
@@ -369,16 +373,23 @@ class MossTTSNanoFamily:
         phrase_mode = str(normalized_kwargs.get("phrase_mode", "original"))
         if phrase_mode=="spoken":
             from .phrases import spoken_zh
-            text=spoken_zh(text)
+
+            text = spoken_zh(text)
         do_sample = bool(normalized_kwargs.get("do_sample", sample_cfg.do_sample))
+        end_guard = bool(normalized_kwargs.get("end_guard", False))
+        if end_guard and (runtime.execution_mode != "mlx" or not do_sample or resolved_mode != "voice_clone"):
+            raise ValueError("end_guard 需要 MLX、音色克隆及采样模式")
         options = MossGenerationOptions(
+            end_guard=end_guard,
             max_new_frames=int(normalized_kwargs.get("max_new_frames", runtime.config.max_new_frames)),
             do_sample=do_sample,
             text_temperature=float(normalized_kwargs.get("text_temperature", sample_cfg.text_temperature)),
             audio_temperature=float(normalized_kwargs.get("audio_temperature", sample_cfg.audio_temperature)),
             audio_top_p=float(normalized_kwargs.get("audio_top_p", sample_cfg.audio_top_p)),
             audio_top_k=int(normalized_kwargs.get("audio_top_k", sample_cfg.audio_top_k)),
-            audio_repetition_penalty=float(normalized_kwargs.get("audio_repetition_penalty", sample_cfg.audio_repetition_penalty)),
+            audio_repetition_penalty=float(
+                normalized_kwargs.get("audio_repetition_penalty", sample_cfg.audio_repetition_penalty)
+            ),
             seed=normalized_kwargs.get("seed"),  # type: ignore[arg-type]
         )
 

@@ -1,7 +1,7 @@
 """Instrument MOSS termination separately from acoustic sampling.
 
 These are diagnostic interventions. They add a synchronization per frame
-and must not be used for speed claims. 'guard' deliberately changes stop
+and must not be used for speed claims. 'guard' and 'bounded' deliberately change stop
 probabilities. Offset and survival change the seed-to-speech mapping.
 """
 
@@ -16,12 +16,16 @@ from . import generate
 
 class Control:
     def __init__(self, mode, rotation):
-        if mode not in ("observe", "offset", "guard", "survival", "survival-mixed") or not 0 <= rotation < 1:
+        if (
+            mode not in ("observe", "offset", "guard", "bounded", "survival", "survival-mixed")
+            or not 0 <= rotation < 1
+        ):
             raise ValueError("Unknown stop control or invalid offset")
         self.mode = mode
         self.rotation = rotation
         self.cumulative = 0.0
         self.threshold = None
+        self.window = []
 
     def step(self, gap, u):
         """Return expected stop and control draw. gap is the temperature-adjusted EOS margin."""
@@ -32,7 +36,19 @@ class Control:
         if self.mode == "offset":
             u = (u + self.rotation) % 1
         stop = u >= 1 - p if gap <= 0 else u < p
-        if self.mode == "guard" and stop and p < 0.01 and self.cumulative < 0.1:
+        if self.mode == "bounded":
+            # A diagnostic on the control distribution only. Keep all original
+            # audio draws. Intervene after a missed, concentrated EOS peak,
+            # not during its rise or after a single noisy frame.
+            self.window = (*self.window[-5:], p)
+            if (
+                not stop
+                and p < 0.1
+                and max(self.window) >= 0.33
+                and math.prod(1 - prob for prob in self.window) <= 0.20
+            ):
+                return True, None
+        if self.mode in ("guard", "bounded") and stop and p < 0.01 and self.cumulative < 0.1:
             return False, 0.0
         if self.mode.startswith("survival"):
             if self.threshold is None:
@@ -76,8 +92,12 @@ def run(mode):
             raise ValueError("Use sampled text control")
         gap = float(scores(self.hidden, self.local, self.tail, self.control).item()) / options.text_temperature
         draw = float(uniforms[0])
-        stop, uniforms[0] = self._control.step(gap, draw)
-        value = step(self, uniforms, options)
+        stop, changed = self._control.step(gap, draw)
+        if changed is None:
+            value = None
+        else:
+            uniforms[0] = changed
+            value = step(self, uniforms, options)
         self._records.append([float(round(gap, 6)), draw, int(value is None)])
         if (value is None) != stop:
             p = 1 / (1 + math.exp(-min(80, max(-80, gap))))

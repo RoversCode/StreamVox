@@ -12,8 +12,8 @@
     "mode": "q8"
   },
   "moss-tts-nano-onnx": {
-    "expected_manifest_sha256": "9f776f13c141e9c3b07bc5b7c3ebf60f76c5034eff8ac4680126f86af8eefd20",
-    "mode": "bf16"
+    "expected_manifest_sha256": "dd88597d49090a4ca2b3e57a860b5fed174de0257339ccd38299b4c2c961be99",
+    "mode": "bf16-chat"
   },
   "qwen3-asr-0.6b": {
     "expected_manifest_sha256": "28aca02fd0f528ee2c4faf50f28915eea87d13af92c7d6a47298cbbd29484b0d",

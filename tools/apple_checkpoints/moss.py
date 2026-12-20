@@ -2,17 +2,36 @@
 
 from __future__ import annotations
 
+import json
+
 from .export import verified_weight
+
+
+def canonical_prompt(meta, config):
+    """Mirror OpenMOSS build_user_prompt_prefix without modifying universal bundles."""
+    for key in ("im_start_token_id", "im_end_token_id", "audio_start_token_id"):
+        if not isinstance(config.get(key), int) or meta["tts_config"].get(key) != config[key]:
+            raise ValueError(f"MOSS token ID differs from upstream: {key}")
+    template = meta["prompt_templates"]
+    ids = template["user_prompt_prefix_token_ids"]
+    if not ids or any(type(x) is not int for x in ids):
+        raise ValueError("Expected the MOSS user role prefix")
+    token = config["im_start_token_id"]
+    prefix = list(ids) if ids[0] == token else [token, *ids]
+    return dict(meta, prompt_templates=dict(template, user_prompt_prefix_token_ids=prefix))
 
 
 def convert(b, original, mode, tokenizer=None):
     import mlx.core as mx
     import torch
 
+    upstream_prompt = mode == "bf16-chat"
+    if upstream_prompt:
+        mode = "bf16"
     if mode not in {"bf16", "fp32", "fp16"}:
         raise ValueError("Expected bf16 (FP32 compute), fp32 or fp16")
     source = b.sources["upstream"]
-    verified_weight(original, source, "config.json")
+    config = json.loads(verified_weight(original, source, "config.json").read_bytes())
     raw = verified_weight(original, source, "pytorch_model.bin")
     weights = torch.load(raw, map_location="cpu", mmap=True, weights_only=True)
     compute = mx.float16 if mode == "fp16" else mx.float32
@@ -63,6 +82,10 @@ def convert(b, original, mode, tokenizer=None):
             and filename.endswith((".json", "tokenizer.model"))
         ):
             b.reuse(filename)
+    if upstream_prompt:
+        path = b.ckpt / "MOSS-TTS-Nano-100M-ONNX/browser_poc_manifest.json"
+        prompt = canonical_prompt(json.loads(path.read_bytes()), config)
+        path.write_text(json.dumps(prompt, ensure_ascii=False, indent=2) + "\n", encoding="utf-8", newline="\n")
     b.pack(
         "moss_transformer",
         state,
@@ -76,6 +99,7 @@ def convert(b, original, mode, tokenizer=None):
             "codec": "ONNX FP32" if tokenizer is None else "MLX FP32",
         },
         requires=["bfloat-simd"] if mode == "bf16" else [],
+        **({"prompt_template": "openmoss-user-prefix"} if upstream_prompt else {}),
     )
 
 

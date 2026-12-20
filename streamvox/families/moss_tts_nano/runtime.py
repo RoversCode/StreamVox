@@ -526,6 +526,7 @@ class MossTTSNanoRuntime:
                     audio_repetition_penalty=options.audio_repetition_penalty,
                     # 仅在首个分段重置随机数种子，后续分段延续同一确定性 RNG 序列。
                     seed=options.seed if seg_idx == 0 else None,
+                    end_guard=options.end_guard,
                 )
                 previous_prefill = telemetry.prefill_ms if telemetry is not None else 0.0
                 seg_tel = StreamTelemetry() if telemetry is not None else None
