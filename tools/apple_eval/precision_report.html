@@ -1,0 +1,138 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>逐层精度对照 · StreamVox</title>
+<style>
+:root{font:15px/1.55 -apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif;color:#173932;background:#f5f6f1;--line:#d4dfd8;--dim:#536964;--dark:#113d38;--ink:#086552;--warm:#964629}
+*{box-sizing:border-box}body,h1,h2,p{margin:0}main{max-width:1280px;margin:auto;padding:0 3.5% 60px}
+header,.line,nav,.actions,.scale,fieldset{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+header,.line{justify-content:space-between}header{border-bottom:1px solid var(--line);padding:20px 0}header strong{letter-spacing:-.02em;font-size:18px}
+a,select,input,button,label{font:inherit}a,select,button{font-size:14px;color:var(--ink);border:1px solid var(--line);border-radius:8px;background:white;text-decoration:none;cursor:pointer;padding:7px 11px}
+button:hover,a:hover,select:hover{border-color:#378070}button[aria-pressed=true]{background:var(--dark);color:white;border-color:var(--dark)}
+.hero{margin:28px 0 20px}h1{font-size:clamp(30px,4vw,43px);letter-spacing:-.03em}h2{font-size:20px;letter-spacing:-.015em}small,p,footer{color:var(--dim)}p{margin-top:7px;max-width:890px}
+section,details{background:white;border:1px solid var(--line);border-radius:15px;padding:18px 22px;margin:16px 0}
+fieldset{border:0;padding:0;margin:0;font-size:13px}label select{margin-left:6px}nav{gap:6px}nav button{font-weight:550}
+.summary{border-left:3px solid #059275;padding:5px 12px;color:var(--ink);font-size:14px;margin:18px 0}
+.scroll{max-width:100%;overflow:auto}table{font-size:13px;border-spacing:0;font-variant-numeric:tabular-nums;border:0;width:100%;white-space:nowrap}
+th,td{text-align:right;padding:8px 12px;border-bottom:1px solid #e6ece7}
+th:first-child,td:first-child{text-align:left;position:sticky;left:0;background:white;z-index:1}
+th{color:var(--dim);font-weight:500}td:first-child{font-weight:570}tr:hover td,tr:hover th:first-child{background:#f4f7f3}
+#map{border-spacing:3px;table-layout:fixed;min-width:0;margin-top:10px}
+#map th,#map td{padding:0;border:0;text-align:center;height:21px}#map th:first-child{width:120px;text-align:left;padding-left:1px}
+#map td button{width:100%;border-radius:3px;height:23px;display:block;border:0;padding:0}#map td button:focus-visible,#map td button:hover,#map td button[aria-pressed=true]{outline:2px solid var(--dark);outline-offset:0}
+.scale{justify-content:flex-end;font-size:12px;color:var(--dim);margin:9px 0}#scale{width:130px;height:8px;border-radius:3px;background:linear-gradient(to right,#e3ede8,#e1bb7d,#aa392d)}
+#detail{border-radius:9px;background:#f4f6f1;display:flex;align-items:center;gap:7px 22px;padding:12px 15px;flex-wrap:wrap;font-size:13px;font-variant-numeric:tabular-nums}
+#detail strong{font-size:14px}#detail span b{padding-left:6px;font-weight:600}summary{cursor:pointer;font-weight:600}section>p,details p{font-size:14px}details p{max-width:100%}footer{word-break:break-word;font-size:13px}
+.track{padding:0 12px 0 0;width:21%}.track span{display:block;height:7px;margin-left:auto;border-radius:3px;background:#29826e}
+.accent{font-weight:650;color:var(--warm)}
+@media(max-width:670px){main{padding:0 12px 36px}.hero{margin:18px 3px}section,details{padding:14px}header{padding:12px 2px}nav{display:grid;grid-template-columns:1fr 1fr}nav button{padding:8px 1px;font-size:13px}p{font-size:14px}fieldset{gap:6px}#map th:first-child{width:94px}label,select{max-width:100%}th,td{padding:7px 9px}.scale{justify-content:flex-start}#detail{padding:10px;gap:5px 13px}header strong{font-size:16px}.actions{gap:5px}a{font-size:12px}}
+</style>
+</head>
+<body><main>
+<header><strong>StreamVox　/　精度实验</strong><div class="actions">
+<a href="projections.csv" download>逐层 CSV ↓</a><a href="distributions.csv" download>分布 CSV ↓</a>
+</div></header>
+<div class="hero"><h1>精度变化在哪里累积？</h1><p>回放同一批真实语音生成历史。输入、码本和计分位置保持一致，按网络切换视图。误差均相对原始权重的 MLX FP32 计算结果，已关闭 TF32。</p></div>
+<nav id="stages" aria-label="模型与网络"></nav>
+<div class="summary" id="summary"></div>
+<section>
+<div class="line"><h2>各层输出误差</h2>
+<fieldset><label>位置<select id="scope"></select></label><label>统计<select id="quantile"><option value="mean">平均值</option><option value="p50">中位数</option><option value="p95" selected>P95</option><option value="p99">P99</option><option value="max">最差</option></select></label></fieldset>
+</div>
+<p id="explain"></p>
+<div class="scroll"><table id="map" aria-label="每层相对 L2 误差"></table></div>
+<div class="scale"><span>相对 L2 误差</span><span id="lo"></span><span id="scale"></span><span id="hi"></span><span>对数色阶，随当前视图调整</span></div>
+<div id="detail" role="status"></div>
+<p>选择色块查看数值。百分位误差来自同一层的多个位置，层号从 0 开始。</p>
+</section>
+<section>
+<div class="line"><h2>下一枚语音标记的概率变化</h2>
+<label>排序<select id="order"><option value="">精度方案</option><option value="mean">平均 KL 从小到大</option><option value="p99">P99 KL 从小到大</option><option value="max">最大 KL 从小到大</option><option value="flip">首选改变率从低到高</option></select></label></div>
+<p>KL 以 FP32 为参照，单位为 nat。条长按当前网络中最大的平均 KL 线性缩放。首选改变率表示分数最高的标记不同的比例。</p>
+<div class="scroll"><table id="table"></table></div>
+<p>数值接近并不能保证音色和听感。自回归模型的一次抽样差别就可能改变余下整句。这里不包含语音编解码器、采样器或实际播放。</p>
+</section>
+<details><summary>对照设计与读数限制</summary>
+<p>BF16 和 FP16 表示原始参数的相应计算精度。GGUF 路径保留已有 Q8_0 值。普通 8、6、4 位投影直接从原始权重分组量化。校准组用独立说话人的真实激活统计拟合比例和偏移。混合方案允许对较敏感的投影回退到更高精度。MXFP8 和 MXFP4 使用微缩放浮点格式。</p>
+<p>“原始权重混合”从原件直接生成，对 S2 采用 3 位和 4 位投影，对 Breeze 采用 8 位主干和 4 位帧内网络。“3.0 旧方案”从 GGUF 运行当时的加载逻辑。重放使用相同的帧历史，避免把不同的抽样轨迹混进单层测量。</p>
+<p>累积误差让每一层使用该精度下上一层的输出。局部误差改用相同的 FP32 中间输入，仅检查当前矩阵和输入类型转换。相对 L2 指差向量的长度除以参照向量的长度。数值小表明该处更接近参照。余弦相似度越接近 1，方向越接近。TV 为总变差距离。</p>
+<p>只有一组有限的激活样本，不能外推到所有音色、语言或设备。P99 和最大值对采样位置敏感。CSV 保留各档统计量，包括分层绝对误差。混合位宽列中的 0 表示该投影保留 FP16。</p>
+</details><footer id="id"></footer>
+</main>
+<script>
+"use strict";
+const data=__PANEL__, $=id=>document.getElementById(id);
+const el=(tag,parent,text)=>{const e=document.createElement(tag);if(text!=null)e.textContent=text;parent.append(e);return e};
+const fmt=v=>v===0?"0":v<.00001?v.toExponential(3):Number(v.toPrecision(5)).toString();
+const pct=v=>(v*100).toLocaleString("zh-CN",{maximumSignificantDigits:4})+"%";
+let active=null, nstage="", pinned=null;
+for(const [scope,label] of Object.entries(data.scopes))el("option",$("scope"),label).value=scope;
+for(const [id,v] of Object.entries(data.panels)){
+ const b=el("button",$("stages"),v.title);b.dataset.label=id;b.onclick=()=>setStage(id);
+}
+function setStage(id){
+ nstage=id;active=data.panels[id];
+ for(const b of $("stages").children)b.setAttribute("aria-pressed",String(b.dataset.label===id));
+ $("summary").textContent=active.calibration+" 条历史用于校准，另用 "+active.held_out+" 条历史验证。共 "+active.blocks+" 层，逐一比较 "+active.test_positions.toLocaleString()+" 个位置的概率分布。";
+ $("id").textContent="生成历史清单 SHA-256　"+active.source;
+ heatmap();distribution();
+}
+function heatmap(){
+ const stat=$("quantile").value,scope=$("scope").value,rows=Object.values(active.modes);
+ const projected=scope!=="hidden";
+ $("explain").textContent=projected?"每个投影单独测量。所有方案取得相同的参照输入，比较 "+Math.min(64,active.test_positions)+" 个位置。":"每层使用该方案此前各层的结果。颜色越深，表示这一层的输出偏离参照越多。";
+ const table=$("map");table.replaceChildren();table.style.minWidth=(120+active.blocks*21)+"px";
+ const heading=el("tr",el("thead",table));el("th",heading,"方案 / 层");
+ for(let i=0;i<active.blocks;i++)el("th",heading,i);
+ const range=rows.flatMap(row=>row.layers.map(layer=>layer[scope].relative_l2[stat]));
+ const high=Math.max(...range),low=Math.min(...range);
+ const project=x=>Math.log(Math.max(x,1e-8));
+ const left=project(low),width=Math.max(1e-8,project(high)-left);
+ $("lo").textContent=pct(low);$("hi").textContent=pct(high);
+ const body=el("tbody",table);
+ const stops=[[227,237,232],[225,187,125],[170,57,45]];
+ let show=null;pinned=null;
+ for(const row of rows){
+  const tr=el("tr",body);el("th",tr,row.name).scope="row";
+  row.layers.forEach((layer,i)=>{
+   const b=el("button",el("td",tr)),v=layer[scope],error=v.relative_l2[stat],t=2*(project(error)-left)/width;
+   const j=+(t>=1),blend=t-j,cl=stops[j].map((a,k)=>Math.round(a+(stops[j+1][k]-a)*blend));
+   b.style.background="rgb("+cl.join(",")+")";
+   b.title=row.name+" · 第 "+i+" 层 · "+pct(error);
+   b.setAttribute("aria-label",b.title);b.setAttribute("aria-pressed","false");
+   const select=()=>{
+    pinned?.setAttribute("aria-pressed","false");pinned=b;b.setAttribute("aria-pressed","true");
+    const info=$("detail");info.replaceChildren();el("strong",info,row.name+"　/　第 "+i+" 层");
+    function read(label,x){el("b",el("span",info,label),x)}
+    read("相对 L2",pct(error));read("平均余弦",fmt(v.cosine.mean));read("最大绝对差",fmt(v.max_abs.max));
+    if(projected&&row.plan)read("本层投影",String(row.plan[i][Object.keys(data.scopes).indexOf(scope)-1]||"FP16"));
+   };
+   b.onclick=select;b.onfocus=select;b.onpointerenter=e=>{if(e.pointerType==="mouse")select()};
+   if(!show&&error===high)show=select;
+  });
+ }
+ show?.();
+}
+function distribution(){
+ const table=$("table");table.replaceChildren();
+ const head=el("tr",el("thead",table));
+ for(const name of ["方案","平均 KL","相对条长","P99 KL","最大 KL","平均 TV","首选改变率","最终相对 L2 均值"])el("th",head,name);
+ const rows=Object.values(active.modes),order=$("order").value;
+ const rank=r=>order==="flip"?r.distribution.argmax_flip.mean:r.distribution.kl[order];
+ if(order)rows.sort((a,b)=>rank(a)-rank(b));
+ const peak=Math.max(1e-15,...rows.map(v=>v.distribution.kl.mean));
+ const body=el("tbody",table);
+ for(const r of rows){
+   const tr=el("tr",body),d=r.distribution;
+   el("td",tr,r.name);el("td",tr,fmt(d.kl.mean));
+   const td=el("td",tr);td.className="track";el("span",td).style.width=(d.kl.mean/peak*100)+"%";
+   for(const v of [fmt(d.kl.p99),fmt(d.kl.max),pct(d.tv.mean),pct(d.argmax_flip.mean),pct(r.final.relative_l2.mean)])el("td",tr,v);
+ }
+}
+$("scope").onchange=$("quantile").onchange=heatmap;
+$("order").onchange=distribution;
+setStage("s2_slow");
+</script></body></html>

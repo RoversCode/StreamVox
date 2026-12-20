@@ -449,3 +449,18 @@ python -m tools.apple_eval.mandarin --cache "$CACHE" --out "$CACHE/mandarin.json
 ~~~
 
 工具分别汇总所有含汉字的句子、混读句、不含拉丁字母的中文句。混读中逐个取出汉字和拉丁字母的错误率只用于查找异常。字母拼写、音译和口音都可能增加识别错误，最终仍要试听两侧的同一句话。
+
+### 查看各层累积误差和概率分布
+
+每个模型用一次完整的 `sensitivity` 结果，需启用下方所有对照模式。为检测混合位宽方案，可用同一批历史增加多次 `--extra-s2` 或 `--extra-breeze`，分别提供不同 `--adaptive-bits` 的结果。以下示例把主试验中的自适应方案也画在图中。
+
+~~~sh
+MODES=bf16,fp16,gguf,q8,fit8,q6,fit6,q4,fit4,mxfp8,mxfp4,mix34,legacy,adaptive
+# 复用前文 sensitivity 的输入配置，分别运行并传入 --modes "$MODES"。
+python -m tools.apple_eval.precision_report \
+    --s2 "$CACHE/s2.json" --breeze "$CACHE/breeze.json" \
+    --extra-s2 "$CACHE/s2.json" --extra-breeze "$CACHE/breeze.json" \
+    --out "$OUT/numerics"
+~~~
+
+本地打开 `numerics/index.html`。图中各投影单独与同一参照输入比较，整层误差则包含此前各层的偏差。选择某一层查看详细读数，在概率表中切换平均 KL、尾部 KL 和首选改变率。页面和 CSV 中只含汇总数据，不包含激活、说话人 ID 或文本。模型原始文件和代码版本应与试验记录一起保存。若有多份输入，仅合并相同来源、校准集和生成历史的结果。
