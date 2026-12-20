@@ -35,6 +35,7 @@ footer{padding:5px 0 24px}.meter{height:4px;background:#dde5de;flex:1;border-rad
 <label>语料<select id="kind"></select></label><label>筛选<select id="status">
 <option value="">全部样本</option><option value="marked">优先复核</option><option value="changed">音频文件有差异</option><option value="empty">尚未评分</option><option value="done">已经评分</option>
 </select></label></nav>
+<p class="dim" id="scope" hidden></p>
 <div class="spread"><span id="index"></span><div class="meter"><div id="progress"></div></div><small id="info"></small></div>
 <section class="panel" id="panel">
 <div class="spread"><span id="speaker" class="dim"></span><button id="reveal">揭晓本组</button></div>
@@ -60,11 +61,12 @@ footer{padding:5px 0 24px}.meter{height:4px;background:#dde5de;flex:1;border-rad
 <p><kbd>R</kbd> 原声　<kbd>A</kbd> <kbd>B</kbd> <kbd>X</kbd> 切换播放　<kbd>←</kbd> <kbd>→</kbd> 上下组。按住 <kbd>Shift</kbd> 再切换 A、B 或 X 可从相同秒数继续听。音速、音量和采样率保持原样。</p>
 <p>优先复核包括时长异常、重复、漏读或声纹偏移等自动报警。识别和声纹模型也会出错，请以实际听感为准。</p>
 <p>所有音频和评分都留在这台电脑。浏览器可能清理本地记录，建议完成后导出评分。恢复评分只会补入同一实验中本机尚未回答的组。</p>
-<p>汇总只计入实际播放过相关音轨的盲评。ABX 排除两段音频完全相同的组。揭晓答案或查看汇总后，已评分组的后续改票会标记为非盲评。</p>
+<p>评分前先听 A 和 B。音色题还需播放参考音，ABX 题还需播放 X。页面记录音轨是否开始播放，无法确认是否听完。ABX 排除两段音频完全相同的组。揭晓答案或查看汇总后，已评分组的后续改票会标记为非盲评。</p>
 <details id="stats"><summary>查看本次实验的评分汇总</summary><p id="results"></p></details>
 </footer></main>
 <script>
 "use strict";
+const notes=__NOTES__
 const bookmarks=__BOOKMARKS__
 const dataset=__DATA__, tag="streamvox-abx-__FINGERPRINT__", $=s=>document.getElementById(s)
 let votes={}, filtered=[], pos=0, active, track=-1, serial=0, canSave=true
@@ -83,9 +85,12 @@ function save(){
  $("saved").textContent=canSave?"已在本地保存":"仅当前页面，记得导出"
  totals()
 }
-function eligible(v,k,r){
+function listened(v,k){
  const tracks=k==="abx"?[0,1,3]:k==="voice"?[0,1,2]:[0,1]
- return !!v[k] && !(v.seen||[]).includes(k) && tracks.every(i=>(v.heard||[]).includes(i))
+ return tracks.every(i=>(v.heard||[]).includes(i))
+}
+function eligible(v,k,r){
+ return !!v[k] && !(v.seen||[]).includes(k) && !(v.unheard||[]).includes(k) && listened(v,k)
    && (k!=="abx" || r.files[0]!==r.files[1])
 }
 function totals(){
@@ -136,6 +141,9 @@ function render(){
  $("stats").open=false
  stop()
  active=filtered[pos]
+ const hint=notes[$("compare").value]||""
+ $("scope").textContent=hint
+ $("scope").hidden=!hint
  $("empty").hidden=!!active;$("panel").hidden=!active
  $("index").textContent=(active?pos+1:0)+" / "+filtered.length
  $("info").textContent=active?active.category+" · 随机种子 "+active.seed:""
@@ -186,6 +194,11 @@ for(const bar of document.querySelectorAll(".bar")){
    if($("stats").open)$("stats").open=false
    const v=vote()
    if(v[k]===val)delete v[k];else v[k]=val
+   v.unheard=(v.unheard||[]).filter(t=>t!==k)
+   if(v[k]&&!listened(v,k)){
+    v.unheard.push(k)
+    $("message").textContent="已记为试听笔记。请播放相关音轨后重新评分，才会计入盲评。"
+   }
    if(v.revealed)v.seen=[...new Set([...(v.seen||[]),k])]
    save();refresh()
   }
@@ -226,6 +239,7 @@ function importVotes(payload){
   values.note=typeof v.note==="string"?v.note:""
   values.heard=Array.isArray(v.heard)?v.heard.filter(x=>[0,1,2,3].includes(x)):[]
   values.seen=Array.isArray(v.seen)?v.seen.filter(k=>kinds.includes(k)):[]
+  values.unheard=Array.isArray(v.unheard)?v.unheard.filter(k=>kinds.includes(k)):[]
   values.open=false;values.revealed=!!(v.revealed||v.open)
   pending.set(r.id,values)
  }

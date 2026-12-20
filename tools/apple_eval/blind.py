@@ -7,6 +7,7 @@ import hashlib
 import json
 from pathlib import Path
 import random
+import re
 import secrets
 import shutil
 import tempfile
@@ -160,7 +161,7 @@ def build(root, voices, spec, out, seed, reports=None):
                     files=files,
                     swap=reverse,
                     x=rng.randrange(2),
-                    flag=file.stem in flags,
+                    flag=file.stem in flags or x.get("priority") is True or y.get("priority") is True,
                 )
             )
             if sequences:
@@ -180,11 +181,16 @@ def build(root, voices, spec, out, seed, reports=None):
     version = hashlib.sha256(blob.encode()).hexdigest()[:16]
     html = Path(__file__).with_name("blind.html").read_text(encoding="utf-8")
     bookmarks = {hashlib.sha256(r["id"].encode()).hexdigest()[:24]: i for i, r in enumerate(pairs)}
-    page = (
-        html.replace("__FINGERPRINT__", version)
-        .replace("__BOOKMARKS__", json.dumps(bookmarks))
-        .replace("__DATA__", blob)
-    )
+    # Listening instructions can be amended without reassigning A/B or
+    # changing the saved-vote key. Substitute template markers only once.
+    notes = {row["id"]: str(row.get("note", "")) for row in spec}
+    values = {
+        "__FINGERPRINT__": version,
+        "__BOOKMARKS__": json.dumps(bookmarks),
+        "__NOTES__": json.dumps(notes, ensure_ascii=False).replace("<", "\\u003c"),
+        "__DATA__": blob,
+    }
+    page = re.sub("|".join(values), lambda match: values[match[0]], html)
     tmp = out / "index.tmp"
     tmp.write_text(page, encoding="utf-8", newline="\n")
     tmp.replace(out / "index.html")

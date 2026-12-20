@@ -96,3 +96,31 @@ def test_sequence_never_silently_skips_missing_parts(tmp_path):
     spec[0]["sequences"] = [[0, 5]]
     with pytest.raises(ValueError):
         build(tmp_path, voices, spec, tmp_path / "out", seed=42)
+
+
+def test_guidance_can_be_corrected_without_invalidating_listeners_saved_trials(tmp_path):
+    import re
+    from tools.apple_eval.blind import build
+
+    voices, spec = _fixture(tmp_path)
+    out = tmp_path / "out"
+    build(tmp_path, voices, spec, out, seed=42)
+    old = (out / "index.html").read_text()
+    spec[0]["note"] = "原始音频，比较同声码的两次解码。</script>__DATA__"
+    build(tmp_path, voices, spec, out, seed=42)
+    page = (out / "index.html").read_text()
+    assert "同声码的两次解码。" in page
+    assert "解码。</script>" not in page
+    assert re.search(r"streamvox-abx-\w+", old).group() == re.search(r"streamvox-abx-\w+", page).group()
+    assert page.count("__DATA__") == 1
+
+
+def test_ranked_reconstruction_clips_are_listed_under_priority_review(tmp_path):
+    from tools.apple_eval.blind import build
+
+    voices, spec = _fixture(tmp_path)
+    file = tmp_path / "optimized" / "p-001-42-000.json"
+    clip = json.loads(file.read_bytes())
+    file.write_text(json.dumps(dict(clip, priority=True)))
+    result = build(tmp_path, voices, spec, tmp_path / "out", seed=42)
+    assert [row["id"] for row in result["pairs"] if row["flag"]] == ["compare-p-001-42-000"]
