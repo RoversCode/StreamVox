@@ -11,13 +11,17 @@ Breeze TTS 2 专注中英文流式语音合成，输出 24 kHz 单声道 `float3
 
 > **许可提醒**：SDK 与上游源码采用 Apache-2.0，但 **Breeze TTS 2 模型权重、衍生模型及自托管输出仅供研究与非商业用途**。完整条款见 [模型许可与来源](../model-licenses.md#breeze-tts-2)。
 
-## 1. 默认 Q8 模型与自动下载
+## 1. 按平台选择检查点
 
-### 默认自动下载（`master` 分支）
+**Derived from Breeze TTS 2 by BreezeBlue and licensed for research and non-commercial use only.**
 
-直接初始化 `TTSEngine(model="breeze-tts-2-gguf")` 会从 [ChengHee/Breeze-TTS-2-GGUF](https://www.modelscope.cn/models/ChengHee/Breeze-TTS-2-GGUF) 自动下载默认 Q8_0 模型包并完成 SHA256 校验，兼容全部版本 SDK。
+在符合条件的 Apple Silicon 设备上，3.1 首次按名称安装会选择 [StreamVox 24k Dual Apple](https://www.modelscope.cn/models/ChengHee/StreamVox-24k-Dual-Apple)。保留原始 BF16 生成网络和全部 16 个码本，直接加载 MLX 检查点。英文对照中，8 位实验组在部分中文参考音上更难听清。正式包优先保留原始生成精度，在 16 GB M5 上长句需要提前缓冲。参见 [macOS 指南](../macos.md) 和[评测方法](../apple-evaluation.md)。
 
-### 推荐优化包（`v2-q8-max` 分支）
+### 通用模型（`master` 分支）
+
+使用通用路径时，引擎会从 [ChengHee/Breeze-TTS-2-GGUF](https://www.modelscope.cn/models/ChengHee/Breeze-TTS-2-GGUF) 自动下载默认 Q8_0 模型包并完成 SHA256 校验，兼容全部版本 SDK。
+
+### CUDA 优化包（`v2-q8-max` 分支）
 
 如果你希望更快的启动速度（热启动约 4.4 秒）和更低的显存占用（节省约 1.26 GiB），推荐先用 `download_model()` 拉取 `v2-q8-max` 优化分支（已合并 290 个零散权重并内置 CUDA BF16 文本主干与拆头权重）：
 
@@ -33,7 +37,7 @@ bundle = download_model(
 # 随后直接传 TTSEngine(model=bundle.target_dir, precision="native_bf16", fast_verify=True)
 ```
 
-> **关于 Q8_0 精度说明**：Q8_0 量化会引入近似误差，不宣称与原模型严格数学等价（`strict_numerical_gates_passed=false`）。该包通过了六条真实中英文任务验收（Whisper-small 归一化字错率 Q8 为 8/198，BF16 基线为 12/198）及人工试听核对，完整记录见 [breeze-tts-2-validation.json](breeze-tts-2-validation.json)。
+> **通用 Q8_0 的历史验证**仅覆盖以下小样本，无法据此推断 macOS 检查点的音质。Q8_0 量化会引入近似误差，不宣称与原模型严格数学等价（`strict_numerical_gates_passed=false`）。该包通过了六条真实中英文任务验收（Whisper-small 归一化字错率 Q8 为 8/198，BF16 基线为 12/198）及人工试听核对，完整记录见 [breeze-tts-2-validation.json](breeze-tts-2-validation.json)。
 
 ## 2. 快速示例
 

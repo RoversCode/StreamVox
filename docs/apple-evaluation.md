@@ -36,15 +36,21 @@ python -m tools.apple_checkpoints.reproduce qwen3-tts-clone-0.6b-gguf \
 python -m tools.apple_checkpoints.reproduce s2-pro-4b-gguf \
     --bundle "$UNIVERSAL/s2-pro-4b-gguf" --upstream "$ORIGINAL/s2" \
     --conversion "$S2_REPOSITORY/conversion" --output "$OUT/s2"
+
+python -m tools.apple_checkpoints.reproduce breeze-tts-2-gguf \
+    --bundle "$UNIVERSAL/breeze-tts-2-gguf" --upstream "$ORIGINAL/breeze" \
+    --output "$OUT/breeze"
 ```
 
 - Qwen3-TTS 1.7B 与 0.6B 使用相同的参数结构。Qwen3-ASR 使用 `qwen3-asr-0.6b` 和原三件套所在的 `qwen_asr/` 目录。
 - VoxCPM2 的正式路径复用两份已经可以用 Metal 打开的 Q8_0 GGUF。局部网络以原 FP32 值可还原的条件进行存储压缩。`tools.apple_checkpoints.export --mode bf16-reference` 可从原始权重生成两个语言模型的独立 BF16 工程对照。
-- S2-Pro 和双层 24 kHz 模型需要相应版本仓库中的 `conversion/plan.json` 与 `conversion/moments.npz`。运行用户不会下载这些开发材料。前者按每层 QKV、输出、门控与上投影、下投影排列。后者是两个校准说话人的通道二阶矩。所有校准只作用于开发阶段。
+- S2-Pro 的校准版需要相应版本仓库中的 `conversion/plan.json` 与 `conversion/moments.npz`。运行用户不会下载这些开发材料。前者按每层 QKV、输出、门控与上投影、下投影排列。后者是两个校准说话人的通道二阶矩。所有校准只作用于开发阶段。
 - `reproduce` 要求原始摘要完全一致。若转换环境改变了布局、数值或文件格式，命令会停止并保留原有目录。使用 `export` 可以在另一个空目录生成实验版本，不要覆盖正式资产。
 - `manifest.json` 记录来源、结构、版本、精度和运行文件摘要。导出时每个 MLX 分片必须回读并按位验证。加载时检查索引、文件、数据类型、张量形状和范围。SDK 固定下载还会核验许可及署名文件。
 
 ## 语料与采样
+
+只可在具有相应授权且满足模型许可的条件下使用下列数据。涉及真人参考音时，还须单独确认适用的声音与身份使用授权。双层 24 kHz 模型可改用下文的虚构参考声音。
 
 公开对照采用 [AISHELL-3](https://openslr.org/93/)（Apache-2.0），固定到[镜像版本](https://huggingface.co/datasets/shenyunhang/AISHELL-3/tree/e1af0fa23933585f1844b3c07b71006f86589bab)。[索引](../tools/apple_eval/aishell-3.tsv)只记录录音标识、分组和摘要。英语来自 Panayotov 等人的 [LibriSpeech test-clean](https://openslr.org/12/)（[CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)）。每位说话人取六段，将 FLAC 相同采样点封装为单声道 PCM16 WAV。
 
@@ -259,3 +265,68 @@ python -m tools.apple_eval.evidence --moss-control max_length \
 ~~~
 
 以上四个输入是各自的 `*-records.json`。结束保护会改变结束码的分布，应分别核查完全相同的波形占比、提前结束和额外生成，并完整听完所有受影响的样本。不能以删掉句尾的方式降低时延。
+
+### 固定历史、计算精度与可逆权重
+
+在 M5 上仅将张量声明为 FP32 还不足以得到严格的 FP32 对照。[MLX 0.33 的矩阵乘法分派](https://github.com/ml-explore/mlx/blob/v0.33.0/mlx/backend/metal/matmul.cpp)在部分形状上会采用另一种乘法精度。`sensitivity` 作为独立进程运行时会在导入 MLX 之前禁用 TF32，先用小规模双精度对照核验，然后复用同一套激活。SDK 不修改宿主进程的全局变量。
+
+```sh
+MLX_ENABLE_TF32=0 python -m tools.apple_eval.sensitivity \
+    --bundle "$UNIVERSAL/s2-pro-4b-gguf" --original "$ORIGINAL/s2" \
+    --traces "$TRACES" --candidate "$CANDIDATE" --out "$CACHE/precision.json"
+python -m tools.apple_eval.indexed_voice --original "$ORIGINAL/s2" \
+    --model "$INDEXED" --traces "$TRACES" --out "$CACHE/bf16-storage.json"
+python -m tools.apple_eval.s2_reconstruction --model "$CANDIDATE" \
+    --original "$ORIGINAL/s2" --out "$CACHE/dac" --speech "$SPEECH" --save-wav
+```
+
+- `--candidate` 重新打开已导出的分片，校验摘要、来源、投影表和输出头。可用 `--modes candidate` 只检查待发布文件。观察固定历史上的误差，另行比较自由采样后生成的波形。
+- `bf16-indexed` 和 `bf16-indexed-fp32` 为双层网络的开发对照。前者使用 BF16 隐状态，后者保留 FP32 运算路径，后者在 24 kHz 模型上还会压缩文本投影。字典从 262,144 个元素的块开始，遇到不同位模式超过 4,096 的矩阵，逐次将块长减半，最小 32,768。无法按位复原则拒绝导出。原始权重可逆仍可能出现运算顺序或激活精度引起的误差。
+- `--save-wav` 使用新目录。按相同的原始声码比较官方解码与流式解码，记录前后半段、分包边界和整段信噪比。另计编码器各码本不同的位置，避免把最近邻选择差异混入波形对照。
+- `draft build` 支持用 `--draft-bits 2`、`3`、`4` 或 `6` 生成离线提案网络，也可单独指定 `--share-bytes`。后者将 8 位权重按高低四位分开。草稿只读高位并取区间中点，验证网络恢复原值。首个双位置前缀与后续逐位置解码分别对齐浮点求和顺序。`draft check` 独立维护两路 KV，按真实顺序比较整帧分数与同随机数的最终声码。正残差采样可因额外的随机抽样而产生不同波形。开发验证同时持有对照和待测文件，不能据此宣称节省了运行内存。
+- `python -m tools.apple_eval.vox_tiles --model "$VOX" --out "$CACHE/vox-tiles.json"` 用同一套完整 VoxCPM2 LocEnc 重放不同长度的参考块，比较展开权重、直接读取以及通过位模式读取的结果。每轮核验全部输出值。额外活跃内存只计该阶段的 MLX 分配，未包含其他网络或系统占用。
+
+### 24 kHz 双层模型的英文复核
+
+只使用有权用于该项测试的输入。以下方法在同一模型内创建六个虚构参考声音，三个中文、三个英文，不需要外部录音或身份信息。保存首次运行产生的 WAV、提示词和摘要，后续所有候选共用这份目录。不得将生成的音频用于改进其他模型。
+
+```sh
+python -m tools.apple_eval.breeze_panel --model "$REFERENCE" --out "$DATA/design"
+python -m tools.apple_eval.generate --model "$REFERENCE" --output "$RUN/language-ref" \
+    --voices "$DATA/design/voices.json" --seeds 17,2026 --strict \
+    --corpus tools/apple_eval/breeze_language.tsv
+python -m tools.apple_eval.generate --model "$CANDIDATE" --output "$RUN/language-test" \
+    --voices "$DATA/design/voices.json" --seeds 17,2026 --strict \
+    --corpus tools/apple_eval/breeze_language.tsv
+```
+
+执行上文的特征、转写、独立识别器复核和汇总流程。对照 24 句中的 16 句纯英文时，按再次出现的 4 个句子、新增的 12 个句子、提示音语言分别统计。混读及中文继续计入全组语音质量对照。两个识别器都可能误判。应复听差异较大的片段，保留每组的变好、变差和相同样本数，同时查看改变种子本身引起的波动。
+
+```sh
+python -m tools.apple_eval.language --cache "$CACHE" --out "$CACHE/language.json" \
+    language-ref language-test
+```
+
+### 本地汇总页
+
+在 NearMate 仓库根目录先运行 `PYTHONPATH=backend/src python tools/apple_eval/playout.py --out "$CACHE/playout" "$RUN/candidate"`。它根据原始分包时刻重放播放器，记录缓冲后的起播时间和仍然存在的缺口。实际声卡与网络延迟需要另外测量。
+
+在 StreamVox 仓库执行 `python -m tools.apple_eval.overview --cache "$CACHE" --spec "$SPEC" --out "$SITE"`。配置文件以 UTF-8 JSON 保存，`device` 描述测试机器，`experiments` 是记录数组，每条需要 `model`、`name`、`run`，可加 `variant`、`note`、`bytes`、`listen`、`report`。后两项填写本地页面的子目录名。程序校验质量、资源、播放三份结果所用的配置、启动记录和逐条分包记录摘要。用浏览器打开生成的 `index.html`，或读取 `measurements.csv`。当输入记录改变时重新运行三项汇总，避免把旧数据与新模型混在一起。
+
+### 核对实际执行顺序
+
+双层 24 kHz 模型的 `bf16-indexed-depth` 只压缩每一帧内部的解码投影。主干继续用稠密 BF16，避免改变可变长参考音和文本前缀的计算顺序。拆分检查包括原始权重逐位恢复、长矩阵计算误差、实际逐步状态以及最终语音。对同时送入 16 个位置的矩阵误差要单独解读。实际生成在帧首输入两个位置，之后每次只输入一个位置。
+
+```sh
+python -m tools.apple_eval.depth_replay --reference "$REFERENCE" --candidate "$CANDIDATE" \
+    --traces "$TRACES" --out "$CACHE/depth-serial.json"
+python -m tools.apple_eval.gguf_projection --bundle "$UNIVERSAL/breeze-tts-2-gguf" \
+    --traces "$TRACES" --out "$CACHE/gguf-projection.json"
+python -m tools.apple_eval.endpoints --out "$CACHE/endpoints" "$RUN/reference" "$RUN/candidate"
+```
+
+- `depth_replay` 分别对照单分支和双分支的每一级隐藏状态与 2,048 个输出分数。双分支使用两组真实条件和同一个声码历史，只检查这一形状的计算。另以实际语气指令跑完整引导流程。
+- `gguf_projection` 从文件映射直接读取通用 Q8_0 块，单独比较首层的投影耗时和计算差异。矩阵只需匹配输入宽度，测试不预测整段语音的音质。实验内核未用于原生检查点。
+- `endpoints` 从原始 PCM16 和分包记录筛选需要复听的句尾和接点。最后 5 毫秒高于 −40 dBFS、首尾单点幅度超过 0.02 分开统计。分包处的相邻差分若同时超过 0.02 和附近差分第 99 百分位的四倍，记录样本位置。以上阈值只用于筛选。无法凭此认定发生截音、漏字或可听杂音。
+
+当说话人的口音导致识别器错判语种时，在 NearMate 的 `tools/apple_eval/transcribe.py` 加上 `--english-only --out "$CACHE/asr-en"`，使用相同的权重和音频，只指定纯英文条目的语种。随后给 `tools.apple_eval.language` 增加 `--english-only "$CACHE/asr-en"` 并改用新的输出文件。保留自动语种、指定语种与独立识别器三套结果，不使用目标词提示。

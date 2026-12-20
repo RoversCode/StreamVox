@@ -103,8 +103,8 @@ download_model(
 | `moss-tts-nano-onnx` | MLX 全局、局部模型、16 个音频头及音频编码和解码 | BF16 存储，FP32 累加，声码器 FP32，48 kHz。既有模型名用于保持音色兼容。 |
 | `qwen3-tts-clone-0.6b-gguf`、`qwen3-tts-clone-1.7b-gguf` | MLX 执行 Talker、15 级预测器和因果声码器 | 两个生成网络按块无损保存 BF16 投影，FP32 累加。MLX 执行 ECAPA-TDNN 声纹和 Mimi 参考音编码，24 kHz。 |
 | `voxcpm2-gguf` | Metal 双语言模型，MLX 参考编码、局部编码、扩散和音频解码 | 复用通用 Q8_0 GGUF，前两级参考下采样和局部网络保留 FP32 计算，保留扩散时间表和 48 kHz 输出。 |
-| `s2-pro-4b-gguf` | MLX Slow、Fast、音频编码与解码 | 从上游权重离线校准的 8 位投影、独立输出头和全部 10 个码本，44.1 kHz。 |
-| `breeze-tts-2-gguf` | MLX 文本编码、主干、深度模型及声码器 | 离线校准的 8 位和 FP16 混合投影。完整 16 个码本，MLX 执行上游 FP32 Mimi 参考音编码，24 kHz。 |
+| `s2-pro-4b-gguf` | MLX Slow、Fast、音频编码与解码 | 从上游权重离线校准的 8 位投影、独立输出头和全部 10 个码本。FP32 编解码，44.1 kHz。 |
+| `breeze-tts-2-gguf` | MLX 文本编码、主干、深度模型及声码器 | 原始 BF16 生成权重和完整的 16 个码本。深度网络使用可逆查表，保留稠密主干和上游 FP32 Mimi 参考音编码，24 kHz。 |
 | `qwen3-asr-0.6b` | MLX 分块卷积、注意力，llama.cpp Metal 语言解码 | 预合并的 FP16 编码器和原 F16 GGUF。提供给识别运行时，不能作为 TTS 模型传给 `TTSEngine`。 |
 
 Qwen3-TTS 把每 262,144 个投影参数中出现的 BF16 位模式存成字典，用 12 位地址查表。Metal 在矩阵乘法中直接取值，加载时无须展开整块矩阵。投影矩阵的存储减少 23.4%，可逐位还原。文本投影结果离线保存为 FP16，流式解码器混用 FP16 和 FP32，因此不能推断整条语音链路逐位相同。Talker 和预测器均支持相应的 GGUF LoRA 注意力、前馈和输出投影，适配器矩阵使用 F16、BF16 或 F32。通用包的加载方式维持不变。

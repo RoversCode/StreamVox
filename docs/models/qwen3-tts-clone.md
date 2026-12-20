@@ -4,6 +4,8 @@
 
 Qwen3-TTS 是轻量、多语言的参考音色克隆模型，输出 24 kHz 单声道 `float32` 音频。StreamVox 内置 `qwen3-tts-clone-0.6b-gguf` 和 `qwen3-tts-clone-1.7b-gguf` 两个规格，接口完全一致，默认转换权重均采用 Apache-2.0 许可。[模型许可与来源](../model-licenses.md)
 
+在符合条件的 Apple Silicon 设备上，3.1 首次按名称安装会选择 [0.6B](https://www.modelscope.cn/models/ChengHee/StreamVox-Qwen3-TTS-0.6B-Apple) 或 [1.7B](https://www.modelscope.cn/models/ChengHee/StreamVox-Qwen3-TTS-1.7B-Apple) 的原生权重。Metal 直接按索引读取 BF16 投影参数，使用 FP32 累加。两种尺寸分别维护音色和上下文。参考音编码、声纹、生成与流式波形解码均走 GPU。参见 [macOS 指南](../macos.md)。
+
 ## 1. 支持语言
 
 支持 10 种主语言，传给 `language` 的值如下（另支持 `sichuan_dialect` 与 `beijing_dialect` 两种方言）：
