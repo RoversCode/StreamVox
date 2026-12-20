@@ -107,3 +107,25 @@ def test_fingerprint_covers_record_timing_launch_and_settings(tmp_path):
         original = fingerprint(tmp_path)
     (tmp_path / "notes.json").write_text("no benchmark output")
     assert fingerprint(tmp_path) == original
+
+
+def test_earliest_audible_frame_is_not_the_first_chunk_or_start_of_buffer(tmp_path):
+    from tools.apple_eval.overview import export_row
+
+    row = fake(tmp_path)["experiments"][0]
+    row.pop("listen")
+    p = tmp_path / "playout" / "run.json"
+    data = json.loads(p.read_bytes())
+    result = export_row(tmp_path, tmp_path / "site", row)
+    assert result["onset_ms"] is None and result["post_gate_late80"] is None
+    gate = dict(n=3, silent=1, audible=[181, 226, 249, 252], remaining_late_80=2)
+    data["summary"]["gate"] = gate
+    p.write_text(json.dumps(data))
+    result = export_row(tmp_path, tmp_path / "site", row)
+    assert (result["hot_ms"], result["play_ms"], result["onset_ms"]) == (99, 130, 181)
+    assert result["silent"] == 1 and result["post_gate_late80"] == 2
+    for patch in [dict(n=2), dict(remaining_late_80=3), dict(audible=[12, 10, 8, 6]), dict(silent=4)]:
+        data["summary"]["gate"] = dict(gate, **patch)
+        p.write_text(json.dumps(data))
+        with pytest.raises(ValueError):
+            export_row(tmp_path, tmp_path / "site", row)

@@ -10,6 +10,7 @@ import argparse
 import csv
 from io import StringIO
 import json
+import math
 from pathlib import Path
 
 from .dashboard import safe
@@ -23,6 +24,30 @@ def location(root, page):
     if not path.is_file() or path.resolve().parent.parent != root.resolve():
         raise ValueError("Required local page missing or linked outside the study")
     return path.relative_to(root).as_posix()
+
+
+def _onset(summary, n):
+    """Optional measurements available only when the actual gate was replayed."""
+    gate = summary.get("gate")
+    if gate is None:
+        return [None] * 4, None, None
+    silent = gate.get("silent")
+    if gate.get("n") != n or not isinstance(silent, int) or not 0 <= silent <= n:
+        raise ValueError("Wrong playback gate sample count")
+    if silent == n:
+        return [None] * 4, None, silent
+    onset = gate.get("audible", [])
+    late = gate.get("remaining_late_80")
+    if (
+        not isinstance(late, int)
+        or not 0 <= late <= n - silent
+        or not isinstance(onset, list)
+        or len(onset) != 4
+        or not all(isinstance(x, (int, float)) and math.isfinite(x) and x >= 0 for x in onset)
+        or sorted(onset) != onset
+    ):
+        raise ValueError("Malformed playback gate summary")
+    return onset, late, silent
 
 
 def export_row(cache, root, spec):
@@ -54,6 +79,7 @@ def export_row(cache, root, spec):
         return 100 * item if item is not None else None
 
     initial = playout["summary"]
+    onset, post_gate_late, silent = _onset(initial, n)
     timing = measurements["hot"]["first_ms"]
     peak = measurements["peak"]
     power = measurements.get("power") or {}
@@ -82,6 +108,11 @@ def export_row(cache, root, spec):
         play_p95_ms=initial["start"][1],
         play_p99_ms=initial["start"][2],
         late80=initial["remaining_late_80"],
+        onset_ms=onset[0],
+        onset_p95_ms=onset[1],
+        onset_p99_ms=onset[2],
+        post_gate_late80=post_gate_late,
+        silent=silent,
         physical_mib=peak.get("peak_mib"),
         mlx_mib=peak.get("mlx_peak_mib"),
         rss_mib=peak.get("peak_rss_mib"),

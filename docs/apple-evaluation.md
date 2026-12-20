@@ -311,7 +311,7 @@ python -m tools.apple_eval.language --cache "$CACHE" --out "$CACHE/language.json
 
 ### 本地汇总页
 
-在 NearMate 仓库根目录先运行 `PYTHONPATH=backend/src python tools/apple_eval/playout.py --out "$CACHE/playout" "$RUN/candidate"`。它根据原始分包时刻重放播放器，记录缓冲后的起播时间和仍然存在的缺口。实际声卡与网络延迟需要另外测量。
+在 NearMate 仓库根目录先运行 `PYTHONPATH=backend/src python tools/apple_eval/playout.py --out "$CACHE/playout" "$RUN/candidate"`。它根据原始分包时刻重放播放器，记录缓冲后的起播时间和仍然存在的缺口。加入 --with-gate 后，按独立轮次重放开头的静音检测。预计首响取第一个达到门限的 10 毫秒窗口，并从播放余量中扣除未送出的静音。仪表页另列未检测到声音的样本。这里使用保存的 PCM16，量化时的取整与应用实时输出可能相差一个单位。没有计入声卡和网络时间。
 
 在 StreamVox 仓库执行 `python -m tools.apple_eval.overview --cache "$CACHE" --spec "$SPEC" --out "$SITE"`。配置文件以 UTF-8 JSON 保存，`device` 描述测试机器，`experiments` 是记录数组，每条需要 `model`、`name`、`run`，可加 `variant`、`note`、`bytes`、`listen`、`report`。后两项填写本地页面的子目录名。程序校验质量、资源、播放三份结果所用的配置、启动记录和逐条分包记录摘要。用浏览器打开生成的 `index.html`，或读取 `measurements.csv`。当输入记录改变时重新运行三项汇总，避免把旧数据与新模型混在一起。
 
@@ -418,6 +418,28 @@ python -m tools.apple_eval.breeze_pair --model "$OUT/breeze" --traces "$CACHE/pa
 ~~~
 
 上述命令使用两个实际前缀，逐步比较相同的后续输入，轮换执行顺序，最后核对所有 KV。另用 `tools.apple_eval.breeze_pair serial` 代替 `tools.apple_eval.generate` 执行同一份 `--expression` 任务，保留独立输出目录。两端使用相同检查点，按试验标识配对比较 WAV 文件的 SHA-256。单步耗时只涵盖主干，整句 RTF 包含预填充、深度网络、声码器和调度。
+
+### 用固定历史比较不同精度的逐帧计算
+
+上节保存的输入可以直接用于独立的稠密 FP32 对照。先从原始参数生成参照输出，再在全新的进程中，用应用默认的 Metal 设置检测候选实现。预填充和随后每一步均维护各自的 KV，输入沿用相同的真实激活。两次执行采用同一模型版本、MLX 版本和设备，程序逐个验证轨迹摘要。
+
+~~~sh
+MLX_ENABLE_TF32=0 python -m tools.apple_eval.breeze_trajectory \
+    --traces "$CACHE/pair-traces" --control "$CACHE/dense.npz" --original "$ORIGINAL/breeze"
+python -m tools.apple_eval.breeze_trajectory --traces "$CACHE/pair-traces" \
+    --control "$CACHE/dense.npz" --candidate "$OUT/breeze" --out "$CACHE/steps.json"
+~~~
+
+研究用 FP32 运算版可以单独导出。生成过程使用上游 BF16 参数，矩阵以可逆索引保存，头部、激活和流式解码使用 FP32。请勿混用正式目录。用同一套录音、语料和随机种子再做整句合成。
+
+~~~sh
+python -m tools.apple_checkpoints.export --bundle "$UNIVERSAL/breeze-tts-2-gguf" \
+    --upstream "$ORIGINAL/breeze" --output "$OUT/research32" --mode bf16-indexed-fp32 --mimi --fp32-dac
+python -m tools.apple_eval.breeze_trajectory --traces "$CACHE/pair-traces" \
+    --control "$CACHE/dense.npz" --candidate "$OUT/research32" --out "$CACHE/steps32.json"
+~~~
+
+报告分别给出主干、单路深度和双路深度的隐藏向量、KL、总变差距离和最高概率词元的变化。每个深度头都保留全部 2,048 个有效候选。双路使用两段不同的真实条件，以相同的历史声码重放，并在引导合并前分别检查两路。固定历史限制了误差传播，数值误差小仍可能在完整生成中出现发音改变。
 
 ### 只听 24 kHz 声码器的差异
 

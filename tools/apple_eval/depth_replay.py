@@ -24,6 +24,26 @@ def frames(folder, count, excluded):
                 yield np.array(states[ix]), np.array(codes[ix], dtype="i")
 
 
+def compile_depth(net):
+    """Return every 2048-way distribution and unrounded hidden state on the production schedule."""
+    import mlx.core as mx
+
+    def go(h, ids):
+        logits, hidden = [], []
+        cache = None
+        for book in range(15):
+            x = net.embedding[book * 2051 + ids[book]].reshape(1, 1, -1)
+            x = mx.broadcast_to(x, (h.shape[0], 1, h.shape[-1]))
+            if not book:
+                x = mx.concatenate([h[:, None, :], x], axis=1)
+            y, cache = net.forward(x, book + 1 if book else 0, cache)
+            hidden.append(y[:, -1, :].astype(mx.float32))
+            logits.append(net.logits(y, book * 2051, 2048))
+        return mx.stack(hidden), mx.stack(logits)
+
+    return mx.compile(go)
+
+
 def check(args):
     import mlx.core as mx
     from streamvox.backends.apple.voice_transformer import VoiceTransformer
@@ -42,20 +62,7 @@ def check(args):
         if net.dtype != mx.bfloat16:
             raise ValueError("Depth model is not BF16")
 
-        def go(h, ids, net=net):
-            logits, hidden = [], []
-            cache = None
-            for book in range(15):
-                x = net.embedding[book * 2051 + ids[book]].reshape(1, 1, -1)
-                x = mx.broadcast_to(x, (h.shape[0], 1, h.shape[-1]))
-                if not book:
-                    x = mx.concatenate([h[:, None, :], x], axis=1)
-                y, cache = net.forward(x, book + 1 if book else 0, cache)
-                hidden.append(y[:, -1, :].astype(mx.float32))
-                logits.append(net.logits(y, book * 2051, 2048))
-            return mx.stack(hidden), mx.stack(logits)
-
-        steps.append(mx.compile(go))
+        steps.append(compile_depth(net))
 
     samples = list(frames(args.traces, args.frames, set(args.exclude.split(","))))
     if len(samples) < 2:
