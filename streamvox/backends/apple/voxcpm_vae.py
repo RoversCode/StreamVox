@@ -7,6 +7,7 @@ from pathlib import Path
 import mlx.core as mx
 import numpy as np
 
+from .checkpoint import is_checkpoint, load_component
 from .weights import read_weights
 
 _ENCODER = "07c67c215ca853b1097eca342ba46bfbca27dba7ab17e5d1d9e7aef2821b1f70"
@@ -15,6 +16,8 @@ _DECODER = "3d589135cbc10c64c1a8fd7a517a00bcfa8ff10612af020d3d9d58035eeb9498"
 
 def _weights(path: Path, encoder: bool):
     """先在 FP32 中折叠原图的 weight_norm。卷积按 MLX 的 NLC 顺序保存。"""
+    if is_checkpoint(path):
+        return load_component(path, "vox_encoder" if encoder else "vox_decoder", {"w"})["w"]
     raw, _ = read_weights(path, _ENCODER if encoder else _DECODER)
     prefix = "audio_vae.encoder." if encoder else "audio_vae.decoder."
     w = {}

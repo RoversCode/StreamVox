@@ -1,4 +1,4 @@
-"""S2-Pro 和 Breeze 的流式自回归层。仅对固定摘要的 GGUF 使用专用图。"""
+"""S2-Pro 和 Breeze 的流式自回归层。从原生 MLX 分片或固定摘要的 GGUF 直接加载。"""
 
 from __future__ import annotations
 
@@ -13,6 +13,7 @@ import mlx.core as mx
 import numpy as np
 
 from ...assets.verified_files import cached_sha256 as sha256_file
+from .checkpoint import SUFFIX, is_checkpoint, load_component
 
 
 @dataclass(frozen=True)
@@ -63,6 +64,11 @@ _MODELS = {
         True,
         1e-5,
     ),
+}
+
+NATIVE_MODELS = {
+    "s2_slow": "slow_hf_q8_0.gguf", "s2_fast": "fast_hf_q8_0.gguf",
+    "breeze_backbone": "backbone.gguf", "breeze_depth": "depth.gguf",
 }
 
 # S2 的输出为共享的文本嵌入矩阵。只有这段连续的语音标记和结束符参与抽样。
@@ -305,7 +311,11 @@ def _matrices(parts, bits, group_size, importance=None):
 
 
 def _linear(x, weights):
+    if len(weights) == 1:
+        return x @ weights[0].T
     bits = weights[0].shape[-1] * 32 // x.shape[-1]
+    if len(weights) == 2:
+        return mx.quantized_matmul(x, *weights, bits=bits, group_size=32, mode="mxfp8" if bits == 8 else "mxfp4")
     return mx.quantized_matmul(x, *weights, bits=bits, group_size=x.shape[-1] // weights[1].shape[-1])
 
 
@@ -315,19 +325,21 @@ def _swiglu(x):
 
 
 class VoiceTransformer:
-    """用于语音码生成的四种 GGUF 图，共用分组查询注意力和分组低位投影。
+    """四种语音码网络，共用分组查询注意力、稠密或量化投影。
 
     按模型保留头数、键归一化、RoPE 排布、位置频率和所有层。模型文件只读，
-    在内存中形成 MLX 的打包格式。所有接口由同一个推理线程调用。
+    原生分片不再校准或量化。所有接口由同一个推理线程调用。
     """
 
     head_dim = 128
 
-    def __init__(self, path: Path, *, calibration: np.ndarray | None = None):
-        if path.name not in _MODELS:
+    def __init__(self, path: Path):
+        native = is_checkpoint(path)
+        component = path.name.removesuffix(SUFFIX)
+        filename = NATIVE_MODELS.get(component) if native else path.name
+        if filename not in _MODELS:
             raise ValueError("未知语音模型版本")
-        spec = _MODELS[path.name]
-        arrays = _tensors(path, spec)
+        spec = _MODELS[filename]
         if not mx.metal.is_available():
             raise RuntimeError("Metal 不可用")
         self.width = spec.width
@@ -339,8 +351,26 @@ class VoiceTransformer:
         self.layers = []
         self.embedding = None
         self.output = self.output_q8 = None
-        self.backbone = path.name == "backbone.gguf"
-        self.is_depth = path.name == "depth.gguf"
+        self.backbone = filename == "backbone.gguf"
+        self.is_depth = filename == "depth.gguf"
+        self.activation = mx.compile(_swiglu)
+        if native:
+            state = load_component(path, component, {"layers", "norm", "embedding", "output", "rotary_freqs"})
+            self.layers, self.norm = state["layers"], state["norm"]
+            self.output, self.embedding = state["output"], state["embedding"]
+            self.rotary_freqs = state["rotary_freqs"]
+            self.dtype = self.norm.dtype
+            self.head_rows = self.output.shape[0]
+            expected = {"s2_slow": 4097, "s2_fast": 4096, "breeze_backbone": 2052, "breeze_depth": 15*2051}
+            if (len(self.layers) != spec.blocks or self.norm.shape != (spec.width,)
+                    or self.output.shape != (expected[component], spec.width)
+                    or (self.rotary_freqs is not None) != self.is_depth):
+                raise ValueError("原生自回归层与输出词表不符")
+            if self.is_depth:
+                self.rotary_base = None
+            return
+        self.dtype = mx.float16
+        arrays = _tensors(path, spec)
         if self.is_depth:
             # Llama 3 的分频段缩放来自导出文件。
             scale = mx.array(arrays["rope_freqs"])
@@ -372,8 +402,6 @@ class VoiceTransformer:
             mx.eval(self.output_q8)
 
         self.norm = mx.array(arrays["output_norm"]).astype(mx.float16)
-        self.activation = mx.compile(_swiglu)
-        probe = mx.array(calibration).astype(mx.float16) if calibration is not None else None
         with path.open("rb") as file:
             for i in range(spec.blocks):
                 prefix = f"blk.{i}."
@@ -384,61 +412,24 @@ class VoiceTransformer:
                     for name, value in arrays.items()
                     if name.startswith(prefix)
                 }
-                # 读取下一层的同时异步完成上一层的 GPU 量化。最多保留一层临时权重。
-                if probe is not None:
-                    mx.eval(probe)
-                layer, probe = self._layer(weights, probe)
-                self.layers.append(layer)
+                self.layers.append(self._layer(weights))
                 del weights
-        if probe is not None:
-            mx.eval(probe)
         mx.eval(self.norm)
 
-    def _layer(self, w, probe):
+    @staticmethod
+    def _layer(w):
         def norm(name):
             return mx.array(w[name]).astype(mx.float16) if name in w else None
 
-        # S2 的注意力和高频执行的前馈层分别按误差选位宽。Breeze 的
-        # Qwen3 主干保留原 Q8_0，深度解码使用 4 位投影和原始输出头。
-        attn_bits = 8 if self.backbone else 4
-        out_bits = 3 if not (self.backbone or self.traditional) else attn_bits
-        ffn_bits = attn_bits if self.backbone or self.is_depth else 3
-        # S2 每帧执行九次的快速网络使用较宽的前馈分组。语义主干只在
-        # 下投影使用宽分组，两者的注意力都保留细分组。
-        s2 = not (self.is_depth or self.backbone)
-        up_group = 128 if s2 and self.traditional else 64
-        down_group = 128 if s2 else 64
-        layer = [
-            norm("attn_norm"),
-            ([w["attn_q"], w["attn_k"], w["attn_v"]], attn_bits, 64),
-            norm("attn_q_norm"),
-            norm("attn_k_norm"),
-            ([w["attn_output"]], out_bits, 64),
-            norm("ffn_norm"),
-            ([w["ffn_gate"], w["ffn_up"]], ffn_bits, up_group),
-            ([w["ffn_down"]], ffn_bits, down_group),
-        ]
-        projections = (1, 4, 6, 7)
-        if probe is None:
-            for index in projections:
-                layer[index] = _matrices(*layer[index])
-        else:
-            # 逐层用合成输入估计通道强度，较活跃的通道在分组拟合时权重更高。
-            # 使用刚打包的权重推进下一层，不用预先驻留整份原始网络。
-            prepared = []
+        def combine(*names):
+            # 通用包保留原有 Q8_0 的全部码值和分组。仅翻转符号位以供 MLX 读取。
+            return _matrices([w[k] for k in names], 8, 32)
 
-            def calibrate(value, spec):
-                power = mx.mean(mx.square(value.astype(mx.float32)), axis=(0, 1))
-                importance = mx.maximum(power / mx.maximum(mx.mean(power), 1e-12), 1e-4) ** 0.65
-                packed = _matrices(*spec, importance=importance)
-                prepared.append(packed)
-                return _linear(value, packed)
-
-            probe, _, _ = self._block(probe, layer, 0, project=calibrate)
-            mx.async_eval(probe, prepared)
-            for index, packed in zip(projections, prepared, strict=True):
-                layer[index] = packed
-        return tuple(layer), probe
+        return (
+            norm("attn_norm"), combine("attn_q", "attn_k", "attn_v"),
+            norm("attn_q_norm"), norm("attn_k_norm"), combine("attn_output"),
+            norm("ffn_norm"), combine("ffn_gate", "ffn_up"), combine("ffn_down"),
+        )
 
     def _rotate(self, x, offset):
         return mx.fast.rope(

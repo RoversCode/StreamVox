@@ -55,13 +55,13 @@ class BreezeBackbone(PrefixState):
                 cache = [mx.pad(k, pads) for k in cache]
             offset = mx.array(position)
             valid = mx.arange(cache[0].shape[2]) <= offset
-            x = mx.array(data).astype(mx.float16)
+            x = mx.array(data).astype(self.model.dtype)
             h, logits, cache = self._step(x, offset, cache, valid)
         else:
             if cache is not None:
                 cache = [k[:, :, :position] for k in cache]
             for start in range(0, n, 256):
-                x = mx.array(data[:, start : start + 256]).astype(mx.float16)
+                x = mx.array(data[:, start : start + 256]).astype(self.model.dtype)
                 h, cache = self.model.forward(x, position + start, cache)
                 if start + 256 < n:
                     mx.eval(cache)
@@ -69,7 +69,7 @@ class BreezeBackbone(PrefixState):
         mx.eval(h, logits, cache)
         self._cache[seq] = cache
         self._positions[seq] += n
-        return np.asarray(h[0, 0], dtype=np.float32), np.asarray(logits[0])
+        return np.asarray(h[0, 0].astype(mx.float32)), np.asarray(logits[0])
 
     def _decode(self, embeddings, positions, seq_ids, extract_logits, extract_embeddings):
         # 两条指令长度可以不同，不能补零后共用 RoPE 位置。

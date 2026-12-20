@@ -7,6 +7,8 @@ from pathlib import Path
 import mlx.core as mx
 import numpy as np
 
+from .checkpoint import is_checkpoint
+from .precise import product
 from .voice_transformer import VoiceTransformer
 
 _VOCAB = 2051
@@ -46,6 +48,12 @@ def depth_probabilities(scores, temperature, top_k, top_p, cfg):
 class BreezeDepth:
     def __init__(self, path: Path):
         self.model = VoiceTransformer(path)
+        self.conditioner = None
+        if is_checkpoint(path):
+            self.conditioner = mx.load(str(path.with_name("breeze_conditioner.npy")))
+            if self.conditioner.shape != (2048, 1024) or self.conditioner.dtype != mx.float32:
+                raise ValueError("Breeze 深度投影不符")
+            mx.eval(self.conditioner)
         self._compiled = self._params = None
 
     def reset_frame(self):
@@ -54,10 +62,14 @@ class BreezeDepth:
 
     def close(self):
         self._compiled = None
+        self.conditioner = None
         self.model.close()
 
     def _compile(self, sample, top_k, top_p, temperature):
         def frame(hidden, first, uniform, scale):
+            if self.conditioner is not None:
+                hidden = product(hidden, self.conditioner)
+            hidden = hidden.astype(self.model.dtype)
             batch = hidden.shape[0]
             step = first
             cache = None
@@ -95,7 +107,7 @@ class BreezeDepth:
             self._params = params
         draws = sampler.rng.random(_DEPTH).astype("f") if params[0] else np.zeros(_DEPTH, "f")
         codes = self._compiled(
-            mx.array(hidden).astype(mx.float16),
+            mx.array(hidden),
             mx.array(first, dtype=mx.int32),
             mx.array(draws),
             mx.array(parameters.cfg_scale, dtype=mx.float32),

@@ -2,7 +2,7 @@
 
 [返回首页](../README.md) · [合成接口](usage.md) · [权重许可](model-licenses.md)
 
-使用 macOS 15 或更高版本和原生 arm64 CPython 3.12。从 [GitHub Releases](https://github.com/RoversCode/StreamVox/releases/tag/v3.0.0) 下载 Apple Silicon wheel，或从同一版本的 Git 提交运行。独立安装不需要 NearMate、PyTorch 或 CUDA。
+使用 macOS 15 或更高版本和原生 arm64 CPython 3.12。从 [GitHub Releases](https://github.com/RoversCode/StreamVox/releases/tag/v3.1.0) 下载 Apple Silicon wheel，或从同一版本的 Git 提交运行。独立安装不需要 NearMate、PyTorch 或 CUDA。
 
 ## 安装
 
@@ -11,7 +11,7 @@
 ```sh
 uv venv --python 3.12
 .venv/bin/python -c 'import platform; assert platform.machine() == "arm64"'
-uv pip install "./streamvox-3.0.0-cp312-none-macosx_15_0_arm64.whl"
+uv pip install "./streamvox-3.1.0-cp312-none-macosx_15_0_arm64.whl"
 ```
 
 也可以直接在 StreamVox 仓库根目录运行源码。下列命令会从 llama.cpp 的 b8683 发行归档准备 Metal 动态库，需安装 Xcode 命令行工具。准备工具校验 SHA-256、调整相对库路径并重新做本机签名。
@@ -49,19 +49,55 @@ with TTSEngine(model="s2-pro-4b-gguf") as engine:
 
 新建音色时会临时加载参考编码器，声音特征提取完成后释放权重和工作区。需要频繁使用的音色可以设置 `persist=True`，在下次启动时按 ID 加载。保存的音色可能包含参考录音，请按私人语音数据保管。
 
+## 3.1 的权重选择
+
+默认策略仍叫 `apple_mixed`。在空目录按模型名加载时，SDK 检查原生 arm64、Metal 特性和设备统一内存总量，然后查阅[随版本发布的模型清单](../streamvox/assets/apple-models.json)。清单固定模型仓库、提交号、清单及所有运行文件的 SHA-256、最小 SDK 版本和兼容条件。瞬时可用内存会随其他进程改变，程序单独报告，不会因为上一个模型还在内存里就切换到另一个精度。
+
+可以在下载前检查将会安装的内容。
+
+```python
+from streamvox.assets.apple import detect, recommended
+
+print(detect())
+pin = recommended("moss-tts-nano-onnx")
+if pin is not None:
+    print(pin["repository"], pin["revision"], pin["precision"], pin["size_bytes"])
+```
+
+Mac 专用包将完整的原生计算布局保存在权重中。正式路径无需在首次打开、每次启动或切换音色时转换模型、采集激活或重新量化。SDK 支持安全的只读映射，更新时先在独立目录校验再切换。相同版本重复安装可以完全离线完成。两个 Qwen3-TTS 版本共享的相同文件经校验后优先用 APFS 写时复制，后续可以独立更新。
+
+- 已有默认目录或明确传入本地路径时，保留用户的选择。`TTSEngine` 不会自动替换现有模型。通用包继续使用原来的模型格式兼容路径。
+- 内置的 S2-Pro 和 Breeze 通用 GGUF 保留原有 Q8_0 码值。3.0 的 3 位、4 位再量化已退出正式推理路径。历史量化仅用于工程复测。
+- 未满足设备要求时可保留通用包。`variant="apple"` 是显式下载请求，仍需在兼容设备上运行。切换时先关闭正在使用该目录的引擎，确认有足够的临时空间。
+- 下载可中断并重试。想长期保留两种版本时，给它们分别指定 `target`。仅需回退时，可以把通用包安装回原目录并用 `precision="lossless"` 加载。追溯某个通用提交时同时传入 40 位 `revision` 和 64 位 `expected_manifest_sha256`。需要恢复较早的原生版本时使用原发布的 SDK 和同版本清单。
+
+```sh
+# 将已有目录升级到当前设备的推荐权重
+.venv/bin/python -m streamvox.assets.download --model moss-tts-nano-onnx --target "$HOME/.streamvox/ckpts" --variant auto
+# 确需回退时才运行下一条命令
+.venv/bin/python -m streamvox.assets.download --model moss-tts-nano-onnx --target "$HOME/.streamvox/ckpts" --variant universal
+```
+
 ## GPU 分工
 
-内置模型默认选择 `apple_mixed`。读取 `engine.actual_backends` 时，`mlx` 列出通过 MLX 在 Metal 上执行的阶段，`llama` 表示 llama.cpp 的后端，`onnx_sessions` 单独列出仍需 ONNX Runtime 的会话。
+`engine.actual_backends` 中的 `mlx` 列出在 Metal 上执行的计算图，`llama` 标示 llama.cpp 后端，`onnx_sessions` 记录当前驻留的 ONNX 会话。下面描述原生检查点的运行方式。支持的精度和硬件要求以该 SDK 版本的固定清单为准。
 
-| 模型名 | GPU 上的主要计算 | 使用说明 |
+| 模型 ID | 主要 GPU 阶段 | 权重与输出 |
 | --- | --- | --- |
-| `s2-pro-4b-gguf` | MLX 执行 Slow、Fast 和音频编解码 | 原始 Q8_0 的部分矩阵在内存中按组转为 3 或 4 位。参考编码保留 FP32，输出 44.1 kHz。 |
-| `breeze-tts-2-gguf` | MLX 执行文本编码、主干、深度网络和声码器 | 主干保留 Q8，深度网络使用 4 位投影。参考音频编码使用 ONNX，输出 24 kHz。 |
-| `qwen3-tts-clone-0.6b-gguf`、`qwen3-tts-clone-1.7b-gguf` | Metal 执行 Talker 和 Predictor，MLX 流式解码 | 说话人和参考音频编码使用 ONNX，输出 24 kHz。 |
-| `voxcpm2-gguf` | Metal 执行双语言模型，MLX 执行参考编码、局部编码、扩散和音频解码 | 保持原扩散步数和时间表，输出 48 kHz。 |
-| `moss-tts-nano-onnx` | 完整包中的 `ckpt/gguf/` 通过 Metal 运行全局和局部模型 | 音频编解码使用 ONNX，输出 48 kHz。默认前两包分别为 1、2 帧，之后每包 4 帧。仅有旧 ONNX 文件时会使用传统路径，通过 `engine.runtime_info.metadata["engine_mode"]` 确认当前模式。 |
+| `moss-tts-nano-onnx` | MLX 全局、局部模型、16 个音频头及音频编码和解码 | BF16 存储，FP32 累加，声码器 FP32，48 kHz。既有模型名用于保持音色兼容。 |
+| `qwen3-tts-clone-0.6b-gguf`、`qwen3-tts-clone-1.7b-gguf` | llama.cpp Metal 执行 Talker，MLX 执行 15 级预测器和因果声码器 | 从官方权重导出 F16 GGUF，预测器 FP32 累加。说话人和参考音频编码使用 ONNX，24 kHz。 |
+| `voxcpm2-gguf` | Metal 双语言模型，MLX 参考编码、局部编码、扩散和音频解码 | 复用通用 Q8_0 GGUF，局部网络保留 FP32 计算，保留扩散时间表和 48 kHz 输出。 |
+| `s2-pro-4b-gguf` | MLX Slow、Fast、音频编码与解码 | 从上游权重离线校准的 8 位投影、独立输出头和全部 10 个码本，44.1 kHz。 |
+| `breeze-tts-2-gguf` | MLX 文本编码、主干、深度模型及声码器 | 离线校准的 8 位和 FP16 混合投影。完整 16 个码本，参考音频编码使用 ONNX，24 kHz。 |
+| `qwen3-asr-0.6b` | MLX 分块卷积、注意力，llama.cpp Metal 语言解码 | 预合并的 FP16 编码器和原 F16 GGUF。提供给识别运行时，不能作为 TTS 模型传给 `TTSEngine`。 |
 
-混合精度在加载时处理权重，不修改磁盘模型。相同种子在不同后端可能产生不同韵律。S2-Pro 和 Breeze 的专用图会核对权重版本。若使用定制拆分头、这两个模型的 LoRA 或 VoxCPM2 的 LocDiT LoRA，请显式设置 `precision="lossless"`。其他平台及自定义注册表沿用原精度策略。各权重的使用和分发条件见[模型许可表](model-licenses.md)。
+首包到达后是否能连续播放，取决于之后每一包的时间。在 M5 16 GB 设备上，建议优先试用 MOSS 或 Qwen3-TTS 进行低延迟对话。S2-Pro 需预先合成或保留较长的播放缓冲，Breeze 的持续速度可能不足。合成服务应保留引擎和同一音色的只读前缀，关闭迭代器后再提交下一轮。需要 S2-Pro、Breeze 或 MOSS 的自定义 GGUF LoRA、外接子集头或 VoxCPM2 的 LocDiT LoRA 时，请选择兼容的通用包并显式设置 `precision="lossless"`。
+
+**Built with Fish Audio**。S2-Pro 仅限研究和非商业使用，见 [Fish Audio Research License](https://huggingface.co/fishaudio/s2-pro/blob/1de9996b6be38b745688de084d87a5633f714e4e/LICENSE.md)。
+
+**Derived from Breeze TTS 2 by BreezeBlue and licensed for research and non-commercial use only.** 见 [BreezeBlue 模型许可](https://huggingface.co/BreezeBlue/Breeze-TTS-2/blob/3e28c5151381a722f1d8661b4118c298caa77aa4/LICENSE)。SDK 的代码许可不替代模型许可。
+
+参阅[各模型的使用和再分发条件](model-licenses.md)与[离线构建、实测及盲听方法](apple-evaluation.md)。
 
 ## 检查延迟和连续性
 

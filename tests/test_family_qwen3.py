@@ -1019,7 +1019,11 @@ def test_create_voice_and_voice_bundle_roundtrip_and_early_close(
         sub_temperature=0.0,
         max_new_tokens=8,
     )
-    assert len(list(gen2)) >= 1
+    assert next(gen2).size > 0
+    assert tel2.first_chunk_ms >= tel2.prefill_ms > 0
+    first_prefill = tel2.prefill_ms
+    list(gen2)
+    assert tel2.prefill_ms == first_prefill
     assert tel2.prefix_cache_hit is False
 
     # 即使上次请求达到 max_new_tokens 正常结束，同音色 ICL 前缀仍须在显存热命中。
@@ -1034,7 +1038,9 @@ def test_create_voice_and_voice_bundle_roundtrip_and_early_close(
         sub_temperature=0.0,
         max_new_tokens=8,
     )
-    assert len(list(gen3)) >= 1
+    assert next(gen3).size > 0
+    assert tel3.prefix_cache_hit is True
+    list(gen3)
     assert tel3.prefix_cache_hit is True
     runtime.shutdown()
 

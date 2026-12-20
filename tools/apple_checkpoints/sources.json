@@ -1,0 +1,214 @@
+{
+  "breeze-tts-2-gguf": {
+    "universal": {
+      "repo": "ChengHee/Breeze-TTS-2-GGUF",
+      "revision": "58e63c94b99a2f6f2883aa02ebc0c3e54f7a278a",
+      "sha256": "910d5a4e80d5fd7cf51986822c83c7f8bfc1c38ce88826bbce2457f0a7c2312e"
+    },
+    "upstream": {
+      "files": {
+        "audio_tokenizer/model.safetensors": {
+          "bytes": 682293092,
+          "sha256": "836b7b357f5ea43e889936a3709af68dfe3751881acefe4ecf0dbd30ba571258"
+        },
+        "config.json": {
+          "bytes": 10161,
+          "sha256": "57849eb756ca1602efe89afcc5c70379dd127f8deeb9f655204d4340190ea929"
+        },
+        "model-00001-of-00002.safetensors": {
+          "bytes": 4961989890,
+          "sha256": "abf813781256e10cbe81f2dbb415f897556225d4dfa0282d67aa8ea164e114a9"
+        },
+        "model-00002-of-00002.safetensors": {
+          "bytes": 2004567152,
+          "sha256": "36aa73b1a11361e1774db90d9c63c63303b294c022de112aa51904d940edcef1"
+        },
+        "model.safetensors.index.json": {
+          "bytes": 109004,
+          "sha256": "19977e3d96bb502ed3165b48adff094f6bd71ec3d349940d1a3ba6a0060bd5e3"
+        }
+      },
+      "repo": "BreezeBlue/Breeze-TTS-2",
+      "revision": "3e28c5151381a722f1d8661b4118c298caa77aa4"
+    }
+  },
+  "moss-tts-nano-onnx": {
+    "audio_tokenizer": {
+      "files": {
+        "config.json": {
+          "bytes": 7385,
+          "sha256": "b38892f8ba00efc18af2ad9eca999c7603f871548c2e7f99258cb1cefc70ee06"
+        },
+        "model-00001-of-00001.safetensors": {
+          "bytes": 87922568,
+          "sha256": "34d9880d805eecb21bde975202b1c256dbd0eb98c8680b9d3aeffd2bc6ac2f67"
+        }
+      },
+      "repo": "OpenMOSS-Team/MOSS-Audio-Tokenizer-Nano",
+      "revision": "6aa02b01e445cc585582cf0ba480bc3ea6c8dd68"
+    },
+    "universal": {
+      "repo": "ChengHee/moss-tts-nano-onnx",
+      "revision": "ad46fb382ce0da66f56308232202ca50d560ca3a",
+      "sha256": "9cddfbe86872837ff186cfe5ab904e360e7a64acda0bcd05a80850aeaccd0775"
+    },
+    "upstream": {
+      "files": {
+        "config.json": {
+          "bytes": 5210,
+          "sha256": "ba36b08c80d4ae0805a2bab32b6ac90ec0d1815d01d3854ba42811db1d5bde99"
+        },
+        "pytorch_model.bin": {
+          "bytes": 234693095,
+          "sha256": "24003f2f11ac8a2cbf70514db2d8f1c02fb451aa6b3c0bffc9da09f31cd7caa5"
+        }
+      },
+      "repo": "OpenMOSS-Team/MOSS-TTS-Nano-100M",
+      "revision": "06763950eac213fec40672af7aed85b025716a59"
+    }
+  },
+  "qwen3-asr-0.6b": {
+    "universal": {
+      "files": {
+        "qwen3_asr_encoder_backend.fp16.onnx": {
+          "bytes": 350933121,
+          "sha256": "6bee792118366d9ce568befc1c6bb0e5439648be173e68259166dac700e856d9"
+        },
+        "qwen3_asr_encoder_frontend.fp16.onnx": {
+          "bytes": 22094593,
+          "sha256": "1af3fe7e8d69975fa2beaf5cdc7b14d591720c49e7e0424abe6491a0be0aa95d"
+        },
+        "qwen3_asr_llm.f16.gguf": {
+          "bytes": 1509342784,
+          "sha256": "0531a17686be99f97bb37f8f05e1c0b425c39bf0b300aa9481a42210a4212c9d"
+        }
+      },
+      "model": "qwen3-asr-0.6b",
+      "path": "ckpt/qwen_asr",
+      "repo": "ChengHee/NearMate",
+      "revision": "4f9433aea2530e76553134d257775be4d01bc7b9"
+    },
+    "upstream": {
+      "files": {
+        "config.json": {
+          "bytes": 6193,
+          "sha256": "76d3ae4601ce939830b2517f4a6cadb86cc51316c3900af6b020b051c21a478c"
+        },
+        "model.safetensors": {
+          "bytes": 1876091704,
+          "sha256": "79d6cbd4c98c7bbffe9db2edac07f56cd6637d0d5944b27f6c2b8353840323ea"
+        }
+      },
+      "repo": "Qwen/Qwen3-ASR-0.6B",
+      "revision": "5eb144179a02acc5e5ba31e748d22b0cf3e303b0"
+    }
+  },
+  "qwen3-tts-clone-0.6b-gguf": {
+    "universal": {
+      "repo": "ChengHee/qwen3-tts-clone-0.6b-gguf",
+      "revision": "480ac9be441e050e96e969ad1dc2e79ab772763d",
+      "sha256": "9f9108b8f6ebf623038b84ef71ad953dd6ff4a177aa4cf7b41730ca931f1e881"
+    },
+    "upstream": {
+      "files": {
+        "config.json": {
+          "bytes": 4494,
+          "sha256": "2e714c787c8edb98b05432685cddb634add2de4d4e645f653d68251ef72ba011"
+        },
+        "model.safetensors": {
+          "bytes": 1829344272,
+          "sha256": "180b3b10eb1c9f1b4db7806d5475bae3071c0243c299d49926bab1da3b6946f6"
+        },
+        "speech_tokenizer/model.safetensors": {
+          "bytes": 682293092,
+          "sha256": "836b7b357f5ea43e889936a3709af68dfe3751881acefe4ecf0dbd30ba571258"
+        }
+      },
+      "repo": "Qwen/Qwen3-TTS-12Hz-0.6B-Base",
+      "revision": "5d83992436eae1d760afd27aff78a71d676296fc"
+    }
+  },
+  "qwen3-tts-clone-1.7b-gguf": {
+    "universal": {
+      "repo": "ChengHee/qwen3-tts-clone-1.7b-gguf",
+      "revision": "9d592f9749c4421b7c88dbe96f088b9e6a01b526",
+      "sha256": "14cb9cc59e4bb9267cae25560c6adb1612e64a44d5497f11605fc69410b53c0f"
+    },
+    "upstream": {
+      "files": {
+        "config.json": {
+          "bytes": 4494,
+          "sha256": "b4f01752d15a488abde3e1ab44723ae4f4b9e68a4037257b098b3737893cc1f9"
+        },
+        "model.safetensors": {
+          "bytes": 3857413744,
+          "sha256": "38fc7fc51c5e776e840414b6fd443962e9411b9654888fd7913e4da643cb857c"
+        },
+        "speech_tokenizer/model.safetensors": {
+          "bytes": 682293092,
+          "sha256": "836b7b357f5ea43e889936a3709af68dfe3751881acefe4ecf0dbd30ba571258"
+        }
+      },
+      "repo": "Qwen/Qwen3-TTS-12Hz-1.7B-Base",
+      "revision": "fd4b254389122332181a7c3db7f27e918eec64e3"
+    }
+  },
+  "s2-pro-4b-gguf": {
+    "universal": {
+      "repo": "ChengHee/s2-pro-4b-gguf",
+      "revision": "29070cea14f91dcc384262b3277ac6b127fd24a0",
+      "sha256": "80f9cc6a8847364114c057718399fb591af4fc49aeb70f41110b250cd8995266"
+    },
+    "upstream": {
+      "files": {
+        "codec.pth": {
+          "bytes": 1871099728,
+          "sha256": "74fc41c5a7151c6f350af8bd7e5d6e3accfcc7f3dfbfac23afd35af07052bb2f"
+        },
+        "config.json": {
+          "bytes": 1863,
+          "sha256": "261b519a2a9576710fc8533a77297fae007f0e7b3aa28a217f8352b7f32fe993"
+        },
+        "model-00001-of-00002.safetensors": {
+          "bytes": 4986872984,
+          "sha256": "c4218e8ac93be83b35eee30b4f94cb2e9b5ecff40f3e21611438d2f4f8804aad"
+        },
+        "model-00002-of-00002.safetensors": {
+          "bytes": 4136876104,
+          "sha256": "76738d23465deaac431433232c0762908cc99a6eddc3d49f67307d92680827be"
+        },
+        "model.safetensors.index.json": {
+          "bytes": 32686,
+          "sha256": "c8cb9974d3d17663a95dba1d6c3ea531fc42d377c0dff946f3a01a0ec48d45a3"
+        }
+      },
+      "repo": "fishaudio/s2-pro",
+      "revision": "1de9996b6be38b745688de084d87a5633f714e4e"
+    }
+  },
+  "voxcpm2-gguf": {
+    "universal": {
+      "repo": "ChengHee/voxcpm2-gguf",
+      "revision": "ee52244ab8e7822962e3cb8d2eb63962662b0e63",
+      "sha256": "96e04964d3c57224a339bbf49a5fb344e842673e494d59aaaaa91f748a450dae"
+    },
+    "upstream": {
+      "files": {
+        "audiovae.pth": {
+          "bytes": 376951122,
+          "sha256": "94b5d51e107e0507d4acc976cfdadb64edd6fd06d1f751dadbf2fd1594274bf1"
+        },
+        "config.json": {
+          "bytes": 4336,
+          "sha256": "405f0dcd92f7feba6011ed4eac5c8d4f74cba9712f07fd5cfa3063bbdd95402c"
+        },
+        "model.safetensors": {
+          "bytes": 4580080592,
+          "sha256": "f7f964cfa9da23653baec6e6f7750719977ad944ed9f95fe52fe3a620506891d"
+        }
+      },
+      "repo": "openbmb/VoxCPM2",
+      "revision": "7936080b41163874f38610f46f438e2c0757f9fd"
+    }
+  }
+}

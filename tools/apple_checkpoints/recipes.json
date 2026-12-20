@@ -1,0 +1,44 @@
+{
+  "breeze-tts-2-gguf": {
+    "calibration": {
+      "moments.npz": "7317a438f54ceecaff76da36181a4218907fb5c501b20975298b5d30031a0256",
+      "plan.json": "fc619f1d0054a7d37658510f0be45fefe75620e7fba430825a397ee65338641a"
+    },
+    "expected_manifest_sha256": "b790fc649a4cce4099e310064b66aa2adfce89606dba3999e197352108a1eb47",
+    "license": {
+      "LICENSE": "f158b88cd51473925e1ce8c39f4c7c9e419304ad71371896c4ff18fa1351dca2"
+    },
+    "mode": "q8"
+  },
+  "moss-tts-nano-onnx": {
+    "expected_manifest_sha256": "9f776f13c141e9c3b07bc5b7c3ebf60f76c5034eff8ac4680126f86af8eefd20",
+    "mode": "bf16"
+  },
+  "qwen3-asr-0.6b": {
+    "expected_manifest_sha256": "28aca02fd0f528ee2c4faf50f28915eea87d13af92c7d6a47298cbbd29484b0d",
+    "mode": "bf16"
+  },
+  "qwen3-tts-clone-0.6b-gguf": {
+    "expected_manifest_sha256": "5976ef4b13f4edf3ff28cd0e6f9f08c2d9900f0a9dd9ea686129cc935dd93154",
+    "mode": "fp16-stream"
+  },
+  "qwen3-tts-clone-1.7b-gguf": {
+    "expected_manifest_sha256": "7ecf039ffd8e367fca0ed7b8430d7f61a9979332ae1cbded03537ed6231098b1",
+    "mode": "fp16-stream"
+  },
+  "s2-pro-4b-gguf": {
+    "calibration": {
+      "moments.npz": "2aa3f1a5f3d1a3623efef9b860d6991e16d1ff4aca974871ac84914e5e60b038",
+      "plan.json": "793b53625d3fc608c05ac9d8cfcdec3d8c03449b0049ba4e4a90e6f9ea707588"
+    },
+    "expected_manifest_sha256": "9b55e375cc25d8f8d9f71e07f01d0025ed6bc5521ee3008c885d77718f13be4c",
+    "license": {
+      "LICENSE.md": "aa7d9206e9d710590987a3636934f643529c00cd490323594e6206aaa0c32d80"
+    },
+    "mode": "q8"
+  },
+  "voxcpm2-gguf": {
+    "expected_manifest_sha256": "39cc3ac44a77dffc3d9ac7abcb991e5493da562e600bb78ca16c0f3ab5407441",
+    "mode": "bf16"
+  }
+}

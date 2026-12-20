@@ -9,6 +9,7 @@ import numpy as np
 
 from .precise import product
 from .voxcpm_linear import linear, pack, supports_packed_weights
+from .checkpoint import is_checkpoint, load_component
 from .weights import read_weights
 
 _ENCODER = "35007598b6a8ac728c91af7bd899242e2166e6f7b8ff1df68cc045f671bc05ea"
@@ -21,6 +22,19 @@ class _LocalTransformer:
     """LocEnc 和 LocDiT 共用的 12 层分组查询注意力，参数各自独立。"""
 
     def __init__(self, path: Path, *, encoder: bool):
+        if is_checkpoint(path):
+            names = {"weights", "in_proj", "layers", "norm", "cos", "sin"}
+            if not encoder:
+                names.update(("cond_proj", "out_proj"))
+            state = load_component(path, "vox_locenc" if encoder else "vox_locdit", names)
+            if len(state["layers"]) != 12:
+                raise ValueError("VoxCPM2 局部网络层数不匹配")
+            # 预排布矩阵需要 bfloat SIMD，不能当作普通行主序权重加载。
+            if any(layer[1].dtype == mx.bfloat16 for layer in state["layers"]) and not supports_packed_weights():
+                raise ValueError("此设备不支持已打包的 VoxCPM2 投影，请改用通用检查点。")
+            for name in names:
+                setattr(self, name, state[name])
+            return
         prefix = "locenc.encoder" if encoder else "estimator.decoder"
         rope = "/" + prefix.replace(".", "/") + "/rope_emb/Constant"
         cos, sin = rope + "_output_0", rope + "_1_output_0"

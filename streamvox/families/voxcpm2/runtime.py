@@ -12,7 +12,7 @@ from typing import Any, Iterator, Sequence
 import numpy as np
 import yaml
 
-from ...assets.model_bundle import validate_local_bundle
+from ...assets.model_bundle import apple_components, validate_local_bundle
 from ...assets.voice_bundle import MountedAdapter, VoiceProfile
 from ...backends.cuda import CudaStream
 from ...backends.device import (
@@ -393,6 +393,11 @@ class VoxCPM2GGUFRuntime:
         self.ckpt_root = self.bundle_root / "ckpt"
         self.assets: VoxCPM2AssetManifest = load_voxcpm2_asset_manifest(
             self.ckpt_root,
+            native=apple_components(
+                bundle_result, self.ckpt_root, "vox_encoder", "vox_decoder", "vox_locenc", "vox_locdit",
+                enabled=self.precision is PrecisionPolicy.APPLE_MIXED,
+            ),
+            declared_files=tuple(bundle_result.asset_paths),
             bundle_variants=bundle_result.variants,
         )
 

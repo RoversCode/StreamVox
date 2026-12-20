@@ -69,6 +69,7 @@ def download_model(
     cache_dir: str | Path | None = None,
     revision: str | None = None,
     expected_manifest_sha256: str | None = None,
+    variant: str = "auto",
 ) -> DownloadResult:
     """下载 StreamVox 模型 bundle，全量校验后原子发布至目标目录。
 
@@ -81,6 +82,7 @@ def download_model(
         cache_dir: 可选持久下载缓存目录，省略时为 `<target>/.streamvox-download-cache`。
         revision: 固定版本下载使用的完整 40 位 Git 提交哈希。
         expected_manifest_sha256: 固定版本下载使用的预期远端清单 64 位 SHA256。
+        variant: auto 按设备选择，apple 固定 Mac 检查点，universal 恢复通用包。
 
     Returns:
         返回 `DownloadResult`，包含发布后的目录与运行资产路径列表。
@@ -91,23 +93,58 @@ def download_model(
     """
     if source != "modelscope":
         raise ValueError(f"unsupported download source: {source}")
-    repo_id = DEFAULT_MODELSCOPE_REPOS.get(model)
-    if repo_id is None:
-        raise ValueError(f"no default modelscope repo configured for model: {model}")
     if (revision is None) != (expected_manifest_sha256 is None):
         raise ValueError("固定版本下载必须同时提供 revision 和 expected_manifest_sha256")
 
+    from .apple import choose
+    pin = choose(model, variant, revision, expected_manifest_sha256)
+    repo_id = DEFAULT_MODELSCOPE_REPOS.get(model)
+    if pin:
+        repo_id = pin["repository"]
+        revision = pin["revision"]
+        expected_manifest_sha256 = pin["manifest_sha256"]
+    if repo_id is None:
+        raise ValueError(f"no default modelscope repo configured for model: {model}")
     target_root = Path(target).expanduser().resolve()
     target_root.mkdir(parents=True, exist_ok=True)
-    target_dir = target_root / model
+    from contextlib import nullcontext
+    from .apple_install import installation
 
+    target_dir = target_root / model
+    if pin and target_dir.is_symlink():
+        raise ValueError("不支持将 Apple 模型安装到符号链接")
+    _check_cancelled(cancel_event)
     download_cache_root = (
         Path(cache_dir).expanduser().resolve()
         if cache_dir is not None
         else target_root / ".streamvox-download-cache"
     )
     download_cache_dir = download_cache_root / modelscope_safe_name(model)
+    if pin and (download_cache_root.is_symlink() or download_cache_dir.is_symlink()):
+        raise ValueError("模型缓存目录不能是符号链接")
     download_cache_dir.mkdir(parents=True, exist_ok=True)
+
+    lock = installation(download_cache_dir, lambda: _check_cancelled(cancel_event)) if pin else nullcontext()
+    with lock:
+        return _install(
+            model=model, target_dir=target_dir, pin=pin, download_cache_dir=download_cache_dir, repo_id=repo_id,
+            progress_callback=progress_callback, cancel_event=cancel_event, revision=revision,
+            expected_manifest_sha256=expected_manifest_sha256,
+        )
+
+
+def _install(*, model, target_dir, pin, download_cache_dir, repo_id, progress_callback,
+             cancel_event, revision, expected_manifest_sha256):
+    target_root = target_dir.parent
+    _check_cancelled(cancel_event)
+    if pin and _installed(target_dir, pin):
+        _emit_progress(progress_callback, DownloadProgress(
+            model=model, phase="complete", completed_bytes=pin["size_bytes"], total_bytes=pin["size_bytes"],
+        ))
+        recorded = load_local_manifest(target_dir)
+        return DownloadResult(model=model, target_dir=target_dir, downloaded_files=[
+            target_dir / item["path"] for item in recorded["assets"] if is_runtime_manifest_asset(item)
+        ])
 
     _check_cancelled(cancel_event)
     _emit_progress(
@@ -140,6 +177,7 @@ def download_model(
             cache_dir=download_cache_dir,
             report=_report,
             check_cancelled=lambda: _check_cancelled(cancel_event),
+            **({"previous_dir": target_dir, "pinned_files": pin["files"]} if pin else {}),
         )
     else:
         snapshot_download = _resolve_modelscope_snapshot_download()
@@ -151,6 +189,8 @@ def download_model(
     try:
         _copy_downloaded_repo(
             downloaded_root=downloaded_root,
+            link_files=bool(pin),
+            pinned_files=pin["files"] if pin else None,
             target_dir=publish_dir,
             model=model,
             progress_callback=progress_callback,
@@ -197,7 +237,14 @@ def download_model(
             progress_callback,
             DownloadProgress(model=model, phase="publish", completed_bytes=1, total_bytes=1),
         )
+        if pin and not _installed(publish_dir, pin, recheck=False):
+            raise ValueError("Mac 模型包含缺失或未匹配的固定文件")
         _atomic_publish(source_dir=publish_dir, target_dir=target_dir)
+        if pin:
+            # 只有发布完成后才回收可续传的专用快照。其它版本的缓存不受影响。
+            expected = download_cache_dir / revision / expected_manifest_sha256
+            if downloaded_root == expected and not expected.is_symlink():
+                shutil.rmtree(expected, ignore_errors=True)
         _emit_progress(
             progress_callback,
             DownloadProgress(model=model, phase="complete", completed_bytes=1, total_bytes=1),
@@ -207,6 +254,23 @@ def download_model(
     finally:
         if publish_dir.exists():
             shutil.rmtree(publish_dir, ignore_errors=True)
+
+
+def _installed(directory: Path, pin: dict, *, recheck: bool = True) -> bool:
+    """对固定版本核对文件和清单。已完成发布前全量校验时不再次遍历数 GB 权重。"""
+    manifest = directory / "manifest.json"
+    if (not manifest.is_file() or directory.is_symlink() or manifest.is_symlink()
+            or sha256_file(manifest) != pin["manifest_sha256"]):
+        return False
+    for item in pin["files"]:
+        path = directory / normalize_safe_relative_path(item["path"])
+        if (not path.is_file() or path.is_symlink() or not path.resolve().is_relative_to(directory.resolve())
+                or path.stat().st_size != item["size_bytes"]):
+            return False
+        from .verified_files import checked_sha256
+        if checked_sha256(path, use_cached=not recheck) != item["sha256"]:
+            return False
+    return True
 
 
 def load_manifest(model_dir: str | Path, model: str, source: str) -> dict[str, Any]:
@@ -281,6 +345,8 @@ def _resolve_modelscope_snapshot_download() -> Any:
 def _copy_downloaded_repo(
     *,
     downloaded_root: Path,
+    link_files: bool = False,
+    pinned_files: list[dict] | None = None,
     target_dir: Path,
     model: str,
     progress_callback: ProgressCallback | None,
@@ -288,7 +354,11 @@ def _copy_downloaded_repo(
 ) -> None:
     """将已下载快照完整复制到隐藏暂存目录并上报复制进度。"""
     target_dir.mkdir(parents=True, exist_ok=True)
-    source_files = [path for path in sorted(downloaded_root.rglob("*")) if path.is_file()]
+    if pinned_files is not None:
+        paths = [normalize_safe_relative_path(row["path"]) for row in pinned_files] + ["manifest.json"]
+        source_files = [downloaded_root / path for path in sorted(paths)]
+    else:
+        source_files = [path for path in sorted(downloaded_root.rglob("*")) if path.is_file()]
     total_bytes = sum(path.stat().st_size for path in source_files)
     completed_bytes = 0
     for index, source_path in enumerate(source_files, start=1):
@@ -296,7 +366,15 @@ def _copy_downloaded_repo(
         relative_path = source_path.relative_to(downloaded_root)
         destination = target_dir / relative_path
         destination.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(source_path, destination)
+        if link_files:
+            if source_path.is_symlink() or not source_path.resolve().is_relative_to(downloaded_root.resolve()):
+                raise ValueError("下载缓存包含越界链接")
+            try:
+                os.link(source_path, destination)
+            except OSError:
+                shutil.copy2(source_path, destination)
+        else:
+            shutil.copy2(source_path, destination)
         completed_bytes += source_path.stat().st_size
         _emit_progress(
             progress_callback,
@@ -402,6 +480,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--source", default="modelscope")
     parser.add_argument("--target", default="./ckpts")
     parser.add_argument("--revision")
+    parser.add_argument("--variant", choices=("auto", "apple", "universal"), default="auto")
     parser.add_argument("--expected-manifest-sha256")
     return parser
 
@@ -414,6 +493,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         source=args.source,
         target=args.target,
         revision=args.revision,
+        variant=args.variant,
         expected_manifest_sha256=args.expected_manifest_sha256,
     )
     print(f"downloaded {len(result.downloaded_files)} files into {result.target_dir}")

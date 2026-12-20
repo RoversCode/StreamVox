@@ -209,15 +209,15 @@ def test_qwen_and_ernie_rotary_layout_and_s2_candidate_set():
         assert model.head_rows == 4097
         assert model.head_dim == 128
         assert model.traditional is False
-        assert all(group_sizes(layer) == (64, 64, 64, 128) for layer in model.layers)
-        assert mx.get_active_memory() < 2850 * 1024**2
+        assert all(group_sizes(layer) == (32, 32, 32, 32) for layer in model.layers)
+        assert mx.get_active_memory() < 4400 * 1024**2
     finally:
         model.close()
     model = VoiceTransformer(S2 / "fast_hf_q8_0.gguf")
     try:
         assert model.head_rows == 4096
         assert model.traditional is True
-        assert all(group_sizes(layer) == (64, 64, 128, 128) for layer in model.layers)
+        assert all(group_sizes(layer) == (32, 32, 32, 32) for layer in model.layers)
     finally:
         model.close()
 

@@ -233,7 +233,9 @@ def discover_moss_gguf_assets(
     return None
 
 
-def compute_moss_compat_fingerprint(bundle: MossOnnxBundle, gguf_assets: MossGgufAssets | None = None) -> str:
+def compute_moss_compat_fingerprint(
+    bundle: MossOnnxBundle, gguf_assets: MossGgufAssets | None = None, *, native: bool = False
+) -> str:
     """生成 MOSS 底座架构兼容性指纹，用于校验 L2 LoRA 音色包是否匹配当前底模。
 
     Args:
@@ -246,7 +248,7 @@ def compute_moss_compat_fingerprint(bundle: MossOnnxBundle, gguf_assets: MossGgu
     model_cfg = bundle.tts_meta.get("model_config", {})
     payload = {
         "family": "moss-tts-nano",
-        "backend_arch": "starcoder2" if gguf_assets is not None else "moss_onnx",
+        "backend_arch": "moss_mlx" if native else "starcoder2" if gguf_assets is not None else "moss_onnx",
         "hidden_size": int(model_cfg.get("hidden_size", 768)),
         "global_layers": int(model_cfg.get("global_layers", 12)),
         "global_heads": int(model_cfg.get("global_heads", 12)),

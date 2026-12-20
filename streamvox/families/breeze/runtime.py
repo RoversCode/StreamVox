@@ -15,7 +15,8 @@ from typing import Iterator, Literal, Mapping, Sequence
 import numpy as np
 from tokenizers import Tokenizer
 
-from ...assets.model_bundle import BundleValidationResult, ModelBundleError, validate_local_bundle
+from ...assets.bfloat import open_table
+from ...assets.model_bundle import BundleValidationResult, ModelBundleError, apple_components, validate_local_bundle
 from ...assets.safetensors_io import load_safetensors
 from ...assets.voice_bundle import VoiceProfile
 from ...backends.core_native import (
@@ -330,6 +331,10 @@ class BreezeRuntime:
             fast_verify=fast_verify,
         )
         self.ckpt = Path(model_dir).expanduser().resolve() / "ckpt"
+        self._native = apple_components(
+            bundle, self.ckpt, "breeze_text", "breeze_backbone", "breeze_depth", "breeze_decoder",
+            enabled=self.precision is PrecisionPolicy.APPLE_MIXED,
+        )
         self._validate_required_assets(bundle)
 
         self.config = json.loads((self.ckpt / "config.json").read_text(encoding="utf-8"))
@@ -420,6 +425,12 @@ class BreezeRuntime:
     def _validate_required_assets(self, bundle: BundleValidationResult) -> None:
         """核对核心运行资产均已纳入已校验清单，并允许单/双路径文本与拆头变体。"""
         declared = {path.resolve() for path in bundle.asset_paths}
+        if getattr(self, "_native", None):
+            required = {"config.json", "tokenizer.json", "codec_metadata.json", "audio_encoder.onnx",
+                        "breeze_lookup.npy", "breeze_audio.npy", "breeze_conditioner.npy"}
+            if any(self.ckpt / name not in declared for name in required):
+                raise ModelBundleError("Breeze 原生模型缺少必要的查表、投影或编码文件")
+            return
         missing = [name for name in sorted(_REQUIRED_CORE_ASSETS) if (self.ckpt / name).resolve() not in declared]
         has_depth = (self.ckpt / "depth.gguf").resolve() in declared or (
             self.ckpt / "depth_split_heads.gguf"
@@ -478,6 +489,10 @@ class BreezeRuntime:
     ) -> Literal["cpu", "cuda"]:
         """结合快速文本资产可用性与显式偏好解析文本主干后端。"""
         declared = {path.resolve() for path in bundle.asset_paths}
+        if getattr(self, "_native", None):
+            if requested != "auto":
+                raise ValueError("Breeze 原生包只支持自动选择 MLX 文本编码器")
+            return "mlx"
         self._has_full_cpu_text_asset = (self.ckpt / "text_encoder.onnx").resolve() in declared
         fast_available = all(
             (self.ckpt / name).resolve() in declared for name in ("text_encoder_trunk.onnx", "text_encoder_lookup.json")
@@ -636,17 +651,28 @@ class BreezeRuntime:
         from ...backends.apple.breeze_text import BreezeTextEncoder
         from ...backends.apple.inference_thread import InferenceThread
 
-        if not self._has_full_cpu_text_asset or self._split_head_paths:
+        if not self._native and (not self._has_full_cpu_text_asset or self._split_head_paths):
             raise ValueError("apple_mixed 需要完整的 Breeze 原始 GGUF 和 text_encoder.onnx，拆分包请用 lossless")
         self._apple_worker = worker = InferenceThread("breeze")
-        self.default_chunk_options = {"first_chunk_frames": 2, "chunk_frames": 1}
+        self.default_chunk_options = {"first_chunk_frames": 1, "chunk_frames": 1}
         self._tokenizer = Tokenizer.from_file(str(self.ckpt / "tokenizer.json"))
-        self._init_lightweight_ops()
+        if self._native:
+            self._audio_embed_table = open_table(
+                self.ckpt / "breeze_audio.npy", shape=(self.num_codebooks * self.vocab_size, self.hidden_size)
+            )
+        else:
+            self._init_lightweight_ops()
         self.text_encoder_backend = "mlx"
-        self._text_encoder = worker.call(BreezeTextEncoder, self.ckpt / "text_encoder.onnx", worker)
-        self._backbone_stage = worker.call(BreezeBackbone, self.ckpt / "backbone.gguf", self.n_ctx, worker)
-        self._depth_stage = worker.call(BreezeDepth, self.ckpt / "depth.gguf")
-        self._vocoder = BreezeStreamingVocoder(self.ckpt / "decoder_step.onnx", backend="mlx")
+        self._text_encoder = worker.call(
+            BreezeTextEncoder, self._native.get("breeze_text", self.ckpt / "text_encoder.onnx"), worker
+        )
+        self._backbone_stage = worker.call(
+            BreezeBackbone, self._native.get("breeze_backbone", self.ckpt / "backbone.gguf"), self.n_ctx, worker
+        )
+        self._depth_stage = worker.call(BreezeDepth, self._native.get("breeze_depth", self.ckpt / "depth.gguf"))
+        self._vocoder = BreezeStreamingVocoder(
+            self._native.get("breeze_decoder", self.ckpt / "decoder_step.onnx"), backend="mlx"
+        )
         self._pipeline = UnifiedStreamingPipeline(
             self._vocoder, max_inflight_chunks=1, thread_name_prefix="breeze-vocoder",
             frame_executor=worker.executor,
@@ -1392,7 +1418,7 @@ class BreezeRuntime:
         """在单帧内补齐其余 15 个声学码本，自动走原生整帧循环、拆头嵌入路径或联合词表切片路径。"""
         assert self._depth_stage is not None
         batch_size = len(seq_ids)
-        condition = self._project_depth_condition(backbone_hidden)
+        condition = backbone_hidden if getattr(self, "_native", None) else self._project_depth_condition(backbone_hidden)
         if self._apple_worker is not None:
             return self._apple_worker.call(
                 self._depth_stage.frame, condition, first_code, sampler, depth_params,

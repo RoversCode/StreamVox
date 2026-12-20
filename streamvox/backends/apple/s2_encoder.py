@@ -7,6 +7,7 @@ from pathlib import Path
 import mlx.core as mx
 import numpy as np
 
+from .checkpoint import is_checkpoint, load_component
 from .precise import product
 from .weights import MatrixSlice, read_weights
 
@@ -22,6 +23,13 @@ class S2Encoder:
     def __init__(self, path: Path):
         if not mx.metal.is_available():
             raise RuntimeError("Metal 不可用")
+        self.native = is_checkpoint(path)
+        if self.native:
+            state=load_component(path,"s2_encoder",{"rotary","mats","w"})
+            self.rotary,self.mats,self.w=state["rotary"],state["mats"],state["w"]
+            if len(self.mats)!=64 or self.rotary.shape!=(672,32,2):
+                raise ValueError("S2-Pro 参考编码器布局错误")
+            return
         w, names = read_weights(Path(path), _SHA, constants=frozenset([_POS]), defer_projections=True)
         # 导出模型的上限是 168 帧，前半段的音频特征长度最多为它的四倍。
         self.rotary = mx.array(np.asarray(w.pop(_POS)[:672]))
@@ -37,6 +45,10 @@ class S2Encoder:
             if v.size >= 1_000_000:
                 mx.eval(self.w[k])
         mx.eval(self.w, self.rotary)
+
+    def _matrix(self,i):
+        m=self.mats[i]
+        return m if self.native else m.load()
 
     def _transform(self, x, name, offset, layers, window):
         n = x.shape[1]
@@ -57,7 +69,7 @@ class S2Encoder:
         for i in range(layers):
             layer = name + f".layers.{i}."
             y = norm(x, layer + "attention_norm.weight")
-            qkv, proj, gate, up, down = (m.load() for m in self.mats[offset + i * 5 : offset + i * 5 + 5])
+            qkv, proj, gate, up, down = (self._matrix(offset+i*5+j) for j in range(5))
             q, k, v = mx.split(product(y, qkv), 3, axis=-1)
             q = rotate(q)
             k = rotate(k)
@@ -114,9 +126,9 @@ class S2Encoder:
             p = layer + "1."
             h = conv(x, p + "dwconv.conv", groups=1024)
             h = mx.fast.layer_norm(h, w[p + "norm.weight"], w[p + "norm.bias"], 1e-6)
-            h = product(h, self.mats[20 + i * 2].load()) + w[p + "pwconv1.bias"]
+            h = product(h, self._matrix(20 + i * 2)) + w[p + "pwconv1.bias"]
             h = h * (1 + mx.erf(h / 1.4142135381698608)) * 0.5
-            h = product(h, self.mats[21 + i * 2].load()) + w[p + "pwconv2.bias"]
+            h = product(h, self._matrix(21 + i * 2)) + w[p + "pwconv2.bias"]
             x = x + h * w[p + "gamma"]
         return self._transform(x, _Q + "pre_module", 24, 8, 128)
 
@@ -134,7 +146,7 @@ class S2Encoder:
             )
             # 固定图的 weight_norm 已被折叠为 Conv 初始化器。
             layer = 7155 + 10 * i
-            y = product(x, w[f"onnx::Conv_{layer}"][:, 0, :].T) + w[prefix + "in_proj.bias"]
+            y = product(x, w[prefix+"in_proj.weight" if self.native else f"onnx::Conv_{layer}"][:, 0, :].T) + w[prefix + "in_proj.bias"]
             book = w[prefix + "codebook.weight"]
             a, b = normalize(y), normalize(book)
             d = mx.sum(a * a, axis=-1, keepdims=True) - 2 * (product(a, b.T)) + mx.sum(b * b, axis=-1)
@@ -144,20 +156,22 @@ class S2Encoder:
             codes.append(code)
             if i != 9:
                 chosen = y + (book[code] - y)
-                x = x - (product(chosen, w[f"onnx::Conv_{layer + 7}"][:, 0, :].T) + w[prefix + "out_proj.bias"])
+                x = x - (product(chosen, w[prefix+"out_proj.weight" if self.native else f"onnx::Conv_{layer + 7}"][:, 0, :].T) + w[prefix + "out_proj.bias"])
         result = mx.stack(codes, axis=1)
         certainty = mx.stack(minima)
         mx.eval(result, certainty)
         # 浮点规约次序会影响两个近乎等距的码字。遇到这类边界交给原图选码。
         margins = np.asarray(certainty)
-        if not np.isfinite(margins).all() or margins.min() < 1e-5:
+        if not np.isfinite(margins).all():
+            raise ValueError("S2-Pro 编码距离出现非有限值")
+        if not self.native and margins.min() < 1e-5:
             return None
         return np.asarray(result).astype(np.int64)
 
     def encode(self, audio: np.ndarray) -> np.ndarray | None:
         # 官方图将音频补至 344064 采样点再按实际长度截断。因果网络只用到有效帧的左侧。
         if not audio.size:
-            return None
+            raise ValueError("参考音频为空")
         a = np.asarray(audio, dtype=np.float32).reshape(-1)[:344064]
         a = np.pad(a, (0, -a.size % 2048))
         x = self._features(mx.array(a).reshape(1, -1, 1))

@@ -7,6 +7,7 @@ from pathlib import Path
 import mlx.core as mx
 import numpy as np
 
+from .checkpoint import is_checkpoint, load_component
 from .weights import read_weights
 
 _DIGEST = "00b6701e8214fd1dd6f9f1e13469b2ec766e47d604061098cc6070b36b313787"
@@ -16,9 +17,21 @@ class BreezeCodec:
     """执行固定的 decoder_step.onnx，16 个码本合成为 1920 个 24 kHz 采样点。"""
 
     def __init__(self, path: Path):
+        self.dtype = mx.float16
+        if is_checkpoint(path):
+            state = load_component(path, "breeze_decoder", {"books", "mats", "project", "snakes", "w"})
+            self.books = state["books"]
+            self.mats = state["mats"]
+            self.project = state["project"]
+            self.snakes = state["snakes"]
+            self.w = state["w"]
+        else:
+            self._from_onnx(path)
+        self._step = mx.compile(self._decode)
+
+    def _from_onnx(self, path):
         dtype = mx.float16
         w, mat = read_weights(path, _DIGEST)
-        self.dtype = dtype
         self.mats = [w.pop(n).astype(dtype) for n in mat]
         if len(mat) != 62:
             raise ValueError("Breeze 解码器矩阵数量不符")
@@ -52,7 +65,6 @@ class BreezeCodec:
                     v = v.reshape(v.shape[0], -1)
             self.w[name] = mx.contiguous(v.astype(dtype))
         mx.eval(self.books, self.mats, self.snakes, self.w, self.project)
-        self._step = mx.compile(self._decode)
 
     def close(self):
         self._step = None

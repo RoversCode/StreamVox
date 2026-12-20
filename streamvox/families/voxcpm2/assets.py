@@ -10,6 +10,8 @@ from typing import Mapping
 
 import numpy as np
 
+from ...assets.bfloat import BFloatTable, open_table
+
 from ...stages.gpu_ops import GpuLinearOps
 
 
@@ -60,7 +62,9 @@ class MMapEmbeddingTable:
 
     def __init__(self, metadata: EmbeddingResourceMetadata) -> None:
         self.metadata = metadata
-        self.weight: np.ndarray | None = np.load(metadata.weight_path, mmap_mode="r")
+        self.weight: np.ndarray | BFloatTable | None = open_table(Path(metadata.weight_path))
+        if isinstance(self.weight, BFloatTable) != (metadata.dtype == "bfloat16"):
+            raise ValueError("VoxCPM2 嵌入表与存储标记不符")
         expected_shape = (int(metadata.vocab_size), int(metadata.hidden_size))
         if self.weight.shape != expected_shape:
             actual_shape = self.weight.shape
@@ -237,9 +241,23 @@ def _validate_manifest_files(manifest: VoxCPM2AssetManifest) -> None:
         raise FileNotFoundError(f"missing voxcpm2-gguf assets: {missing}")
 
 
+def language_model_files(root: Path, declared) -> tuple[Path, Path]:
+    """允许开发者用完整 BF16 对照。只有清单中声明了两份文件时才切换。"""
+    files = set(declared)
+    standard = root / "base_lm_q8_0.gguf", root / "residual_lm_q8_0.gguf"
+    reference = root / "base_lm.bf16.gguf", root / "residual_lm.bf16.gguf"
+    if not files.intersection(reference):
+        return standard
+    if files.intersection(standard) or not files.issuperset(reference):
+        raise ValueError("VoxCPM2 需要同精度的两份语言模型")
+    return reference
+
+
 def load_voxcpm2_asset_manifest(
     ckpt_root: str | Path,
     *,
+    native: Mapping[str, Path] | None = None,
+    declared_files: tuple[Path, ...] = (),
     bundle_variants: Mapping[str, Path] | None = None,
 ) -> VoxCPM2AssetManifest:
     """从标准 ``ckpt/`` 目录加载并校验 VoxCPM2-GGUF 运行资产清单。
@@ -266,20 +284,22 @@ def load_voxcpm2_asset_manifest(
     embedding_payload = json.loads(embedding_json.read_text(encoding="utf-8"))
     embedding_payload["weight_path"] = str((root / "embedding" / "base_lm_embed_tokens.npy").resolve())
 
-    locenc_path = root / "locenc.onnx"
-    locdit_path = root / "locdit_estimator.onnx"
+    native = native or {}
+    locenc_path = native.get("vox_locenc", root / "locenc.onnx")
+    locdit_path = native.get("vox_locdit", root / "locdit_estimator.onnx")
     vocab = tokenizer_json["model"]["vocab"]
 
+    base_path, residual_path = language_model_files(root, declared_files)
     manifest = VoxCPM2AssetManifest(
         ckpt_root=root,
         tokenizer_path=tokenizer_dir,
         embedding_metadata=EmbeddingResourceMetadata(**embedding_payload),
-        base_lm_gguf_path=root / "base_lm_q8_0.gguf",
-        residual_lm_gguf_path=root / "residual_lm_q8_0.gguf",
+        base_lm_gguf_path=base_path,
+        residual_lm_gguf_path=residual_path,
         locenc_onnx_path=locenc_path,
         locdit_onnx_path=locdit_path,
-        audio_encoder_onnx_path=root / "audio_vae_encoder_fp16.onnx",
-        audio_decoder_stateful_onnx_path=root / "audio_vae_decoder_stateful_fp16.onnx",
+        audio_encoder_onnx_path=native.get("vox_encoder", root / "audio_vae_encoder_fp16.onnx"),
+        audio_decoder_stateful_onnx_path=native.get("vox_decoder", root / "audio_vae_decoder_stateful_fp16.onnx"),
         audio_vae_export_metadata_path=audio_metadata_path,
         patch_size=int(config["patch_size"]),
         latent_dim=int(config["audio_vae_config"]["latent_dim"]),

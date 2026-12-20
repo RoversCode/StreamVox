@@ -9,11 +9,11 @@ VoxCPM2、MOSS-TTS-Nano 和 Breeze TTS 2。第三方组件、派生文件及模�
 
 组件来源、许可证副本与分发要求见 THIRD_PARTY_NOTICES.md 和 third_party/licenses/。
 模型权重通过模型目录单独取得，来源与独立许可见
-https://github.com/RoversCode/StreamVox/blob/v3.0.0/docs/model-licenses.md。
+https://github.com/RoversCode/StreamVox/blob/v3.1.0/docs/model-licenses.md。
 
 Breeze TTS 2 派生实现参考提交 daa6cb2efe5471f09369229f322d20bb956cb3c3。
 模型检查点固定为 BreezeBlue/breeze-tts-2 的 3e28c5151381a722f1d8661b4118c298caa77aa4。
-Qwen3 主干与完整深度解码器保存为 GGUF，保留十六码本及十五组位置输出头。
+通用包的 Qwen3 主干与完整深度解码器保存为 GGUF，保留十六码本及十五组位置输出头。
 其余文本、音频嵌入、条件投影和音频编解码组件使用 ONNX。
 深度嵌入先按 E' = E @ P.T 合并线性投影，默认发布的生成权重再采用 Q8_0 量化。
 Breeze 权重、衍生模型和自托管输出按该检查点的研究与非商业许可使用。
@@ -22,3 +22,14 @@ Copyright 2025 Sesame and The HuggingFace Inc. team. All rights reserved.
 
 音频编解码器参考 Alibaba Cloud / Qwen Team 的 Qwen3-TTS。
 Copyright 2026 The Qwen team, Alibaba Group and the HuggingFace Inc. team. All rights reserved.
+
+Apple Silicon native layout, StreamVox 3.1
+The Apple model repositories distribute weights separately from this SDK.
+The offline conversion uses MLX projections, rearranges the attention and
+feed-forward layouts and exports stateful codecs. See docs/macos.md.
+
+Built with Fish Audio
+This model is licensed under the Fish Audio Research License, Copyright © 39 AI, INC. All Rights Reserved.
+
+Derived from Breeze TTS 2 by BreezeBlue and licensed for research and non-commercial use only.
+Breeze TTS 2 is licensed under the BreezeBlue Research and Non-Commercial License Agreement. Copyright (c) 2026 RESONIA, INC. All Rights Reserved.

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Sequence
 
 import numpy as np
@@ -73,8 +74,13 @@ class Qwen3CodePredictor:
         split_head_assets: PredictorSplitHeadAssets | None = None,
         gpu_ops: GpuLinearOps | None = None,
         native_core: NativeCoreBridge | None = None,
+        fused_predictor: Path | None = None,
     ) -> None:
         self.assets = assets
+        self._apple = None
+        if fused_predictor is not None:
+            from ...backends.apple.qwen_depth import QwenDepth
+            self._apple = QwenDepth(fused_predictor)
         self._num_codebooks = assets.num_codebooks
         bound_core = bind_native_core_for_model(native_core, model)
         self.native_core: NativeCoreBridge | None = bound_core
@@ -106,7 +112,7 @@ class Qwen3CodePredictor:
         # 仅在启用原生整帧循环时构建连续 15 路 Predictor 查表矩阵，未启用时保持零额外内存占用。
         self._native_embed_tables: np.ndarray | None = (
             np.ascontiguousarray(np.stack(assets.emb_tables_1024[1 : self._num_codebooks], axis=0), dtype=np.float32)
-            if bound_core is not None and self._num_codebooks > 1
+            if self._apple is None and bound_core is not None and self._num_codebooks > 1
             else None
         )
 
@@ -193,6 +199,14 @@ class Qwen3CodePredictor:
         if self._num_codebooks <= 1:
             return self._codes_buf.copy(), self._summed_buf
 
+        # MLX 每帧只读回一次完整码本。挂载 LoRA 时由 llama.cpp 在同一 GGUF 上执行。
+        if self._apple is not None and self.adapter_fingerprint == "base":
+            codes = self._apple.frame(self._prefill_buf, sampler, sampling_params)
+            self._codes_buf[1:] = codes
+            for i, token in enumerate(codes, start=1):
+                self._summed_buf += self.assets.get_codec_embedding(i,int(token))
+            return self._codes_buf.copy(),self._summed_buf
+
         # 命中可选 streamvox_core 时走单次整帧原生紧循环；0.6B 原地完成嵌入累加，1.7B 仅回收主干 2048 维累加。
         if self.stage.uses_native_core and self._native_embed_tables is not None:
             can_native_accum = not self.assets.has_projection
@@ -246,6 +260,9 @@ class Qwen3CodePredictor:
 
     def close(self) -> None:
         """幂等释放 Predictor 适配器绑定与底层上下文。"""
+        if self._apple is not None:
+            self._apple.close()
+            self._apple = None
         self.stage.close()
 
 

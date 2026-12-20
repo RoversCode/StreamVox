@@ -7,12 +7,23 @@ from pathlib import Path
 import mlx.core as mx
 import numpy as np
 
+from .checkpoint import is_checkpoint, load_component
 from .weights import read_weights
 
 _DECODER = "5781be7bb9ed6ddef4a6182dd1cfe416d3cdfe10504fdd752790e31bed05bf84"
 _QUANTIZER = "model.quantizer."
 _CACHE = "quantizer_post_transformer_"
 _MODEL = "model.decoder.model."
+
+
+def causal_transpose(x,weight,bias,stride,prior):
+    """Carry the right-hand overlap *before* bias. One addition per output."""
+    b,n,_=x.shape
+    left,right=mx.split(x@weight,2,axis=-1)
+    state=right[:,-1].reshape(b,stride,-1).transpose(0,2,1)
+    carried=prior.transpose(0,2,1).reshape(b,1,-1)
+    samples=left+mx.concatenate([carried,right[:,:-1]],axis=1)
+    return samples.reshape(b,n*stride,-1)+bias,state
 
 
 class S2Codec:
@@ -25,6 +36,17 @@ class S2Codec:
         if not mx.metal.is_available():
             raise RuntimeError("Metal 不可用")
         self.dtype = mx.float16
+        if is_checkpoint(path):
+            state = load_component(path, "s2_decoder", {"books", "mats", "rotary", "w"})
+            self.books = state["books"]
+            self.mats = state["mats"]
+            self.rotary = state["rotary"]
+            self.w = state["w"]
+        else:
+            self._from_onnx(path)
+        self._step = mx.compile(self._decode)
+
+    def _from_onnx(self, path):
         w, mat = read_weights(
             Path(path),
             _DECODER,
@@ -64,7 +86,6 @@ class S2Codec:
             if v.size >= 500000:
                 mx.eval(self.w[k])
         mx.eval(self.books, self.mats, self.w, self.rotary)
-        self._step = mx.compile(self._decode)
 
     def close(self):
         self._step = None
@@ -139,15 +160,11 @@ class S2Codec:
 
         def up(x, name, stride, key=None):
             b, n, _ = x.shape
-            y = x @ w[name + ".weight"]
-            bias = w[name + ".bias"]
-            # 两倍步长的转置卷积需要叠加上一包未输出的尾部，包括其偏置。
+            weight,bias=w[name+".weight"],w[name+".bias"]
             if key is not None:
-                left, right = mx.split(y, 2, axis=-1)
-                prior = feeds[key].transpose(0, 2, 1).reshape(1, 1, -1)
-                out[key] = (right[:, -1].reshape(b, stride, -1) + bias).transpose(0, 2, 1)
-                y = left + mx.concatenate([prior, right[:, :-1]], axis=1)
-            return y.reshape(b, n * stride, -1) + bias
+                y,out[key]=causal_transpose(x,weight,bias,stride,feeds[key])
+                return y
+            return (x@weight).reshape(b,n*stride,-1)+bias
 
         def snake(x, name):
             alpha = w[name + ".alpha"]
@@ -187,6 +204,19 @@ class S2Codec:
         wav = self._vocode(x, history, out)
         return wav.astype(mx.float32), out
 
+    def _overlap_bias(self,i):
+        return self.w[_MODEL+f"{i+1}.block.1.conv.bias"].reshape(1,-1,1)
+
+    def portable(self, state):
+        # The shared ONNX VoiceProfile stores the biased tail. Convert only
+        # when crossing that interface, never between native chunks.
+        snapshot=dict(state)
+        for i in range(4):
+            key=f"decoder_block_{i}_transconv"
+            if isinstance(state[key],mx.array):
+                snapshot[key]=state[key]+self._overlap_bias(i)
+        return snapshot
+
     def run(self, feeds: dict[str, np.ndarray], state=None):
         frames = int(feeds["valid_frames"][0])
         if not 0 < frames <= 21:
@@ -204,6 +234,11 @@ class S2Codec:
             for name, value in state.items()
             if name not in ("indices_chunk", "valid_frames", _CACHE + "position", _CACHE + "cache_len")
         }
+        if position:
+            for i in range(4):
+                key=f"decoder_block_{i}_transconv"
+                if not isinstance(state[key],mx.array):
+                    history[key]=history[key]-self._overlap_bias(i)
         codes = mx.array(feeds["indices_chunk"][:, :, :frames], dtype=mx.int32)
         wav, out = self._step(codes, history, mx.array(position), mx.array(count))
         mx.eval(wav, out)

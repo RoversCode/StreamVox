@@ -7,11 +7,11 @@ from pathlib import Path
 import mlx.core as mx
 import numpy as np
 
+from ...assets.bfloat import BFloatTable
 from ...backends.apple.prefix import PrefixState
 from ...backends.apple.s2_codec import S2Codec
 from ...backends.apple.s2_encoder import S2Encoder
 from ...backends.apple.voice_transformer import S2_COUNT, S2_END_OF_TURN, S2_START, VoiceTransformer
-from .prompt_builder import build_role_prefix_prompt
 from .vocoder import DECODER_TAIL_CODES_KEY, S2ProCodecEncoder
 
 _PAGE = 128
@@ -32,15 +32,7 @@ class AppleSlowStage(PrefixState):
         ):
             raise ValueError("S2 码本与 Metal 加速图不符")
         self.row_indices = np.append(np.arange(S2_START, S2_START + S2_COUNT), S2_END_OF_TURN)
-        # 固定模拟码本，量化过程与用户的音色或参考录音无关。
-        codes = np.random.default_rng(142).integers(0, S2_COUNT, (10, 64))
-        probe = build_role_prefix_prompt(
-            runtime.tokenizer, runtime.num_codebooks, ["你好，今天外面有点冷，记得带上外套。"], [codes]
-        )
-        calibration = runtime.assets.build_sequence_embeddings(
-            probe.values, semantic_begin_id=S2_START, semantic_end_id=S2_START + S2_COUNT - 1
-        )
-        self._model = VoiceTransformer(runtime.paths["slow_gguf"], calibration=calibration[None])
+        self._model = VoiceTransformer(runtime.paths["slow_gguf"])
         self._compiled = mx.compile(self._forward)
         self.invalidate_all()
 
@@ -76,14 +68,14 @@ class AppleSlowStage(PrefixState):
                 self._cache = [mx.pad(v, pads) for v in self._cache]
             offset = mx.array(start)
             valid = mx.arange(self._cache[0].shape[2]) <= offset
-            x = mx.array(emb[None], dtype=mx.float16)
+            x = mx.array(emb[None], dtype=self._model.dtype)
             h, logits, self._cache = self._compiled(x, offset, self._cache, valid)
         else:
             if self._cache is not None and self._cache[0].shape[2] != start:
                 self._cache = [v[:, :, :start] for v in self._cache]
             # 按 256 个位置预填充，长参考音不分配完整的中间激活矩阵。
             for i in range(0, n, 256):
-                x = mx.array(emb[None, i:i + 256], dtype=mx.float16)
+                x = mx.array(emb[None, i:i + 256], dtype=self._model.dtype)
                 h, self._cache = self._model.forward(x, start + i, self._cache)
                 if i + 256 < n:
                     mx.eval(self._cache)
@@ -91,7 +83,7 @@ class AppleSlowStage(PrefixState):
         self._position += n
         mx.eval(h, self._cache, [] if logits is None else logits)
         return (np.asarray(logits) if extract_logits else None,
-                np.asarray(h[:, -1]) if extract_embeddings else None)
+                np.asarray(h[:, -1].astype(mx.float32)) if extract_embeddings else None)
 
     def prefill_embeddings(self, embeddings, *, start_positions, seq_ids, logit_slice=None, **kwargs):
         if len(embeddings) != 1 or tuple(seq_ids) != (0,) or logit_slice is not None:
@@ -130,13 +122,11 @@ def _sample(scores, uniform, temperature, top_p, top_k):
 class AppleFastStage:
     def __init__(self, runtime, worker):
         self.worker = worker
-        rng = np.random.default_rng(142)
-        codes = rng.integers(0, S2_COUNT, (10, 64))
-        hidden = rng.standard_normal((64, 1, runtime.assets.fast_embedding_dim)).astype("f") * 0.25
-        probe = np.concatenate([hidden, runtime.assets.fast_embeddings[codes[:9].T]], axis=1)
-        self._model = VoiceTransformer(Path(runtime.paths["fast_gguf"]), calibration=probe)
+        self._model = VoiceTransformer(Path(runtime.paths["fast_gguf"]))
         self.n_embd = runtime.assets.fast_embedding_dim
-        self._embedding = mx.array(runtime.assets.fast_embeddings).astype(mx.float16)
+        table = runtime.assets.fast_embeddings
+        values = mx.array(table.raw).view(mx.bfloat16) if isinstance(table, BFloatTable) else mx.array(table)
+        self._embedding = values.astype(self._model.dtype)
         mx.eval(self._embedding)
         self._compiled = self._params = None
 
@@ -171,7 +161,7 @@ class AppleFastStage:
             self._compiled = self._compile(*params)
             self._params = params
         first = max(0, min(S2_COUNT - 1, semantic_token - semantic_begin_id))
-        hidden = mx.array(hidden_state).astype(mx.float16)
+        hidden = mx.array(hidden_state).astype(self._model.dtype)
         # 保留同一个会话的随机数序列，避免为每层残差在 CPU 和 GPU 间同步。
         draws = rng.random(num_codebooks - 1).astype("f") if temperature > 0 else np.zeros(9, "f")
         values = self._compiled(hidden[None], mx.array([first], dtype=mx.int32), mx.array(draws))
@@ -242,7 +232,7 @@ class AppleVocoder:
         if self._decoder is None:
             self._decoder = S2Codec(self.path)
         self.reset()
-        for n in (5, 3, 4):
+        for n in (1, 2, 4):
             self.decode_chunk(np.zeros((n, self.meta.num_codebooks), dtype=np.int64), frame_offset=0)
         self.reset()
 
@@ -268,8 +258,9 @@ class AppleVocoder:
         return parts[0] if len(parts) == 1 else np.concatenate(parts)
 
     def snapshot_state(self):
+        state = self._decoder.portable(self._state) if self._decoder is not None else self._state
         return {
-            spec.input_name: np.array(self._state[spec.input_name], dtype=spec.dtype, copy=True)
+            spec.input_name: np.array(state[spec.input_name], dtype=spec.dtype, copy=True)
             for spec in self.meta.state_specs
         }
 

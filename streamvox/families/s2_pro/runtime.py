@@ -11,7 +11,7 @@ from typing import Iterator, Sequence
 
 import numpy as np
 
-from ...assets.model_bundle import validate_local_bundle
+from ...assets.model_bundle import apple_components, validate_local_bundle
 from ...assets.safetensors_io import load_safetensors
 from ...assets.voice_bundle import VoiceProfile
 from ...backends.core_native import NativeCoreBridge, bind_native_core_for_model, load_native_core
@@ -194,6 +194,17 @@ class S2ProRuntime:
             "codec_decode": self.ckpt_root / self.config.codec_decode_filename,
             "codec_meta": self.ckpt_root / self.config.codec_meta_filename,
         }
+        native = apple_components(
+            bundle_result, self.ckpt_root, "s2_slow", "s2_fast", "s2_decoder",
+            enabled=self.precision is PrecisionPolicy.APPLE_MIXED,
+        )
+        if native:
+            encoder=apple_components(bundle_result,self.ckpt_root,"s2_encoder",enabled=True)
+            if encoder:
+                self.paths["codec_encode"]=encoder["s2_encoder"]
+            elif self.paths["codec_encode"] not in bundle_result.asset_paths:
+                raise ValueError("未声明 S2 音色编码器")
+            self.paths.update(slow_gguf=native["s2_slow"], fast_gguf=native["s2_fast"], codec_decode=native["s2_decoder"])
         core_required = ("fast_gguf", "tokenizer", "codec_encode", "codec_decode", "codec_meta")
         missing = [name for name in core_required if not self.paths[name].exists()]
         if missing:
@@ -1039,7 +1050,7 @@ class S2ProRuntime:
             # 2. 构造 tail-aware 首包触发策略：若声码器已有 16 帧预热尾帧，仅需攒 5 帧即刻送解（比特等价立省 ~258ms）。
             tail_frames = int(tail_codes.shape[1]) if tail_codes is not None else 0
             if self._apple_worker is not None:
-                chunk_policy = ChunkPolicy(steady_frames=4, first_chunk_frames=5, second_chunk_frames=3)
+                chunk_policy = ChunkPolicy(steady_frames=4, first_chunk_frames=1, second_chunk_frames=2)
             else:
                 chunk_policy = ChunkPolicy(
                     steady_frames=self.stream_code_frames,

@@ -23,3 +23,7 @@ prune .worktrees
 prune streamvox/licensing
 prune streamvox/data
 global-exclude *.pyc *.pyo *.pyd *.so *.pem *.wav *.mp3 *.flac
+
+include streamvox/assets/apple-models.json
+recursive-include tools/apple_eval *.html *.tsv
+recursive-include tools/apple_checkpoints *.json

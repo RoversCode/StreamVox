@@ -8,6 +8,8 @@ from typing import Mapping
 
 import numpy as np
 
+from ...assets.bfloat import open_table
+
 from ...assets.safetensors_io import load_safetensors
 from ...backends.core_native import GGML_Q8_0_BLOCK_BYTES, GGML_Q8_0_BLOCK_SIZE
 from ...backends.ort.session import OrtSessionConfig, OrtSessionFactory
@@ -213,8 +215,9 @@ class Qwen3Assets:
         gpu_ops: 可选共享线性层执行器，用于在 1.7B 下托管 ``master_proj``。
     """
 
-    def __init__(self, core_model_dir: Path, *, gpu_ops: GpuLinearOps | None = None) -> None:
+    def __init__(self, core_model_dir: Path, *, gpu_ops: GpuLinearOps | None = None, precomputed: bool = False, fused_predictor: Path | None = None) -> None:
         self.core_model_dir = Path(core_model_dir)
+        self._precomputed = precomputed
         self._gpu_ops = gpu_ops
         emb_dir = self.core_model_dir / "embeddings"
 
@@ -238,7 +241,7 @@ class Qwen3Assets:
 
         self.emb_tables: tuple[np.ndarray, ...] = ()
         self.emb_tables_1024: tuple[np.ndarray, ...] = ()
-        self._load_codec_tables(emb_dir)
+        self._load_codec_tables(emb_dir, fused_predictor)
         self.predictor_dim: int = int(self.emb_tables_1024[0].shape[1])
         self._closed = False
 
@@ -246,6 +249,12 @@ class Qwen3Assets:
         """按需加载 1.7B 的 2048 -> 1024 投影权重并预转置为连续布局。"""
         proj_w_path = emb_dir / "proj_weight.npy"
         proj_b_path = emb_dir / "proj_bias.npy"
+        if self._precomputed:
+            if self.hidden_dim == 2048:
+                self._proj_weight_t = open_table(emb_dir / "proj_weight_t.npy", shape=(2048,1024))
+                self._proj_bias = np.load(proj_b_path, mmap_mode="r", allow_pickle=False)
+                self._has_proj = True
+            return
         if not (proj_w_path.is_file() and proj_b_path.is_file()):
             return
 
@@ -260,14 +269,27 @@ class Qwen3Assets:
         if self._gpu_ops is not None:
             self._gpu_ops.register_linear("qwen3_master_proj", weight, bias=bias)
 
-    def _load_codec_tables(self, emb_dir: Path) -> None:
+    def _load_codec_tables(self, emb_dir: Path, fused_predictor: Path | None = None) -> None:
         """加载 16 路 Codec 嵌入表，并在 1.7B 模式下一次性预投影至 Predictor 维度。"""
         raw_tables: list[np.ndarray] = []
         proj_tables: list[np.ndarray] = []
+        mapped = None
+        if fused_predictor is not None and self._has_proj:
+            from ...backends.apple.qwen_depth import embedding_views
+            mapped = embedding_views(fused_predictor)
         for idx in range(NUM_CODEBOOKS):
             table_path = emb_dir / f"codec_embedding_{idx}.npy"
             if not table_path.is_file():
                 raise FileNotFoundError(f"缺失第 {idx} 路 Qwen3 Codec 嵌入表：{table_path}")
+            if self._precomputed:
+                table = open_table(table_path)
+                raw_tables.append(table)
+                if mapped is not None and idx>0:
+                    projected = mapped[idx-1]
+                else:
+                    projected = open_table(emb_dir / f"predictor_embedding_{idx}.npy") if self._has_proj else table
+                proj_tables.append(projected)
+                continue
             loaded = np.load(table_path, mmap_mode="r")
             table = loaded if loaded.dtype == np.float32 else np.ascontiguousarray(loaded, dtype=np.float32)
             raw_tables.append(table)
