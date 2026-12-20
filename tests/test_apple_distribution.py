@@ -338,3 +338,114 @@ def test_gpu_memory_telemetry_does_not_change_the_machine_compatibility(monkeypa
     device = apple.detect()
     assert device.recommended_mib == 12 * 1024
     assert device.available_mib == 5 * 1024
+
+
+def test_offline_apple_upgrade_keeps_only_destination_extras(tmp_path, monkeypatch):
+    import shutil
+
+    calls, items, body, pin = case(tmp_path, monkeypatch)
+    source = tmp_path / "offline"
+    source.mkdir()
+    (source / "manifest.json").write_bytes(body)
+    for path, content in items.items():
+        (source / path).parent.mkdir(exist_ok=True)
+        (source / path).write_bytes(content)
+    (source / "not-distributed.wav").write_bytes(b"source voice")
+    model = tmp_path / "demo"
+    (model / "ckpt/legacy.onnx").write_bytes(b"legacy")
+    (model / "manifest.json").write_text(
+        json.dumps(
+            {
+                "model": "demo",
+                "assets": [{"path": "ckpt/legacy.onnx", "sha256": sha(b"legacy")}],
+            }
+        )
+    )
+    (model / "my-voices").mkdir()
+    voice = model / "my-voices/one.wav"
+    voice.write_bytes(b"destination voice")
+    result = download.download_model("demo", target=tmp_path, local_snapshot=source)
+    assert result.target_dir == model and not calls
+    assert voice.read_bytes() == b"destination voice" and not (model / "not-distributed.wav").exists()
+    assert not (model / "ckpt/legacy.onnx").exists()
+    assert (model / "manifest.json").read_bytes() == body
+    assert (model / "NOTICE").read_bytes() == b"upstream"
+    assert not (source / "NOTICE").samefile(model / "NOTICE")
+    shutil.rmtree(source)
+    assert download._installed(model, pin)
+
+
+def test_local_snapshot_exact_pin_only_and_damaged_weights_leave_original(tmp_path, monkeypatch):
+    calls, items, body, _ = case(tmp_path, monkeypatch)
+    local = tmp_path / "local"
+    (local / "ckpt").mkdir(parents=True)
+    (local / "manifest.json").write_bytes(body)
+    for path, content in items.items():
+        (local / path).write_bytes(content)
+    with pytest.raises(ValueError):
+        download.download_model("demo", variant="universal", target=tmp_path, local_snapshot=local)
+    (local / "NOTICE").write_bytes(b"different")
+    with pytest.raises(ValueError):
+        download.download_model("demo", target=tmp_path, local_snapshot=local)
+    assert (tmp_path / "demo/ckpt/model.gguf").read_bytes() == b"original"
+    assert not (tmp_path / "demo/manifest.json").exists() and not calls
+
+
+def test_remote_install_keeps_custom_files_and_rejects_linked_directories(tmp_path, monkeypatch):
+    case(tmp_path, monkeypatch)
+    old = tmp_path / "demo"
+    settings = old / "settings.json"
+    settings.write_bytes(b"mine")
+    target = tmp_path / "elsewhere"
+    target.mkdir()
+    link = old / "shared"
+    link.symlink_to(target)
+    with pytest.raises(ValueError):
+        download.download_model("demo", target=tmp_path)
+    assert link.is_symlink() and settings.read_bytes() == b"mine"
+    link.unlink()
+    download.download_model("demo", target=tmp_path)
+    assert settings.read_bytes() == b"mine"
+
+
+def test_file_digests_parallel_but_progress_stays_ordered(tmp_path, monkeypatch):
+    from threading import Barrier, get_ident
+    from streamvox.assets import verified_files
+
+    files = [tmp_path / str(i) for i in range(3)]
+    for i, file in enumerate(files):
+        file.write_bytes(b"x" * (i + 1))
+    worker_group = Barrier(3, timeout=5)
+    events = []
+    caller = get_ident()
+
+    def read(path, **kw):
+        worker_group.wait()
+        assert get_ident() != caller
+        return sha(path.read_bytes())
+
+    monkeypatch.setattr(verified_files, "checked_sha256", read)
+
+    def report(file):
+        assert get_ident() == caller
+        events.append(file)
+
+    results = verified_files.file_digests(files, report=report)
+    assert results == [sha(f.read_bytes()) for f in files]
+    assert events == files
+
+
+def test_offline_native_recheck_cancels_during_hash(tmp_path, monkeypatch):
+    calls, _, _, pin = case(tmp_path, monkeypatch)
+    target = download.download_model("demo", target=tmp_path).target_dir
+    calls.clear()
+    checks = []
+
+    def stop():
+        checks.append(1)
+        if len(checks) >= 3:
+            raise download.DownloadCancelled()
+
+    with pytest.raises(download.DownloadCancelled):
+        download._installed(target, pin, check_cancelled=stop)
+    assert not calls and download._installed(target, pin)

@@ -269,6 +269,166 @@
       ]
     },
     {
+      "model_id": "qwen3-tts-clone-1.7b-gguf",
+      "repository": "ChengHee/StreamVox-Qwen3-TTS-1.7B-Apple",
+      "revision": "4f268282fe72a5bf5a89e9bc1043151b121de2b1",
+      "manifest_sha256": "7ecf039ffd8e367fca0ed7b8430d7f61a9979332ae1cbded03537ed6231098b1",
+      "min_memory_mib": 12288,
+      "min_working_mib": 4450,
+      "requires": [],
+      "format": "streamvox.apple.1",
+      "precision": "F16 GGUF + FP32 Metal predictor + causal MLX",
+      "min_sdk": "3.1.0",
+      "size_bytes": 4287818103,
+      "files": [
+        {
+          "path": "LICENSE",
+          "size_bytes": 11310,
+          "sha256": "a4e33927bbebe7770848714617df236e5dee77c238935631d4d8422143a32bea"
+        },
+        {
+          "path": "NOTICE",
+          "size_bytes": 886,
+          "sha256": "d6967fba4ff7cb9e7d8d58e084c22f6b3c0431792992f0d0fb7254f0b8c41e41"
+        },
+        {
+          "path": "ckpt/clone_1.7B/embeddings/codec_embedding_0.npy",
+          "size_bytes": 12583040,
+          "sha256": "6d04ef6ea85e714576be1a2ccb99fe9a2f33ae5db07ac0bb5978c53a93daa3d8"
+        },
+        {
+          "path": "ckpt/clone_1.7B/embeddings/codec_embedding_1.npy",
+          "size_bytes": 8388736,
+          "sha256": "10bc8fdff8d8229a1935a3bdbb19727883f417bd5e94fd43ee3f8ea852b574d4"
+        },
+        {
+          "path": "ckpt/clone_1.7B/embeddings/codec_embedding_10.npy",
+          "size_bytes": 8388736,
+          "sha256": "0c4389e88c7fcd31720f4070144b9a49977734b81c34f8ebebef31f0ca015718"
+        },
+        {
+          "path": "ckpt/clone_1.7B/embeddings/codec_embedding_11.npy",
+          "size_bytes": 8388736,
+          "sha256": "a0fe7aa37959923b2441c52af717230e8d31481e739a9057e13e9e41ec7f50ad"
+        },
+        {
+          "path": "ckpt/clone_1.7B/embeddings/codec_embedding_12.npy",
+          "size_bytes": 8388736,
+          "sha256": "13c3db686280dbe945e1b7109b5f0234abc5f2297804c152bb35007921e00978"
+        },
+        {
+          "path": "ckpt/clone_1.7B/embeddings/codec_embedding_13.npy",
+          "size_bytes": 8388736,
+          "sha256": "38cce250840165f49c2b095952c3c2dd41a58ae2db3b9cda1d412fea1c52a7f0"
+        },
+        {
+          "path": "ckpt/clone_1.7B/embeddings/codec_embedding_14.npy",
+          "size_bytes": 8388736,
+          "sha256": "18653d6d1d7933369b76bf8bc23fadd6433aa4b0e56845822d3ac2463164bd0b"
+        },
+        {
+          "path": "ckpt/clone_1.7B/embeddings/codec_embedding_15.npy",
+          "size_bytes": 8388736,
+          "sha256": "259932b4783b8132f79b758d472d8d504ac06a93cb6ffd83b0c947357da9d27c"
+        },
+        {
+          "path": "ckpt/clone_1.7B/embeddings/codec_embedding_2.npy",
+          "size_bytes": 8388736,
+          "sha256": "86f9b150cf03871670a87e3e70db66a9711a101d855652a30ae7a15c84a8e087"
+        },
+        {
+          "path": "ckpt/clone_1.7B/embeddings/codec_embedding_3.npy",
+          "size_bytes": 8388736,
+          "sha256": "16f36003b6c55bcaa5eed02e619b4fba332bb1fc502d94d4e8462bc9e62b1595"
+        },
+        {
+          "path": "ckpt/clone_1.7B/embeddings/codec_embedding_4.npy",
+          "size_bytes": 8388736,
+          "sha256": "abcefb71d0b3cdfd124d09044d53ab494e4ab08ad2883ecf1a8cb8c012bf74d0"
+        },
+        {
+          "path": "ckpt/clone_1.7B/embeddings/codec_embedding_5.npy",
+          "size_bytes": 8388736,
+          "sha256": "137d09095b147391112dd33c751818ad59c705b18e6ad1eb7e509ec703cf2ccd"
+        },
+        {
+          "path": "ckpt/clone_1.7B/embeddings/codec_embedding_6.npy",
+          "size_bytes": 8388736,
+          "sha256": "ceaa589ab1d6c526ab52264d57f14433b2984365290695221b3da9e1d20b3569"
+        },
+        {
+          "path": "ckpt/clone_1.7B/embeddings/codec_embedding_7.npy",
+          "size_bytes": 8388736,
+          "sha256": "33c519014a6d3578b9d0c49399f27c34b78570f98e014f7fdc0eb8464d50c66a"
+        },
+        {
+          "path": "ckpt/clone_1.7B/embeddings/codec_embedding_8.npy",
+          "size_bytes": 8388736,
+          "sha256": "a6c3870210f9b50d07eb763ae86be815feb9230baaf6c6a9beb3d5bdf901740d"
+        },
+        {
+          "path": "ckpt/clone_1.7B/embeddings/codec_embedding_9.npy",
+          "size_bytes": 8388736,
+          "sha256": "55e8d7160601a30dc2ab9b9203830d948208fe46c96fe7e1a00addab7809a42e"
+        },
+        {
+          "path": "ckpt/clone_1.7B/embeddings/predictor_embedding_0.npy",
+          "size_bytes": 12583040,
+          "sha256": "6c53ae3585ab8ae95373761d234a7c72a7bf0cd026f2163e04098c639dbe65b2"
+        },
+        {
+          "path": "ckpt/clone_1.7B/embeddings/proj_bias.npy",
+          "size_bytes": 4224,
+          "sha256": "6c9534469070a22f1a46cedfbe13ded62f2f97a6d8715b7a505ddbd20023421a"
+        },
+        {
+          "path": "ckpt/clone_1.7B/embeddings/proj_weight_t.npy",
+          "size_bytes": 8388736,
+          "sha256": "f492c78b56747dd77553e2232995f1f8f7ec6f49d19b0ed5d3f02083e7f631e0"
+        },
+        {
+          "path": "ckpt/clone_1.7B/embeddings/text_embedding_projected.npy",
+          "size_bytes": 622329984,
+          "sha256": "e77cdc117a8cc0ce7f16c30ff13b60fa18fd9a83ca8005b1d4cecb1eca7506c6"
+        },
+        {
+          "path": "ckpt/clone_1.7B/qwen3_tts_predictor.f16.gguf",
+          "size_bytes": 283834720,
+          "sha256": "0e1607baf489bf126cf55f6d02fd547ef20821b3c8951a5369d1ad1bfc19d15e"
+        },
+        {
+          "path": "ckpt/clone_1.7B/qwen3_tts_speaker_encoder.fp16.onnx",
+          "size_bytes": 24443091,
+          "sha256": "d373c09cfb8d2dce58421a13ff288e77cc31c9b1061f0fcce89e1614f232d288"
+        },
+        {
+          "path": "ckpt/clone_1.7B/qwen3_tts_talker.f16.gguf",
+          "size_bytes": 2844316864,
+          "sha256": "1ff077ffbc7573be3cdd0a9e7074cbb34000d106ca33ee052b936ad7ab8396a1"
+        },
+        {
+          "path": "ckpt/qwen3_tts_codec_encoder.fp16.onnx",
+          "size_bytes": 113984170,
+          "sha256": "6bc038660d6b076e76c9ccecc0147c67e40b86c0ff81f5fb96ac558c3fe05ecd"
+        },
+        {
+          "path": "ckpt/qwen_decoder-0000.safetensors",
+          "size_bytes": 228075626,
+          "sha256": "f633b7742b2d12cd8319e204f112cbd9bbfb2efb74d2841c33e9140a2a9031c0"
+        },
+        {
+          "path": "ckpt/qwen_decoder.mlx.json",
+          "size_bytes": 7386,
+          "sha256": "fed1e8e729b3f772e1baa0fac6d794d6c586bb677f8e49dbc24b9a3769b555f7"
+        },
+        {
+          "path": "ckpt/tokenizer.json",
+          "size_bytes": 11423986,
+          "sha256": "09267689b8362020b9763b65dd5be7e086b31e28d72e02837a9e781de9a91bc7"
+        }
+      ]
+    },
+    {
       "model_id": "voxcpm2-gguf",
       "repository": "ChengHee/StreamVox-VoxCPM2-Apple",
       "revision": "aedc479dd67b1ef4c9260259c8dce65aa3ce5485",

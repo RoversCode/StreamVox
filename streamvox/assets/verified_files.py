@@ -24,7 +24,9 @@ def _entry(path: Path, identity: tuple[int, ...]) -> _Verification:
     return _Verification()
 
 
-def checked_sha256(path: Path | str, *, use_cached: bool = False, check_cancelled: Callable[[],None] | None = None) -> str:
+def checked_sha256(
+    path: Path | str, *, use_cached: bool = False, check_cancelled: Callable[[], None] | None = None
+) -> str:
     """公开清单校验始终重读文件。同进程内加载专用图才可复用完整校验结果。"""
     path = Path(path).resolve(strict=True)
     identity = _identity(path.stat())
@@ -55,3 +57,38 @@ def checked_sha256(path: Path | str, *, use_cached: bool = False, check_cancelle
 
 def cached_sha256(path: Path | str) -> str:
     return checked_sha256(path, use_cached=True)
+
+
+def file_digests(
+    files: list[Path],
+    *,
+    use_cached: bool = False,
+    check_cancelled: Callable[[], None] | None = None,
+    report: Callable[[Path], None] | None = None,
+) -> list[str]:
+    """大文件优先。只在调用线程按清单顺序上报，取消信号在每个分块生效。"""
+    from concurrent.futures import ThreadPoolExecutor
+
+    if not files:
+        return []
+    if check_cancelled:
+        check_cancelled()
+    ordered = sorted(dict.fromkeys(files), key=lambda f: f.stat().st_size, reverse=True)
+    with ThreadPoolExecutor(max_workers=min(3, len(ordered)), thread_name_prefix="sv-check") as pool:
+        tasks = {
+            path: pool.submit(checked_sha256, path, use_cached=use_cached, check_cancelled=check_cancelled)
+            for path in ordered
+        }
+        result = []
+        try:
+            for path in files:
+                if check_cancelled:
+                    check_cancelled()
+                if report:
+                    report(path)
+                result.append(tasks[path].result())
+        except BaseException:
+            for task in tasks.values():
+                task.cancel()
+            raise
+        return result

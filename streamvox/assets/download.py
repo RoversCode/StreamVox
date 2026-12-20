@@ -70,6 +70,7 @@ def download_model(
     revision: str | None = None,
     expected_manifest_sha256: str | None = None,
     variant: str = "auto",
+    local_snapshot: str | Path | None = None,
 ) -> DownloadResult:
     """下载 StreamVox 模型 bundle，全量校验后原子发布至目标目录。
 
@@ -83,6 +84,7 @@ def download_model(
         revision: 固定版本下载使用的完整 40 位 Git 提交哈希。
         expected_manifest_sha256: 固定版本下载使用的预期远端清单 64 位 SHA256。
         variant: auto 按设备选择，apple 固定 Mac 检查点，universal 恢复通用包。
+        local_snapshot: 已预下载的 Apple 模型目录，完全离线，仅安装 SDK 固定的文件。
 
     Returns:
         返回 `DownloadResult`，包含发布后的目录与运行资产路径列表。
@@ -98,6 +100,8 @@ def download_model(
 
     from .apple import choose
     pin = choose(model, variant, revision, expected_manifest_sha256)
+    if local_snapshot is not None and not pin:
+        raise ValueError("离线安装仅支持 SDK 已登记的 Apple 检查点")
     repo_id = DEFAULT_MODELSCOPE_REPOS.get(model)
     if pin:
         repo_id = pin["repository"]
@@ -129,15 +133,16 @@ def download_model(
         return _install(
             model=model, target_dir=target_dir, pin=pin, download_cache_dir=download_cache_dir, repo_id=repo_id,
             progress_callback=progress_callback, cancel_event=cancel_event, revision=revision,
-            expected_manifest_sha256=expected_manifest_sha256,
+            expected_manifest_sha256=expected_manifest_sha256, local_snapshot=local_snapshot,
         )
 
 
 def _install(*, model, target_dir, pin, download_cache_dir, repo_id, progress_callback,
-             cancel_event, revision, expected_manifest_sha256):
+             cancel_event, revision, expected_manifest_sha256, local_snapshot):
     target_root = target_dir.parent
     _check_cancelled(cancel_event)
-    if pin and _installed(target_dir, pin):
+    check = (lambda: _check_cancelled(cancel_event)) if cancel_event is not None else None
+    if pin and _installed(target_dir, pin, check_cancelled=check):
         _emit_progress(progress_callback, DownloadProgress(
             model=model, phase="complete", completed_bytes=pin["size_bytes"], total_bytes=pin["size_bytes"],
         ))
@@ -152,7 +157,11 @@ def _install(*, model, target_dir, pin, download_cache_dir, repo_id, progress_ca
         DownloadProgress(model=model, phase="download", completed_bytes=0, total_bytes=None),
     )
 
-    if revision is not None:
+    if local_snapshot is not None:
+        downloaded_root = Path(local_snapshot).expanduser()
+        if downloaded_root.is_symlink() or not _installed(downloaded_root, pin, check_cancelled=check):
+            raise ValueError("离线模型与 SDK 固定清单不匹配")
+    elif revision is not None:
         from .pinned_download import download_pinned_snapshot
 
         def _report(completed: int, total: int, current: str, count: int, all_files: int) -> None:
@@ -189,7 +198,7 @@ def _install(*, model, target_dir, pin, download_cache_dir, repo_id, progress_ca
     try:
         _copy_downloaded_repo(
             downloaded_root=downloaded_root,
-            link_files=bool(pin),
+            link_files=bool(pin) and local_snapshot is None,
             pinned_files=pin["files"] if pin else None,
             target_dir=publish_dir,
             model=model,
@@ -201,6 +210,7 @@ def _install(*, model, target_dir, pin, download_cache_dir, repo_id, progress_ca
             target_dir=publish_dir,
             manifest=manifest,
             model=model,
+            parallel=bool(pin),
             progress_callback=progress_callback,
             cancel_event=cancel_event,
         )
@@ -237,10 +247,18 @@ def _install(*, model, target_dir, pin, download_cache_dir, repo_id, progress_ca
             progress_callback,
             DownloadProgress(model=model, phase="publish", completed_bytes=1, total_bytes=1),
         )
-        if pin and not _installed(publish_dir, pin, recheck=False):
+        if pin and not _installed(publish_dir, pin, recheck=False, check_cancelled=check):
             raise ValueError("Mac 模型包含缺失或未匹配的固定文件")
-        _atomic_publish(source_dir=publish_dir, target_dir=target_dir)
+        swapped = False
         if pin:
+            from .apple_install import preserve_local_files, swap_directories
+
+            preserve_local_files(target_dir, publish_dir, lambda: _check_cancelled(cancel_event))
+            _check_cancelled(cancel_event)
+            swapped = swap_directories(publish_dir, target_dir)
+        if not swapped:
+            _atomic_publish(source_dir=publish_dir, target_dir=target_dir)
+        if pin and local_snapshot is None:
             # 只有发布完成后才回收可续传的专用快照。其它版本的缓存不受影响。
             expected = download_cache_dir / revision / expected_manifest_sha256
             if downloaded_root == expected and not expected.is_symlink():
@@ -256,21 +274,23 @@ def _install(*, model, target_dir, pin, download_cache_dir, repo_id, progress_ca
             shutil.rmtree(publish_dir, ignore_errors=True)
 
 
-def _installed(directory: Path, pin: dict, *, recheck: bool = True) -> bool:
+def _installed(directory: Path, pin: dict, *, recheck: bool = True,
+               check_cancelled: Callable[[], None] | None = None) -> bool:
     """对固定版本核对文件和清单。已完成发布前全量校验时不再次遍历数 GB 权重。"""
     manifest = directory / "manifest.json"
     if (not manifest.is_file() or directory.is_symlink() or manifest.is_symlink()
             or sha256_file(manifest) != pin["manifest_sha256"]):
         return False
+    from .verified_files import file_digests
+    files = []
     for item in pin["files"]:
         path = directory / normalize_safe_relative_path(item["path"])
         if (not path.is_file() or path.is_symlink() or not path.resolve().is_relative_to(directory.resolve())
                 or path.stat().st_size != item["size_bytes"]):
             return False
-        from .verified_files import checked_sha256
-        if checked_sha256(path, use_cached=not recheck) != item["sha256"]:
-            return False
-    return True
+        files.append(path)
+    verified = file_digests(files, use_cached=not recheck, check_cancelled=check_cancelled)
+    return verified == [item["sha256"] for item in pin["files"]]
 
 
 def load_manifest(model_dir: str | Path, model: str, source: str) -> dict[str, Any]:
@@ -366,13 +386,18 @@ def _copy_downloaded_repo(
         relative_path = source_path.relative_to(downloaded_root)
         destination = target_dir / relative_path
         destination.parent.mkdir(parents=True, exist_ok=True)
-        if link_files:
+        if pinned_files is not None:
             if source_path.is_symlink() or not source_path.resolve().is_relative_to(downloaded_root.resolve()):
                 raise ValueError("下载缓存包含越界链接")
+        if link_files:
             try:
                 os.link(source_path, destination)
             except OSError:
                 shutil.copy2(source_path, destination)
+        elif pinned_files is not None:
+            from .apple_install import _private_copy
+
+            _private_copy(source_path, destination)
         else:
             shutil.copy2(source_path, destination)
         completed_bytes += source_path.stat().st_size
@@ -395,6 +420,7 @@ def _resolve_manifest_assets(
     target_dir: Path,
     manifest: dict[str, Any],
     model: str | None = None,
+    parallel: bool = False,
     progress_callback: ProgressCallback | None = None,
     cancel_event: Any | None = None,
 ) -> list[Path]:
@@ -417,9 +443,20 @@ def _resolve_manifest_assets(
     total_bytes = sum(local_path.stat().st_size for _rel, local_path, _sha in resolved_entries)
     completed_bytes = 0
     assets: list[Path] = []
+    digests = None
+    if parallel:
+        from .verified_files import file_digests
+
+        digests = file_digests(
+            [path for _, path, _ in resolved_entries],
+            check_cancelled=(lambda: _check_cancelled(cancel_event)) if cancel_event is not None else None,
+        )
     for rel_path, local_path, expected_sha in resolved_entries:
         _check_cancelled(cancel_event)
-        _verify_sha256(local_path, expected_sha)
+        if digests is None:
+            _verify_sha256(local_path, expected_sha)
+        elif digests[len(assets)] != expected_sha:
+            raise ValueError(f"sha256 mismatch for {local_path.name}")
         assets.append(local_path)
         completed_bytes += local_path.stat().st_size
         if model is not None:

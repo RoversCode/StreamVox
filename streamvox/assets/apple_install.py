@@ -91,3 +91,69 @@ def reuse(current, others, asset, target, check_cancelled):
         except FileNotFoundError:
             continue
     return False
+
+
+def preserve_local_files(current: Path, stage: Path, check_cancelled):
+    """只迁移目标端的非模型文件。新旧模型各自独立，不克隆源端的用户数据。"""
+    from .model_bundle import load_local_manifest, normalize_safe_relative_path
+    from .pinned_download import LEGAL_ASSET_NAMES
+
+    if current.is_symlink():
+        raise ValueError("不能替换链接目录")
+    if not current.exists():
+        return
+    if not current.is_dir():
+        raise ValueError("本地模型路径不是目录")
+    owned = {"manifest.json"}
+    manifest = current / "manifest.json"
+    if manifest.is_symlink():
+        raise ValueError("旧版清单不能是符号链接")
+    if manifest.is_file():
+        old = load_local_manifest(current)
+        if old.get("model") != current.name:
+            raise ValueError("本地清单与安装目标不匹配，请检查模型目录")
+        for asset in old.get("assets", []):
+            name = normalize_safe_relative_path(asset["path"])
+            if name.startswith("ckpt/"):
+                owned.add(name)
+
+    for path in current.rglob("*"):
+        check_cancelled()
+        if path.is_symlink():
+            raise ValueError("已有模型目录包含符号链接，请手动检查")
+        rel = path.relative_to(current)
+        name = rel.as_posix()
+        new = stage / rel
+        if path.is_dir():
+            continue
+        if not path.is_file():
+            raise ValueError(f"无法安全迁移特殊文件 {name}")
+        if name in owned or (
+            path.name.upper() in LEGAL_ASSET_NAMES and (len(rel.parts) == 1 or rel.parts[0] == "third_party")
+        ):
+            continue
+        if new.is_file() and name.startswith("ckpt/"):
+            # 缺少旧清单的残缺安装也可以按固定版本修复。
+            continue
+        if new.exists():
+            raise ValueError(f"已有用户文件与模型文件同名 {name}")
+        new.parent.mkdir(parents=True, exist_ok=True)
+        # 在同一文件系统交换目录。硬链接保留文件属性以及切换前已打开文件的写入。
+        os.link(path, new, follow_symlinks=False)
+
+
+def swap_directories(stage: Path, current: Path) -> bool:
+    """APFS 的目录交换可使并发读取者始终看到一个完整版本。"""
+    if sys.platform != "darwin" or not current.is_dir():
+        return False
+    import errno
+
+    rename = ctypes.CDLL(None, use_errno=True).renamex_np
+    rename.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint]
+    rename.restype = ctypes.c_int
+    if rename(os.fsencode(stage), os.fsencode(current), 2) == 0:  # RENAME_SWAP
+        return True
+    error = ctypes.get_errno()
+    if error in (errno.ENOTSUP, errno.ENOSYS, errno.EINVAL):
+        return False
+    raise OSError(error, os.strerror(error), str(current))

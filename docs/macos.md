@@ -78,6 +78,22 @@ Mac 专用包将完整的原生计算布局保存在权重中。正式路径无�
 .venv/bin/python -m streamvox.assets.download --model moss-tts-nano-onnx --target "$HOME/.streamvox/ckpts" --variant universal
 ```
 
+### 从离线目录安装
+
+已下载的人声模型可以从另一处本地目录直接安装，校验使用当前 SDK 清单中声明的完整文件列表，包含独立的许可和署名文件。模型的目标目录包含用户文件时，切换 Apple 版本会保留未由模型包管理的普通文件，遇到符号链接会停止。音色、角色卡和自定义配置请始终单独保存，不要放进 `ckpt/` 内部。
+
+```python
+from streamvox.assets import download_model
+from pathlib import Path
+
+download_model(
+    "moss-tts-nano-onnx",
+    target=Path.home() / ".streamvox/ckpts",
+    variant="apple",
+    local_snapshot=Path("/Volumes/Models/moss-tts-nano-onnx"),
+)
+```
+
 ## GPU 分工
 
 `engine.actual_backends` 中的 `mlx` 列出在 Metal 上执行的计算图，`llama` 标示 llama.cpp 后端，`onnx_sessions` 记录当前驻留的 ONNX 会话。下面描述原生检查点的运行方式。支持的精度和硬件要求以该 SDK 版本的固定清单为准。
