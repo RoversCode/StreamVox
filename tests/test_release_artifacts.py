@@ -309,3 +309,27 @@ def test_publish_rejects_replaced_wheel_even_when_sidecars_and_sdist_are_consist
     with pytest.raises(ValueError, match="缺少可读源码或源码不一致"):
         release_matrix.publish_github_release(config, project_root=source_tree, release_dir=release_dir)
     assert not calls
+
+
+def test_release_checksums_cover_both_desktop_wheels(tmp_path):
+    """同一提交的 Windows 包可以附带唯一一个经过识别的 Apple Silicon wheel。"""
+    windows = find_target("windows", "3.12")
+    (tmp_path / windows.wheel_filename).write_bytes(b"windows")
+    mac = tmp_path / f"streamvox-{PACKAGE_VERSION}-cp312-none-macosx_15_0_arm64.whl"
+    mac.write_bytes(b"mac")
+    data = b"same-source"
+    with tarfile.open(tmp_path / windows.sdist_filename, "w:gz") as archive:
+        item = tarfile.TarInfo(f"streamvox-{PACKAGE_VERSION}/streamvox/engine.py")
+        item.size = len(data)
+        archive.addfile(item, io.BytesIO(data))
+    sources = {"streamvox/engine.py": hashlib.sha256(data).hexdigest()}
+    write_release_artifacts(tmp_path, PACKAGE_VERSION, SOURCE_COMMIT, sources)
+    files = verify_release_artifacts(tmp_path, PACKAGE_VERSION, SOURCE_COMMIT)
+    assert mac in files and len(files) == 5
+    assert mac.name in (tmp_path / "SHA256SUMS.txt").read_text()
+    mac.write_bytes(b"other")
+    with pytest.raises(ValueError, match="清单不一致"):
+        verify_release_artifacts(tmp_path, PACKAGE_VERSION, SOURCE_COMMIT)
+    mac.rename(tmp_path / "unverified.whl")
+    with pytest.raises(ValueError, match="发行目录"):
+        verify_release_artifacts(tmp_path, PACKAGE_VERSION, SOURCE_COMMIT)

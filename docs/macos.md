@@ -2,16 +2,16 @@
 
 [返回首页](../README.md) · [合成接口](usage.md) · [权重许可](model-licenses.md)
 
-使用 macOS 15 或更高版本和原生 arm64 CPython 3.12。当前分支可以从源码运行或构建本地 wheel。独立安装不需要 NearMate、PyTorch 或 CUDA。
+使用 macOS 15 或更高版本和原生 arm64 CPython 3.12。从 [GitHub Releases](https://github.com/RoversCode/StreamVox/releases/tag/v3.0.0) 下载 Apple Silicon wheel，或从同一版本的 Git 提交运行。独立安装不需要 NearMate、PyTorch 或 CUDA。
 
 ## 安装
 
-已有本地 wheel 时，在 wheel 所在目录运行下列命令。文件名中的 `+macos.2` 是本地构建标记。
+已有本地 wheel 时，在 wheel 所在目录运行下列命令。
 
 ```sh
 uv venv --python 3.12
 .venv/bin/python -c 'import platform; assert platform.machine() == "arm64"'
-uv pip install "./streamvox-2.1.2+macos.2-cp312-none-macosx_15_0_arm64.whl"
+uv pip install "./streamvox-3.0.0-cp312-none-macosx_15_0_arm64.whl"
 ```
 
 也可以直接在 StreamVox 仓库根目录运行源码。下列命令会从 llama.cpp 的 b8683 发行归档准备 Metal 动态库，需安装 Xcode 命令行工具。准备工具校验 SHA-256、调整相对库路径并重新做本机签名。
@@ -88,7 +88,7 @@ with TTSEngine(model="s2-pro-4b-gguf") as engine:
 从已提交的 `HEAD` 导出源码，在独立目录构建，并核验 wheel 标签、动态库、归档摘要和许可文件。输出默认写入 `dist/macos/`。已有同名 wheel 时请换用新的本地版本号。
 
 ```sh
-.venv/bin/python -m tools.build_macos_wheel --local-version macos.2
+.venv/bin/python -m tools.build_macos_wheel
 ```
 
 本地签名适用于本机开发验证。正式对外分发前应完成目标发布渠道的签名、安装和运行验收。
