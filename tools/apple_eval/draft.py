@@ -187,6 +187,7 @@ def measured(args):
 
     cls = AppleFastStage if args.s2 else BreezeDepth
     original, close = cls.__init__, cls.close
+    serial_breeze = BreezeDepth.frame
     counters = []
 
     def opened(self, *a, **kw):
@@ -211,6 +212,10 @@ def measured(args):
         )
 
     def breeze(self, hidden, first, sampler, parameters):
+        # Breeze warms up both branches even for single-branch synthesis.
+        # Preserve the stock two-branch graph and count only verified frames.
+        if hidden.shape[0] == 2 and parameters.cfg_scale == 4.0:
+            return serial_breeze(self, hidden, first, sampler, parameters)
         if (
             hidden.shape[0] != 1
             or not parameters.do_sample
