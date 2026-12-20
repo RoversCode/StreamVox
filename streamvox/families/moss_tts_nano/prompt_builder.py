@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+from contextlib import closing
 from dataclasses import dataclass
 import hashlib
 from pathlib import Path
@@ -11,6 +13,7 @@ from typing import Any
 import numpy as np
 import sentencepiece as spm
 
+from ...assets.prompt_audio import read_audio_file
 from ...backends.ort.graph_runner import OrtGraphRunner
 from .common import MossOnnxBundle, resample_and_match_channels
 
@@ -47,6 +50,7 @@ class MossAudioEncoder:
     Args:
         bundle: 已加载的 MOSS 元数据与路径包。
         codec_encode_runner: 承载 ``moss_audio_tokenizer_encode.onnx`` 的 ``OrtGraphRunner``。
+        codec_encode_factory: 在提取参考音色时按需创建临时会话。
         sp_model: 可选外部注入的分词器实例，便于单元测试隔离。
     """
 
@@ -55,11 +59,13 @@ class MossAudioEncoder:
         *,
         bundle: MossOnnxBundle,
         codec_encode_runner: OrtGraphRunner | None,
+        codec_encode_factory: Callable[[], OrtGraphRunner] | None = None,
         sp_model: Any | None = None,
     ) -> None:
         self.bundle = bundle
         self.codec_meta = bundle.codec_meta
         self._runner = codec_encode_runner
+        self._codec_factory = codec_encode_factory
         self.sp_model = (
             spm.SentencePieceProcessor(model_file=str(bundle.tokenizer_path)) if sp_model is None else sp_model
         )
@@ -118,15 +124,16 @@ class MossAudioEncoder:
         waveform = resample_and_match_channels(audio, int(sample_rate), self._sample_rate, self._channels)
         waveform_length = int(waveform.shape[-1])
         with self._lock:
-            if self._closed or self._runner is None:
+            if self._closed:
                 raise RuntimeError("MOSS 参考音频编码器不可用或已关闭。")
-            outputs = self._runner.run(
-                {
-                    "waveform": waveform,
-                    "input_lengths": np.asarray([waveform_length], dtype=np.int32),
-                },
-                keep_outputs_on_device=False,
-            )
+            feeds = {"waveform": waveform, "input_lengths": np.asarray([waveform_length], dtype=np.int32)}
+            if self._runner is not None:
+                outputs = self._runner.run(feeds, keep_outputs_on_device=False)
+            elif self._codec_factory is not None:
+                with closing(self._codec_factory()) as encoder:
+                    outputs = {k: v.copy() for k, v in encoder.run(feeds, keep_outputs_on_device=False).items()}
+            else:
+                raise RuntimeError("MOSS 参考音频编码器不可用或已关闭。")
         audio_codes = np.asarray(outputs["audio_codes"], dtype=np.int32)
         code_length = int(np.asarray(outputs["audio_code_lengths"], dtype=np.int32).reshape(-1)[0])
         if code_length <= 0:
@@ -145,15 +152,7 @@ class MossAudioEncoder:
             ``resampled_waveform`` 形状为 ``(channels, samples)``。
         """
         resolved = Path(audio_path).expanduser().resolve()
-        import soundfile as sf
-
-        try:
-            loaded, input_rate = sf.read(str(resolved), dtype="float32", always_2d=False)
-        except Exception:
-            import librosa
-
-            loaded, input_rate = librosa.load(str(resolved), sr=None, mono=False)
-
+        loaded, input_rate = read_audio_file(resolved)
         raw_audio = np.asarray(loaded, dtype=np.float32)
         waveform = resample_and_match_channels(raw_audio, int(input_rate), self._sample_rate, self._channels)
         codes = self.encode_reference_audio_array(waveform[0], self._sample_rate)

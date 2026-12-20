@@ -78,7 +78,7 @@ class AudioVAEStreamingVocoder:
         latent_dim: 潜变量通道数（默认 64）。
         sample_rate: 输出音频采样率（默认 48000 Hz）。
         stream: CUDA 后端下的独立非阻塞 ``CudaStream``（Stream 1）。
-        runner: 可选已构造的底层执行器（用于单元测试依赖注入）。
+        runner: 可选的设备常驻执行器或测试替身。
         state_metadata: 可选预解析状态元数据（用于单元测试）。
     """
 
@@ -115,11 +115,11 @@ class AudioVAEStreamingVocoder:
         )
         self._closed = False
         self._cpu_states: dict[str, np.ndarray] = {}
-        self._is_cuda_graph_runner = False
+        self._is_stateful_runner = False
 
         if runner is not None:
             self._runner: Any = runner
-            self._is_cuda_graph_runner = hasattr(runner, "step") and hasattr(runner, "reset_states_zero")
+            self._is_stateful_runner = hasattr(runner, "step") and hasattr(runner, "reset_states_zero")
             self.providers: tuple[str, ...] = tuple(getattr(runner, "providers", ("FakeExecutionProvider",)))
             return
 
@@ -138,7 +138,7 @@ class AudioVAEStreamingVocoder:
                 state_specs=self._state_specs,
                 enforce_single_thread=True,
             )
-            self._is_cuda_graph_runner = True
+            self._is_stateful_runner = True
             self.providers = self._runner.providers
             return
 
@@ -149,7 +149,7 @@ class AudioVAEStreamingVocoder:
         """在唯一持久 Vocoder 线程完成预热与双图 CUDA Graph 捕获。"""
         if self._closed:
             raise RuntimeError("AudioVAEStreamingVocoder 已经关闭。")
-        if self._is_cuda_graph_runner:
+        if self._is_stateful_runner:
             self._runner.warmup()
             self._runner.reset_states_zero()
             return
@@ -166,7 +166,7 @@ class AudioVAEStreamingVocoder:
         """
         if self._closed:
             raise RuntimeError("AudioVAEStreamingVocoder 已经关闭。")
-        if self._is_cuda_graph_runner:
+        if self._is_stateful_runner:
             if initial_state is None:
                 self._runner.reset_states_zero()
             else:
@@ -227,7 +227,7 @@ class AudioVAEStreamingVocoder:
     def _decode_single_patch(self, patch_3d: np.ndarray) -> np.ndarray:
         """推进单个 ``[1, P, D]`` patch 并原地更新 26 个流式卷积状态。"""
         contiguous_patch = np.ascontiguousarray(patch_3d, dtype=np.float32)
-        if self._is_cuda_graph_runner:
+        if self._is_stateful_runner:
             outputs = self._runner.step({"latent_patch": contiguous_patch}, copy_outputs_to_host=("waveform_chunk",))
             waveform = np.asarray(outputs["waveform_chunk"], dtype=np.float32)
             return np.ascontiguousarray(waveform.reshape(-1), dtype=np.float32)
@@ -247,7 +247,7 @@ class AudioVAEStreamingVocoder:
         """导出全部 26 路卷积状态的主机独立副本（仅用于预热快照）。"""
         if self._closed:
             raise RuntimeError("AudioVAEStreamingVocoder 已经关闭。")
-        if self._is_cuda_graph_runner:
+        if self._is_stateful_runner:
             return self._runner.snapshot_states()
         return {name: arr.copy() for name, arr in self._cpu_states.items()}
 

@@ -332,8 +332,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--physical-gpu-index",
         type=int,
-        default=1,
-        help="nvidia-smi 视角下的物理 GPU 编号；当前任务固定使用 cuda:1。",
+        default=0 if sys.platform == "darwin" else 1,
+        help="物理 GPU 编号。macOS 默认选择 Metal 设备 0，其他平台默认选择 1。",
     )
     parser.add_argument(
         "--engine-device",
@@ -745,7 +745,7 @@ def create_engine(*, model_dir: str, engine_device: str):
 
     参数:
         model_dir: 传给 TTSEngine 的 model 参数；可为本地 bundle 路径或 registry 模型名。
-        engine_device: TTSEngine 设备参数；本测试默认传 gpu:1，让 CUDA 和 Vulkan 后端都使用物理 1 卡。
+        engine_device: TTSEngine 设备参数，默认采用所选的物理 GPU 编号。
 
     返回:
         返回已加载 runtime 的 TTSEngine 实例。
@@ -859,7 +859,7 @@ def write_markdown_report(path: Path, results: list[dict[str, Any]]) -> None:
     lines = [
         "# StreamVox 模型资源占用测试",
         "",
-        "测试口径：每个模型独立子进程运行，子进程清理 `CUDA_VISIBLE_DEVICES`，引擎直接使用 `device=gpu:1`，让 CUDA/ONNX 与 llama.cpp Vulkan 都按物理卡编号命中 `cuda:1`。",
+        "每个模型使用独立子进程。实际设备和后端见各模型的结果。",
         "",
         "| 模型 | 状态 | 峰值内存 MiB | 峰值进程显存 MiB | 峰值整卡显存增量 MiB | 初始化 s | Prompt s | 首包 s | 合成 s | 音频 s |",
         "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",

@@ -270,6 +270,8 @@ class BreezeRuntime:
         audio_encoder_backend: 参考音频编码器后端（``auto`` / ``cpu`` / ``cuda``）。
     """
 
+    _apple_worker = None
+
     def __init__(
         self,
         *,
@@ -397,9 +399,11 @@ class BreezeRuntime:
             asset_count=len(bundle.asset_paths),
             compat_fingerprint=compat_fp,
             metadata={
-                "gguf_backend": self.gguf_backend,
+                "gguf_backend": self.backend_status.llama_backend or "mlx",
                 "onnx_backend": self.onnx_backend,
                 "precision_policy": self.precision.value,
+                "precision": self.precision.value,
+                "mlx_stages": ",".join(self.backend_status.mlx_stages),
                 "text_encoder_backend": self.text_encoder_backend,
                 "text_encoder_bf16": str(bool(self._text_encoder and self._text_encoder.uses_bf16)).lower(),
                 "audio_encoder_backend": self.audio_encoder_backend,
@@ -549,6 +553,10 @@ class BreezeRuntime:
             use_tf32=self.precision_config.use_tf32,
         )
 
+        if self.precision is PrecisionPolicy.APPLE_MIXED:
+            self._init_apple_stages()
+            return
+
         # 一次性按默认最大生成长度计算初始每分支上下文容量（1280），消除 warmup 与首次请求的上下文销毁重建。
         default_per_seq = ((BREEZE_TTS_2_GGUF_SPEC.max_new_tokens + 255) // 256 + 1) * 256
         initial_per_seq = min(self.n_ctx, default_per_seq)
@@ -620,6 +628,29 @@ class BreezeRuntime:
         # CUDA Graph 捕获处于全局模式，禁止其他线程同时向同卡提交 cudaStreamSynchronize，
         # 因此必须在所有模型加载汇合后再独占执行双图预捕获。
         assert self._pipeline is not None
+        self._pipeline.warmup_vocoder()
+
+    def _init_apple_stages(self) -> None:
+        from ...backends.apple.breeze_backbone import BreezeBackbone
+        from ...backends.apple.breeze_depth import BreezeDepth
+        from ...backends.apple.breeze_text import BreezeTextEncoder
+        from ...backends.apple.inference_thread import InferenceThread
+
+        if not self._has_full_cpu_text_asset or self._split_head_paths:
+            raise ValueError("apple_mixed 需要完整的 Breeze 原始 GGUF 和 text_encoder.onnx，拆分包请用 lossless")
+        self._apple_worker = worker = InferenceThread("breeze")
+        self.default_chunk_options = {"first_chunk_frames": 2, "chunk_frames": 1}
+        self._tokenizer = Tokenizer.from_file(str(self.ckpt / "tokenizer.json"))
+        self._init_lightweight_ops()
+        self.text_encoder_backend = "mlx"
+        self._text_encoder = worker.call(BreezeTextEncoder, self.ckpt / "text_encoder.onnx", worker)
+        self._backbone_stage = worker.call(BreezeBackbone, self.ckpt / "backbone.gguf", self.n_ctx, worker)
+        self._depth_stage = worker.call(BreezeDepth, self.ckpt / "depth.gguf")
+        self._vocoder = BreezeStreamingVocoder(self.ckpt / "decoder_step.onnx", backend="mlx")
+        self._pipeline = UnifiedStreamingPipeline(
+            self._vocoder, max_inflight_chunks=1, thread_name_prefix="breeze-vocoder",
+            frame_executor=worker.executor,
+        )
         self._pipeline.warmup_vocoder()
 
     def _init_lightweight_ops(self) -> None:
@@ -838,8 +869,9 @@ class BreezeRuntime:
         if self._depth_conditioner_fallback is not None:
             sessions["depth_conditioner"] = self._depth_conditioner_fallback.providers
         return BackendStatus(
-            llama_backend=self.gguf_backend,
-            llama_device_id=self.llama_device_id if self.gguf_backend != "cpu" else None,
+            llama_backend=self.gguf_backend if self._apple_worker is None else None,
+            llama_device_id=self.llama_device_id if self.gguf_backend != "cpu" and self._apple_worker is None else None,
+            mlx_stages=("text_encoder", "backbone", "depth", "vocoder") if self._apple_worker is not None else (),
             onnx_backend=self.onnx_backend,
             onnx_device_id=self.onnx_device_id if self.onnx_backend != "cpu" else None,
             onnx_sessions=sessions,
@@ -892,8 +924,17 @@ class BreezeRuntime:
                 self.backend_status = self._build_backend_status()
 
             waveform = np.ascontiguousarray(audio, dtype=np.float32).reshape(1, -1)
-            output = self._audio_encoder_runner.run({"audio": waveform}, keep_outputs_on_device=False)
-            return np.ascontiguousarray(output["codes"][0], dtype=np.int64)
+            try:
+                output = self._audio_encoder_runner.run({"audio": waveform}, keep_outputs_on_device=False)
+                codes = np.ascontiguousarray(output["codes"][0], dtype=np.int64)
+                return codes.copy() if self._apple_worker is not None else codes
+            finally:
+                if self._apple_worker is not None:
+                    # 只有创建音色才需要原始参考编码器。解除 ORT 对工作区和权重的引用。
+                    self._audio_encoder_runner.close()
+                    self._audio_encoder_runner = None
+                    self._audio_encoder_providers = ()
+                    self.backend_status = self._build_backend_status()
 
     def prepare_reference(self, voice: VoiceProfile, *, adapters: Sequence[MountedAdapter] = ()) -> None:
         """在角色准备阶段提前编码参考并预热主干 KV 前缀，首句克隆直接热命中。
@@ -964,7 +1005,9 @@ class BreezeRuntime:
 
     def warmup_for_init(self) -> None:
         """在初始化阶段最小化预热 CUDA 文本、主干与 CFG=1/4 两种深度分支形状。"""
-        if self._warmed_up or self.gguf_backend != "cuda" or self.onnx_backend != "cuda":
+        if self._warmed_up:
+            return
+        if self._apple_worker is None and (self.gguf_backend != "cuda" or self.onnx_backend != "cuda"):
             return
         if self._closed:
             return
@@ -987,7 +1030,7 @@ class BreezeRuntime:
                         instruction="声音清晰自然。",
                         cfg_scale=scale,
                         max_new_tokens=1,
-                        do_sample=False,
+                        do_sample=self._apple_worker is not None,
                         seed=0,
                         stream=False,
                     )
@@ -1010,6 +1053,10 @@ class BreezeRuntime:
         """将音色绑定的 GGUF LoRA 预载入 LRU 句柄池，消除首次热切磁盘与显存拷贝抖动。"""
         with self._exclusive_guard("preload_adapters"):
             self._ensure_open()
+            if self._apple_worker is not None:
+                from ...backends.apple import check_no_adapters
+
+                return check_no_adapters(mounts)
             for mount in mounts:
                 if mount.format != "gguf_lora" or round(mount.scale, 4) == 0.0:
                     continue
@@ -1346,6 +1393,10 @@ class BreezeRuntime:
         assert self._depth_stage is not None
         batch_size = len(seq_ids)
         condition = self._project_depth_condition(backbone_hidden)
+        if self._apple_worker is not None:
+            return self._apple_worker.call(
+                self._depth_stage.frame, condition, first_code, sampler, depth_params,
+            )
 
         # 命中 streamvox_core 且已拆头（非 STRICT_FP32 档）时，合并 [condition, first_code_emb] 走单次 C 紧循环。
         if (
@@ -1431,6 +1482,10 @@ class BreezeRuntime:
     def _mount_adapters_locked(self, mounts: Sequence[MountedAdapter], *, speaker_slot: str) -> None:
         """在持锁状态下同步热切换 Backbone/Depth GGUF LoRA 与轻量软嵌入锚点。"""
         assert self._backbone_stage is not None and self._depth_stage is not None
+        if self._apple_worker is not None:
+            from ...backends.apple import check_no_adapters
+
+            return check_no_adapters(mounts)
         self._backbone_stage.mount_adapters(mounts)
         self._depth_stage.mount_adapters(mounts)
 
@@ -1584,6 +1639,9 @@ class BreezeRuntime:
             self._native_core = None
             self._tokenizer = None
         finally:
+            if self._apple_worker is not None:
+                self._apple_worker.close()
+                self._apple_worker = None
             self._lock.release()
 
 

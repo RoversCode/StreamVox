@@ -10,7 +10,13 @@ import tarfile
 from zipfile import ZipFile
 
 from .build_matrix import PACKAGE_VERSION, find_target
-from .native_assets import NATIVE_DLL_SHA256, native_manifest
+from .native_assets import (
+    NATIVE_DLL_SHA256,
+    macos_library_names,
+    macos_native_manifest,
+    native_manifest,
+    validate_macos_directory,
+)
 from .release_artifacts import sha256_file
 
 
@@ -94,8 +100,40 @@ def audit_wheel(wheel_path: Path, project_root: Path) -> dict:
         审计通过后的源码与原生库数量。
     """
     target = find_target("windows", "3.12")
-    if wheel_path.name != target.wheel_filename:
+    return _audit_wheel(
+        wheel_path, project_root, version=PACKAGE_VERSION,
+        tag=f"{target.python_tag}-{target.abi_tag}-{target.platform_tag}",
+    )
+
+
+def _verify_macos_payload(hashes, sources, native):
+    """核查安装后的文件全集，阻止其他机器的库和本地模型混入。"""
+    expected = dict(sources)
+    expected.update({f"streamvox/bin/{name}": digest for name, digest in native.items()})
+    manifest = "streamvox/bin/native-manifest.json"
+    actual = {k: v for k, v in hashes.items() if ".dist-info/" not in k and k != manifest}
+    if actual != expected:
+        mismatch = sorted(k for k in actual.keys() | expected.keys() if actual.get(k) != expected.get(k))
+        raise ValueError(f"macOS wheel 与源码或动态库清单不一致 {mismatch}")
+
+
+def audit_macos_wheel(wheel_path: Path, project_root: Path, *, arch: str, version: str = PACKAGE_VERSION) -> dict:
+    """只接受与目标架构和已验证的原生归档一致的 macOS wheel。"""
+    macos_library_names(arch)
+    return _audit_wheel(
+        wheel_path, project_root, version=version, tag=f"cp312-none-macosx_15_0_{arch}", macos_arch=arch,
+    )
+
+
+def _audit_wheel(wheel_path, project_root, *, version, tag, macos_arch=None):
+    if wheel_path.name != f"streamvox-{version}-{tag}.whl":
         raise ValueError("wheel 文件名与本次版本或平台不一致。")
+    expected_manifest = native_manifest()
+    if macos_arch is not None:
+        directory = project_root / "streamvox/bin"
+        validate_macos_directory(directory, macos_arch)
+        native = {name: sha256_file(directory / name) for name in macos_library_names(macos_arch)}
+        expected_manifest = macos_native_manifest(macos_arch, native)
     hashes = {}
     licenses = {}
     with ZipFile(wheel_path) as archive:
@@ -116,9 +154,9 @@ def audit_wheel(wheel_path: Path, project_root: Path) -> dict:
         metadata_member = next(name for name in archive.namelist() if name.endswith(".dist-info/METADATA"))
         wheel = Parser().parsestr(archive.read(wheel_member).decode("utf-8"))
         metadata = Parser().parsestr(archive.read(metadata_member).decode("utf-8"))
-        if wheel.get_all("Tag") != ["cp312-none-win_amd64"] or wheel.get("Root-Is-Purelib") != "false":
-            raise ValueError("wheel 元数据必须声明 Windows 平台且无 Python 扩展接口依赖。")
-        if metadata.get("Version") != PACKAGE_VERSION or metadata.get("License-Expression") != "Apache-2.0":
+        if wheel.get_all("Tag") != [tag] or wheel.get("Root-Is-Purelib") != "false":
+            raise ValueError(f"wheel 平台或 Python 扩展接口与 {tag} 不匹配。")
+        if metadata.get("Version") != version or metadata.get("License-Expression") != "Apache-2.0":
             raise ValueError("wheel 元数据的版本或开源许可证不正确。")
         if {value.strip() for value in metadata.get("Requires-Python", "").split(",")} != {">=3.12", "<3.13"}:
             raise ValueError("wheel 必须只声明已经验收的 Python 3.12 范围。")
@@ -126,14 +164,21 @@ def audit_wheel(wheel_path: Path, project_root: Path) -> dict:
                for value in metadata.get_all("Requires-Dist", []) + metadata.get_all("Provides-Extra", [])):
             raise ValueError("wheel 元数据仍然包含收费授权依赖。")
         manifest_path = next(name for name in archive.namelist() if name.endswith("streamvox/bin/native-manifest.json"))
-        if json.loads(archive.read(manifest_path)) != native_manifest():
+        if json.loads(archive.read(manifest_path)) != expected_manifest:
             raise ValueError("wheel 原生资产来源清单不正确。")
     sources = source_files(project_root)
-    _verify_payload(hashes, sources)
+    if macos_arch is None:
+        _verify_payload(hashes, sources)
+        native_count = len(NATIVE_DLL_SHA256)
+    else:
+        config = project_root / "streamvox/families/config"
+        configs = {p.relative_to(project_root).as_posix(): sha256_file(p) for p in config.glob("*.yaml")}
+        _verify_macos_payload(hashes, {**sources, **configs}, native)
+        native_count = len(native)
     for path, digest in license_files(project_root).items():
         if licenses.get(path) != digest:
             raise ValueError(f"wheel 缺少或修改了许可材料：{path}")
-    return {"readable_modules": len(sources), "native_libraries": len(NATIVE_DLL_SHA256)}
+    return {"readable_modules": len(sources), "native_libraries": native_count}
 
 
 def audit_sdist(sdist_path: Path, project_root: Path) -> dict:

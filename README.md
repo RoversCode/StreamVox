@@ -4,7 +4,7 @@ StreamVox 是一个本地运行的 Python 流式语音合成（TTS）库。传�
 
 运行时只依赖 `llama.cpp` 和 ONNX Runtime，**不需要安装 PyTorch**。首次按模型名调用时会自动从 ModelScope 下载并校验权重，之后全程离线运行。
 
-当前发行版本为 **2.1.2（CPython 3.12）**，Windows x64 提供预编译 wheel，Linux x86_64 可直接从源码运行。SDK 自有代码采用 Apache-2.0，模型权重按各自许可条款使用。[SDK 许可证](LICENSE) · [模型许可](docs/model-licenses.md)
+当前发行版本为 **2.1.2（CPython 3.12）**，Windows x64 提供预编译 wheel，Linux x86_64 可直接从源码运行。当前分支也支持 [macOS 15+ 的 Apple Silicon GPU](docs/macos.md)，可从源码构建本地 wheel。SDK 自有代码采用 Apache-2.0，模型权重按各自许可条款使用。[SDK 许可证](LICENSE) · [模型许可](docs/model-licenses.md)
 
 ## 文档导航
 
@@ -59,7 +59,11 @@ StreamVox 是一个本地运行的 Python 流式语音合成（TTS）库。传�
 
 ## 安装
 
-### Windows（推荐，预编译 wheel）
+### macOS（Apple Silicon）
+
+使用原生 arm64 CPython 3.12。安装 macOS 构建后，`TTSEngine(model=...)` 自动选择 Metal 和 MLX。已有模型可直接指定本地目录。详见 [安装、GPU 分工和流式延迟测量](docs/macos.md)。
+
+### Windows（预编译 wheel）
 
 使用 [uv](https://docs.astral.sh/uv/) 创建隔离的 CPython 3.12 环境：
 

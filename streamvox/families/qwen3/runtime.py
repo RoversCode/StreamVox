@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import closing
 import hashlib
 import json
 import os
@@ -215,6 +216,7 @@ class Qwen3Runtime:
         self.tokenizer: Tokenizer | None = None
         self.assets: Qwen3Assets | None = None
         self.prompt_builder: Qwen3PromptBuilder | None = None
+        self._reference_paths: tuple[Path, Path] | None = None
         self.codec_encoder: Qwen3CodecEncoder | None = None
         self.speaker_encoder: Qwen3SpeakerEncoder | None = None
         self.talker_model: LlamaModel | None = None
@@ -288,13 +290,17 @@ class Qwen3Runtime:
         self.assets = Qwen3Assets(core_dir, gpu_ops=self.gpu_ops)
         self.prompt_builder = Qwen3PromptBuilder(self.tokenizer, self.assets)
 
+        apple = self.precision is PrecisionPolicy.APPLE_MIXED
         codec_enc_path = ckpt_dir / paths.codec_encoder_filename
-        if codec_enc_path.is_file():
-            self.codec_encoder = Qwen3CodecEncoder(codec_enc_path)
-
         spk_enc_path = core_dir / paths.speaker_encoder_filename
-        if spk_enc_path.is_file():
-            self.speaker_encoder = Qwen3SpeakerEncoder(spk_enc_path, sample_rate=self.sample_rate)
+        if apple:
+            # 读取已有音色时不启动参考音频和说话人编码器。
+            self._reference_paths = codec_enc_path, spk_enc_path
+        else:
+            if codec_enc_path.is_file():
+                self.codec_encoder = Qwen3CodecEncoder(codec_enc_path)
+            if spk_enc_path.is_file():
+                self.speaker_encoder = Qwen3SpeakerEncoder(spk_enc_path, sample_rate=self.sample_rate)
 
         talker_path = core_dir / paths.talker_filename
         predictor_path = core_dir / paths.predictor_filename
@@ -408,14 +414,15 @@ class Qwen3Runtime:
             cuda_stream=self._cuda_stream,
             sample_rate=self.sample_rate,
             chunk_size=self.config.chunk_size,
+            use_mlx=apple,
         )
         self.pipeline = UnifiedStreamingPipeline(
             self.vocoder,
-            max_inflight_chunks=2,
+            max_inflight_chunks=1 if apple else 2,
             thread_name_prefix="streamvox-qwen3-vocoder",
         )
 
-        onnx_sessions: dict[str, tuple[str, ...]] = {"decoder": self.vocoder.providers}
+        onnx_sessions: dict[str, tuple[str, ...]] = {} if apple else {"decoder": self.vocoder.providers}
         if self.codec_encoder is not None:
             onnx_sessions["codec_encoder"] = self.codec_encoder.providers
         if self.speaker_encoder is not None:
@@ -427,6 +434,7 @@ class Qwen3Runtime:
             onnx_backend=onnx_res.backend,
             onnx_device_id=onnx_res.device_index,
             onnx_sessions=onnx_sessions,
+            mlx_stages=("codec_decoder",) if apple else (),
         )
 
         compat_fp = validation.compat_fingerprint or _compute_compat_fingerprint(
@@ -443,6 +451,7 @@ class Qwen3Runtime:
                 "precision": self.precision.value,
                 "n_ctx": str(self.config.n_ctx),
                 "chunk_size": str(self.config.chunk_size),
+                "mlx_stages": ",".join(self.backend_status.mlx_stages),
                 "predictor_mode": "split_heads" if self.predictor.using_split_heads else "slice_2048",
                 "native_core": str(self.native_core is not None).lower(),
                 "fast_verified": str(validation.fast_verified).lower(),
@@ -638,11 +647,19 @@ class Qwen3Runtime:
         self._acquire_request_lock("extract_voice_features")
         try:
             self._require_open()
-            if self.codec_encoder is None or self.speaker_encoder is None:
-                raise RuntimeError("Qwen3 create_voice 需要同时加载 CodecEncoder 与 SpeakerEncoder。")
             assert self.pipeline is not None
-            prompt_codes = self.codec_encoder.encode(wav)
-            speaker_embedding = self.speaker_encoder.encode(wav)
+            if self._reference_paths is not None:
+                # 逐个释放临时会话，复制少量特征，避免输出张量继续持有整个 ORT 工作区。
+                codec_path, speaker_path = self._reference_paths
+                with closing(Qwen3CodecEncoder(codec_path)) as codec:
+                    prompt_codes = codec.encode(wav).copy()
+                with closing(Qwen3SpeakerEncoder(speaker_path, sample_rate=self.sample_rate)) as speaker:
+                    speaker_embedding = speaker.encode(wav).copy()
+            else:
+                if self.codec_encoder is None or self.speaker_encoder is None:
+                    raise RuntimeError("Qwen3 create_voice 需要同时加载 CodecEncoder 与 SpeakerEncoder。")
+                prompt_codes = self.codec_encoder.encode(wav)
+                speaker_embedding = self.speaker_encoder.encode(wav)
             _audio, state_snapshot = self.pipeline.prewarm_vocoder(
                 np.asarray(prompt_codes, dtype=np.int64),
                 initial_state=None,
@@ -727,8 +744,12 @@ class Qwen3Runtime:
         if icl and (prompt_codes is None or np.asarray(prompt_codes).size == 0):
             raise ValueError("启用 icl=True 需要音色资产提供非空 prompt_codes。")
 
+        apple = self.precision is PrecisionPolicy.APPLE_MIXED
+        if apple and first_chunk_frames is None:
+            # 4 帧为预读区，另积累 3 帧用于首包播放。
+            first_chunk_frames = 7
         chunk_policy = ChunkPolicy(
-            steady_frames=self.config.chunk_size,
+            steady_frames=4 if apple else self.config.chunk_size,
             first_chunk_frames=None if first_chunk_frames is None else int(first_chunk_frames),
         )
 
@@ -810,7 +831,7 @@ class Qwen3Runtime:
                         chunk_policy=chunk_policy,
                         initial_vocoder_state=initial_vocoder_state,
                         telemetry=seg_telemetry,
-                        emit_empty_final_flush=False,
+                        emit_empty_final_flush=apple,
                         stream_started_at=seg_start,
                     ):
                         if not first_chunk_recorded and telemetry is not None:

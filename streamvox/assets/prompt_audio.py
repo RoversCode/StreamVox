@@ -3,11 +3,42 @@
 from __future__ import annotations
 
 import hashlib
+import math
 from pathlib import Path
 
 import numpy as np
 
 from .voice_bundle import VoiceReference
+
+
+def read_audio_file(path: Path) -> tuple[np.ndarray, int]:
+    """优先直读音频。其他格式沿用 audioread 的小端 PCM16，输出采样点在前。"""
+    import soundfile as sf
+
+    try:
+        return sf.read(str(path), dtype="float32", always_2d=False)
+    except sf.SoundFileRuntimeError:
+        import audioread
+
+        with audioread.audio_open(str(path)) as reader:
+            frames = np.frombuffer(b"".join(reader), dtype="<i2")
+            audio = frames.astype(np.float32) / 32768.0
+            if reader.channels > 1:
+                audio = audio.reshape(-1, reader.channels)
+            return audio, int(reader.samplerate)
+
+
+def resample_channel(samples: np.ndarray, *, orig_sr: int, target_sr: int) -> np.ndarray:
+    """用 librosa 同款 HQ 内核与补齐规则重采样单声道，避免导入整套分析依赖。"""
+    import soxr
+
+    if orig_sr == target_sr:
+        return samples
+    size = math.ceil(len(samples) * (target_sr / orig_sr))
+    converted = soxr.resample(samples, orig_sr, target_sr, quality="soxr_hq")
+    if len(converted) < size:
+        return np.pad(converted, (0, size - len(converted)))
+    return converted[:size]
 
 
 def normalize_prompt_audio(audio: np.ndarray) -> np.ndarray:
@@ -105,15 +136,7 @@ def load_and_resample_audio(
 
     if audio_path is not None:
         resolved_path = Path(audio_path).expanduser().resolve()
-        # 优先使用 soundfile 直读 WAV/FLAC/OGG，避免无重采样场景触发 librosa/audioread 冷启动开销。
-        import soundfile as sf
-
-        try:
-            loaded, input_rate = sf.read(str(resolved_path), dtype="float32", always_2d=False)
-        except Exception:
-            import librosa
-
-            loaded, input_rate = librosa.load(str(resolved_path), sr=None, mono=False)
+        loaded, input_rate = read_audio_file(resolved_path)
         raw_audio = np.asarray(loaded, dtype=np.float32)
         orig_sr = int(input_rate)
     else:
@@ -127,9 +150,7 @@ def load_and_resample_audio(
 
     mono = normalize_prompt_audio(raw_audio)
     if orig_sr != target_sample_rate:
-        import librosa
-
-        mono = librosa.resample(mono, orig_sr=orig_sr, target_sr=target_sample_rate)
+        mono = resample_channel(mono, orig_sr=orig_sr, target_sr=target_sample_rate)
         mono = normalize_prompt_audio(mono)
 
     if mono.size == 0 or not np.isfinite(mono).all():

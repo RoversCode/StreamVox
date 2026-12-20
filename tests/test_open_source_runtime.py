@@ -283,6 +283,8 @@ def test_windows_home_uses_appdata(tmp_path, monkeypatch):
     """未设置自定义目录时继续使用 Windows 用户应用数据目录。"""
     monkeypatch.delenv("STREAMVOX_HOME", raising=False)
     monkeypatch.setenv("APPDATA", str(tmp_path))
+    import os
+    monkeypatch.setattr("streamvox.paths.os", SimpleNamespace(name="nt", environ=os.environ))
 
     assert get_streamvox_home() == tmp_path / "StreamVox"
 

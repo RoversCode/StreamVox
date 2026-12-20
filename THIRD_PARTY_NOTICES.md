@@ -4,7 +4,7 @@ StreamVox 自有代码采用 Apache-2.0，署名为 StreamVox Developers。一�
 
 ## 原生库
 
-原生库是由 Python 加载的已编译计算代码。Windows 安装包（wheel）携带 llama.cpp / ggml 的 CPU、CUDA、Vulkan 运行库及所需文件，用于执行 GGUF 模型的计算。
+原生库是由 Python 加载的已编译计算代码。Windows 安装包（wheel）携带 llama.cpp / ggml 的 CPU、CUDA、Vulkan 运行库及所需文件，用于执行 GGUF 模型的计算。macOS arm64 构建携带 [llama.cpp b8683](https://github.com/ggml-org/llama.cpp/releases/tag/b8683) 的 ggml、Metal、Accelerate 等动态库，适用同一份 MIT 许可。
 
 | 组件 | 原始来源 | 许可与随包副本 |
 | --- | --- | --- |
@@ -12,13 +12,13 @@ StreamVox 自有代码采用 Apache-2.0，署名为 StreamVox Developers。一�
 | LLVM / OpenMP 运行库 | [LLVM OpenMP](https://openmp.llvm.org/)，采用 conda-forge 的 LLVM OpenMP 15.0.5 公开构建 | Apache-2.0 with LLVM-exception，保留原文及例外条款。[原文副本](third_party/licenses/llvm-OpenMP.txt) |
 | NVIDIA CUDA 运行依赖 | 通过 `llama-cuda`、`onnx-cuda` 依赖组安装的 NVIDIA 包 | 按 NVIDIA 自有条款使用与分发。[CUDA EULA](https://docs.nvidia.com/cuda/eula/index.html) |
 
-项目的原生资产准备流程采用 conda-forge LLVM 包中的 `libomp.dll` 替换官方 llama.cpp 归档所带的 OpenMP 运行库。保存时使用 ggml 导入的文件名 `libomp140.x86_64.dll`，使加载器能找到该运行库。准备工具固定归档和每个 DLL 的 SHA256，并在 `native-manifest.json` 中记录替换来源。
+Windows 原生资产准备流程采用 conda-forge LLVM 包中的 `libomp.dll` 替换官方 llama.cpp 归档所带的 OpenMP 运行库。保存时使用 ggml 导入的文件名 `libomp140.x86_64.dll`，使加载器能找到该运行库。准备工具固定归档和每个 DLL 的 SHA256，并在 `native-manifest.json` 中记录替换来源。
 
 发行记录保存具体原生库版本与文件摘要。维护者重新编译、替换或增减运行库时，应同步来源和适用的许可证副本。Python 源码中的 ctypes 绑定负责调用这些原生接口。
 
 ## Python 运行依赖
 
-ONNX Runtime 执行 ONNX 计算图，NumPy 和 SoundFile 等依赖负责数组与音频处理，ModelScope 负责模型仓库访问。安装器分别取得这些 Python 发行包，它们的 LICENSE 和 NOTICE 由各自发行包携带。准确依赖和锁定版本见项目配置。[pyproject.toml](pyproject.toml) · [uv.lock](uv.lock)
+Apple Silicon 通过 [MLX](https://github.com/ml-explore/mlx) 与 mlx-metal（MIT）调用 Metal。ONNX Runtime 执行 ONNX 计算图，NumPy 和 SoundFile 等依赖负责数组与音频处理，ModelScope 负责模型仓库访问。安装器分别取得这些 Python 发行包，它们的 LICENSE 和 NOTICE 由各自发行包携带。准确依赖和锁定版本见项目配置。[pyproject.toml](pyproject.toml) · [uv.lock](uv.lock)
 
 SDK 的正常运行使用 llama.cpp 与 ONNX Runtime。需要 Torch、torchaudio、torchvision 的参考导出和数值对照工具使用独立开发环境，并按各自依赖的原始条款使用。
 

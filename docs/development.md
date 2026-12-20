@@ -38,6 +38,10 @@ tests/                       # 分层单测、原生核心桥接、家族单测�
 docs/                        # 使用指南、模型指南、进阶优化、架构文档与实测记录
 ```
 
+## macOS 开发环境
+
+Apple Silicon 支持从源码运行及本地 wheel 打包。参见 [macOS 指南](macos.md)。Mac 归档按目标架构单独构建和核验，Windows 发布流程保持原有平台检查。
+
 ## Windows 开发环境
 
 在仓库根目录同步 CPython 3.12 依赖并恢复固定版本原生 DLL：
@@ -63,7 +67,7 @@ SDK 运行环境始终保持**无 PyTorch 依赖**（由 `tests/test_no_torch_ru
 
 ## Linux 源码环境
 
-Linux x86_64 使用 `uv sync --no-install-project` 安装依赖（当前 `setup.py` 仅在 Windows 构建 wheel），直接从仓库根目录导入源码。预编译 `.so` 共享库下载见 [README Linux 安装](../README.md#linux-x86_64从源码运行)。
+Linux x86_64 使用 `uv sync --no-install-project` 安装依赖（Linux 通过共享库运行源码），直接从仓库根目录导入源码。预编译 `.so` 共享库下载见 [README Linux 安装](../README.md#linux-x86_64从源码运行)。
 
 ```bash
 uv sync --locked --python 3.12 --managed-python --extra cpu --group dev --no-install-project

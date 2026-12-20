@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from functools import partial
 import os
 from pathlib import Path
 import threading
@@ -178,6 +179,10 @@ class MossTTSNanoRuntime:
                 )
                 is_llm_gpu = llama_res.backend != "cpu"
             else:
+                if self.precision is PrecisionPolicy.APPLE_MIXED:
+                    logger.warning(
+                        "[Moss Nano] 当前模型包仅使用原版 ONNX。需要 Metal 时请加载含 ckpt/gguf 的完整模型包。"
+                    )
                 self.execution_mode = "onnx"
                 is_llm_gpu = onnx_res.backend != "cpu"
 
@@ -197,8 +202,13 @@ class MossTTSNanoRuntime:
                 enable_mem_pattern=True,
                 use_tf32=use_tf32,
             )
-            encode_runner = OrtGraphRunner(codec_dir / self.bundle.codec_meta["files"]["encode"], encode_cfg)
-            encoder = MossAudioEncoder(bundle=self.bundle, codec_encode_runner=encode_runner)
+            make_encoder = partial(OrtGraphRunner, codec_dir / self.bundle.codec_meta["files"]["encode"], encode_cfg)
+            transient = self.gguf_assets is not None and self.precision is PrecisionPolicy.APPLE_MIXED
+            encoder = MossAudioEncoder(
+                bundle=self.bundle,
+                codec_encode_runner=None if transient else make_encoder(),
+                codec_encode_factory=make_encoder if transient else None,
+            )
             self.prompt_builder = MossPromptBuilder(bundle=self.bundle, encoder=encoder)
 
             if self.gguf_assets is not None:
@@ -219,6 +229,7 @@ class MossTTSNanoRuntime:
             else:
                 self.runner = MossOnnxRunner(
                     bundle=self.bundle,
+                    shared_onnx=self.precision is PrecisionPolicy.APPLE_MIXED,
                     config=self.config,
                     backend=onnx_res.backend,
                     device_id=onnx_device_id,
@@ -237,7 +248,9 @@ class MossTTSNanoRuntime:
             )
             self.pipeline = UnifiedStreamingPipeline(
                 self.vocoder,
-                max_inflight_chunks=self.config.max_inflight_chunks,
+                max_inflight_chunks=(
+                    1 if self.precision is PrecisionPolicy.APPLE_MIXED else self.config.max_inflight_chunks
+                ),
                 thread_name_prefix="streamvox-moss-vocoder",
             )
 
@@ -248,9 +261,10 @@ class MossTTSNanoRuntime:
 
             # 初始化阶段一次性构建静态后端事实快照，彻底杜绝热路径反射遍历。
             onnx_sessions: dict[str, tuple[str, ...]] = {
-                "codec_encode": encoder.providers,
                 "codec_decode_step": self.vocoder.providers,
             }
+            if encoder.providers:
+                onnx_sessions["codec_encode"] = encoder.providers
             if isinstance(self.runner, MossOnnxRunner):
                 onnx_sessions.update(self.runner.session_providers)
 
@@ -271,6 +285,9 @@ class MossTTSNanoRuntime:
                 metadata={
                     "model_dir": str(self.bundle_root),
                     "engine_mode": self.execution_mode,
+                    "shared_onnx": str(
+                        self.execution_mode == "onnx" and self.precision is PrecisionPolicy.APPLE_MIXED
+                    ).lower(),
                     "llama_backend": str(self.backend_status.llama_backend or "none"),
                     "onnx_backend": str(self.backend_status.onnx_backend or "none"),
                     "sample_rate": str(self.sample_rate),

@@ -21,9 +21,13 @@ def main() -> int:
     parser.add_argument("--reference-text", default="", help="与参考音频内容一致的转写文本。")
     parser.add_argument("--text", required=True, help="需要合成的文本。")
     parser.add_argument("--output", type=Path, default=Path("output.wav"), help="输出 WAV 文件路径。")
-    parser.add_argument("--device", default="cpu", help="auto、cpu、gpu 或 gpu:设备编号。")
-    parser.add_argument("--llama-backend", choices=("cpu", "cuda", "vulkan", "metal"), default="cpu")
-    parser.add_argument("--onnx-provider", choices=("cpu", "directml", "cuda", "tensorrt"), default="cpu")
+    parser.add_argument("--device", default="auto", help="auto、cpu、gpu 或 gpu:设备编号。")
+    parser.add_argument("--llama-backend", choices=("cpu", "cuda", "vulkan", "metal"), default=None)
+    parser.add_argument("--onnx-provider", choices=("cpu", "directml", "cuda", "tensorrt"), default=None)
+    parser.add_argument(
+        "--precision", choices=("lossless", "strict_fp32", "native_bf16", "apple_mixed"),
+        default=None, help="原生 Apple Silicon 默认使用 apple_mixed，其他平台默认使用 lossless。",
+    )
     parser.add_argument("--stream-kwargs-json", default="{}", help="模型私有合成参数的 JSON 对象。")
     args = parser.parse_args()
 
@@ -57,11 +61,13 @@ def main() -> int:
     with TTSEngine(
         model=args.model,
         device=args.device,
+        precision=args.precision,
         llama_backend=args.llama_backend,
         onnx_provider=args.onnx_provider,
     ) as engine:
         if args.voice_bundle is not None:
-            voice = engine.register_voice(args.voice_bundle, preload_adapters=True)
+            voice = engine.register_voice(args.voice_bundle)
+            engine.preload_voice(voice)
         else:
             voice = engine.create_voice(
                 voice_id="example_voice",

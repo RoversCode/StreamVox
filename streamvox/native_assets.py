@@ -9,6 +9,8 @@ import json
 import os
 from pathlib import Path, PurePosixPath
 import shutil
+import platform
+import subprocess
 import sys
 import tarfile
 from tempfile import NamedTemporaryFile, TemporaryDirectory
@@ -329,6 +331,108 @@ def prepare_native_assets(cache_dir: Path, destination: Path) -> Path:
     return destination
 
 
+# 官方 macOS 发布包中只有 Apple Silicon 版本包含 Metal。
+_MACOS_BUILD = {
+    "arm64": ("arm64", "c00f88a97d289338e98d4ccf16ffeccd9aeb95afd7da84d1f79c96a7ccdfbbcb"),
+    "x86_64": ("x64", "95dc05176274b87ffb94b7214b8cd9b1326295a34bbc96e5e9d37dcfedb11f46"),
+}
+
+
+def macos_archive(arch: str) -> NativeArchive:
+    """按宿主机架构选用与 Python 绑定版本相同的 b8683 归档。"""
+    if arch not in _MACOS_BUILD:
+        raise ValueError(f"不支持的 macOS 架构 {arch!r}")
+    platform_id, digest = _MACOS_BUILD[arch]
+    name = f"llama-{LLAMA_TAG}-bin-macos-{platform_id}.tar.gz"
+    url = f"https://github.com/ggml-org/llama.cpp/releases/download/{LLAMA_TAG}/{name}"
+    return NativeArchive(name, url, digest)
+
+
+def macos_library_names(arch: str) -> tuple[str, ...]:
+    macos_archive(arch)
+    names = ("llama", "ggml", "ggml-base", "ggml-blas", "ggml-cpu", "ggml-rpc")
+    if arch == "arm64":
+        names += ("ggml-metal",)
+    return tuple(f"lib{name}.dylib" for name in names)
+
+
+def macos_native_manifest(arch: str, hashes: dict[str, str]) -> dict:
+    return {
+        "llama_tag": LLAMA_TAG,
+        "llama_commit": LLAMA_COMMIT,
+        "arch": arch,
+        "archive": asdict(macos_archive(arch)),
+        "files": hashes,
+    }
+
+
+def validate_macos_directory(directory: Path, arch: str) -> None:
+    """检查发布目录，只允许目标架构的 llama.cpp 依赖和来源清单。"""
+    names = macos_library_names(arch)
+    expected = {*names, "native-manifest.json"}
+    if not directory.is_dir() or {p.name for p in directory.iterdir()} != expected:
+        raise ValueError("macOS 动态库清单不全或混入其他平台文件")
+    if any(p.is_symlink() or not p.is_file() for p in directory.iterdir()):
+        raise ValueError("macOS 发行目录只能包含普通文件")
+    manifest = json.loads((directory / "native-manifest.json").read_text(encoding="utf-8"))
+    actual = {name: sha256_file(directory / name) for name in names}
+    for name, digest in actual.items():
+        if manifest.get("files", {}).get(name) != digest:
+            raise ValueError(f"macOS 动态库摘要不匹配：{name}")
+    if manifest != macos_native_manifest(arch, actual):
+        raise ValueError("macOS 原生资产来源或架构不匹配")
+
+
+def prepare_macos_assets(cache_dir: Path, destination: Path, arch: str) -> Path:
+    """从已校验归档提取动态库，改写相对加载路径，逐件签名，再安装到目标目录。"""
+    if sys.platform != "darwin":
+        raise RuntimeError("请在目标 Mac 上准备动态库")
+    names = macos_library_names(arch)
+    if destination.is_symlink():
+        raise ValueError("不能将动态库写入符号链接")
+    if destination.exists():
+        unknown = {p.name for p in destination.iterdir()} - set(names) - {"native-manifest.json"}
+        if unknown:
+            raise ValueError(f"原生库目标目录含未知文件：{sorted(unknown)}")
+    archive = download_archive(macos_archive(arch), cache_dir)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(prefix=".macos-", dir=destination.parent) as tmp:
+        staging = Path(tmp) / "bin"
+        staging.mkdir()
+        hashes = {}
+        with tarfile.open(archive) as bundle:
+            # wheel 不保留原始的多级符号链接。只取每个获准名称对应的唯一普通文件。
+            files = [m for m in bundle if m.isfile() and m.name.endswith(".dylib")]
+            for name in names:
+                stem = name.removesuffix(".dylib")
+                matches = [m for m in files if PurePosixPath(m.name).name.partition(".")[0] == stem]
+                if len(matches) != 1:
+                    raise ValueError(f"macOS 归档缺少或重复包含 {name}")
+                target = staging / name
+                with bundle.extractfile(matches[0]) as src, target.open("wb") as dst:
+                    shutil.copyfileobj(src, dst)
+                target.chmod(0o755)
+                subprocess.run(["/usr/bin/lipo", target, "-verify_arch", arch], check=True)
+                cmd = ["/usr/bin/install_name_tool", "-id", f"@loader_path/{name}"]
+                for dep in names:
+                    if dep != name:
+                        cmd.extend(["-change", f"@rpath/{dep[:-6]}.0.dylib", f"@loader_path/{dep}"])
+                subprocess.run([*cmd, target], check=True)
+                subprocess.run(["/usr/bin/codesign", "--force", "--sign", "-", target], check=True)
+                hashes[name] = sha256_file(target)
+        (staging / "native-manifest.json").write_text(
+            json.dumps(macos_native_manifest(arch, hashes), indent=2) + "\n", encoding="utf-8"
+        )
+        validate_macos_directory(staging, arch)
+        if destination.exists():
+            for file in staging.iterdir():
+                file.replace(destination / file.name)
+        else:
+            staging.rename(destination)
+    validate_macos_directory(destination, arch)
+    return destination
+
+
 def main() -> None:
     """准备公开来源的 Windows 三后端 DLL。"""
     parser = argparse.ArgumentParser(description="准备固定公开来源的 StreamVox 原生库。")
@@ -339,7 +443,10 @@ def main() -> None:
     cache_dir = args.cache_dir or project_root / ".artifacts/native" / LLAMA_TAG
     if not cache_dir.is_absolute():
         cache_dir = project_root / cache_dir
-    print(prepare_native_assets(cache_dir, project_root / "streamvox/bin"))
+    if sys.platform == "darwin":
+        print(prepare_macos_assets(cache_dir, project_root / "streamvox/bin", platform.machine()))
+    else:
+        print(prepare_native_assets(cache_dir, project_root / "streamvox/bin"))
 
 
 if __name__ == "__main__":

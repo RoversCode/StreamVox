@@ -284,6 +284,8 @@ class VoxCPM2GGUFRuntime:
         text_preprocess_config: 可选文本预处理配置覆盖。
     """
 
+    _apple_worker = None
+
     def __init__(
         self,
         *,
@@ -306,6 +308,9 @@ class VoxCPM2GGUFRuntime:
         self.config = load_voxcpm2_config()
         if n_ctx is not None:
             self.config.n_ctx = int(n_ctx)
+        elif self.precision is PrecisionPolicy.APPLE_MIXED:
+            # 双 LM 按实际输入自动扩容。短对话无需常驻两份 8192 位置的 KV。
+            self.config.n_ctx = min(1024, self.config.n_ctx)
 
         # 提前声明全部资源字段，确保半初始化异常也能由 shutdown() 安全逆序回收。
         self._closed = False
@@ -455,17 +460,22 @@ class VoxCPM2GGUFRuntime:
         assert self.vocoder is not None
         assert self.base_model is not None and self.residual_model is not None
 
+        sessions = {}
+        if self._apple_worker is None:
+            sessions["audio_encoder"] = tuple(self.audio_encoder_runner.providers)
+            sessions["audio_vae_decoder"] = tuple(self.vocoder.providers)
+            sessions["locenc"] = tuple(self.locenc_runner.providers)
+            sessions["locdit"] = tuple(self.locdit_base_runner.providers)
         self.backend_status = BackendStatus(
             llama_backend=self.gguf_backend,
             llama_device_id=None if self.gguf_backend == "cpu" else self.gguf_device_id,
-            onnx_backend=self.onnx_backend,
+            onnx_backend=self.onnx_backend if self._apple_worker is None else None,
             onnx_device_id=None if self.onnx_backend == "cpu" else self.onnx_device_id,
-            onnx_sessions={
-                "audio_encoder": tuple(self.audio_encoder_runner.providers),
-                "locenc": tuple(self.locenc_runner.providers),
-                "locdit": tuple(self.locdit_base_runner.providers),
-                "audio_vae_decoder": tuple(self.vocoder.providers),
-            },
+            onnx_sessions=sessions,
+            mlx_stages=(
+                ("audio_encoder", "locenc", "locdit", "audio_vae_decoder")
+                if self._apple_worker is not None else ()
+            ),
         )
 
         compat_fp = compute_voxcpm2_compat_fingerprint(
@@ -485,8 +495,9 @@ class VoxCPM2GGUFRuntime:
             metadata={
                 "bundle_root": str(self.bundle_root),
                 "precision": self.precision.value,
+                "mlx_stages": ",".join(self.backend_status.mlx_stages),
                 "gguf_backend": str(self.gguf_backend),
-                "onnx_backend": str(self.onnx_backend),
+                "onnx_backend": self.backend_status.onnx_backend or "mlx",
                 "locdit_asset": self.locdit_selected_path.name,
                 "locenc_asset": self.locenc_selected_path.name,
                 "init_seconds": f"{time.perf_counter() - init_started:.3f}",
@@ -498,11 +509,21 @@ class VoxCPM2GGUFRuntime:
         assert self.locenc_selected_path is not None and self.locdit_selected_path is not None
         assert self._linear_dims is not None
 
-        self.audio_encoder_runner = OrtGraphRunner(
-            self.assets.audio_encoder_onnx_path,
-            base_ort_cfg,
-            stream=self._compute_stream,
-        )
+        apple_decoder = None
+        if self.precision is PrecisionPolicy.APPLE_MIXED:
+            from ...backends.apple.inference_thread import InferenceThread
+            from ...backends.apple.voxcpm import DiffusionEstimator, LocalEncoder
+            from ...backends.apple.voxcpm_vae import AudioDecoder, AudioEncoder
+
+            self._apple_worker = worker = InferenceThread("voxcpm2")
+            self.audio_encoder_runner = worker.call(AudioEncoder, self.assets.audio_encoder_onnx_path, worker)
+            self.locenc_runner = worker.call(LocalEncoder, self.locenc_selected_path, worker)
+            self.locdit_base_runner = worker.call(DiffusionEstimator, self.locdit_selected_path, worker)
+            apple_decoder = worker.call(AudioDecoder, self.assets.audio_decoder_stateful_onnx_path)
+        else:
+            self.audio_encoder_runner = OrtGraphRunner(
+                self.assets.audio_encoder_onnx_path, base_ort_cfg, stream=self._compute_stream,
+            )
 
         if self.onnx_backend == "cuda":
             assert self._compute_stream is not None
@@ -531,7 +552,7 @@ class VoxCPM2GGUFRuntime:
                 # 同一 patch 的 9 步 Euler 中 mu/cond/dt 恒定，仅在首步执行 H2D。
                 constant_input_names=("mu", "cond", "dt"),
             )
-        else:
+        elif self._apple_worker is None:
             self.locenc_runner = OrtGraphRunner(self.locenc_selected_path, base_ort_cfg)
             self.locdit_base_runner = OrtGraphRunner(self.locdit_selected_path, base_ort_cfg)
 
@@ -569,11 +590,13 @@ class VoxCPM2GGUFRuntime:
             lora_manager=self._ort_lora_manager,  # type: ignore[arg-type]
             fixed_slot_estimator_path=self.assets.locdit_fixed_slot_onnx_path,
             base_runner=self.locdit_base_runner,
+            base_solver=self.locdit_base_runner.solve_euler if self._apple_worker is not None else None,
             fixed_slot_runner_factory=_build_fixed_slot_runner,
         )
 
         self.vocoder = AudioVAEStreamingVocoder(
             decoder_onnx_path=self.assets.audio_decoder_stateful_onnx_path,
+            runner=apple_decoder,
             metadata_path=self.assets.audio_vae_export_metadata_path,
             session_config=base_ort_cfg,
             patch_size=self.assets.patch_size,
@@ -584,8 +607,9 @@ class VoxCPM2GGUFRuntime:
         )
         self.pipeline = UnifiedStreamingPipeline(
             self.vocoder,
-            max_inflight_chunks=2,
+            max_inflight_chunks=1 if self._apple_worker is not None else 2,
             thread_name_prefix="voxcpm2-vocoder",
+            frame_executor=self._apple_worker.executor if self._apple_worker is not None else None,
         )
 
     def _init_llama_stages(self) -> None:
@@ -595,7 +619,7 @@ class VoxCPM2GGUFRuntime:
         kv_type = GGML_TYPE_F32 if self.precision == PrecisionPolicy.STRICT_FP32 else GGML_TYPE_F16
         n_ctx = int(self.config.n_ctx)
         n_batch = min(n_ctx, 2048)
-        n_ubatch = min(n_batch, 512)
+        n_ubatch = min(n_batch, 128 if self._apple_worker is not None else 512)
 
         self.base_model = LlamaModel(
             self.assets.base_lm_gguf_path,
@@ -1322,10 +1346,11 @@ class VoxCPM2GGUFRuntime:
             locenc_hidden = np.asarray(next(iter(outputs.values())), dtype=np.float32).reshape(1, -1)
         return self.gpu_ops.linear(LINEAR_ENC_TO_LM, locenc_hidden).reshape(-1)
 
-    @staticmethod
-    def _validate_adapter_stages(mounts: Sequence[MountedAdapter]) -> None:
+    def _validate_adapter_stages(self, mounts: Sequence[MountedAdapter]) -> None:
         """校验所有待挂载适配器均属于 VoxCPM2 声明的逻辑阶段。"""
         for mount in mounts:
+            if self._apple_worker is not None and mount.stage_id == "locdit":
+                raise ValueError("apple_mixed 不支持 LocDiT LoRA，请用 precision='lossless'")
             if mount.stage_id not in SUPPORTED_ADAPTER_STAGES:
                 raise ValueError(
                     f"voxcpm2-gguf 不支持的适配器阶段 {mount.stage_id!r}，允许值为 {SUPPORTED_ADAPTER_STAGES}。"
@@ -1411,6 +1436,9 @@ class VoxCPM2GGUFRuntime:
         ):
             self._safe_close_attr(attr)
 
+        if self._apple_worker is not None:
+            self._apple_worker.close()
+            self._apple_worker = None
         self.input_builder = None
         self.text_tokenizer = None
 

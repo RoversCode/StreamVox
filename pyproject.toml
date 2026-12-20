@@ -14,6 +14,7 @@ authors = [{name = "StreamVox Developers"}]
 classifiers = [
     "Development Status :: 4 - Beta",
     "Operating System :: Microsoft :: Windows",
+    "Operating System :: MacOS :: MacOS X",
     "Programming Language :: Python :: 3.12",
     "Topic :: Multimedia :: Sound/Audio :: Speech",
 ]
@@ -23,14 +24,21 @@ dependencies = [
     "hyperpyyaml>=1.2.3",
     "inflect==7.5.0",
     "langdetect==1.0.9",
-    "librosa==0.11.0",
+    "librosa==0.11.0; sys_platform != 'darwin'",
+    "audioread>=3,<4",
+    "scipy>=1.12,<2",
     "modelscope==1.30.0",
+    "onnxruntime==1.21.1; sys_platform == 'darwin'",
+    "mlx==0.33.0; sys_platform == 'darwin' and platform_machine == 'arm64'",
     "munch==4.0.0",
     "numpy>=2.2.0,<3.0.0",
     "requests>=2.32,<3",
+    "psutil>=7,<8; sys_platform == 'darwin'",
     "soundfile==0.13.1",
+    "soxr>=0.3.2,<2",
     "srt==3.5.3",
-    "sentencepiece>=0.1.99",
+    "sentencepiece>=0.1.99; sys_platform != 'darwin'",
+    "sentencepiece==0.2.1; sys_platform == 'darwin'",
     "tokenizers>=0.22.2",
 ]
 
@@ -64,9 +72,11 @@ onnx-cuda = [
 ]
 directml = ["onnxruntime-directml==1.21.1; sys_platform == 'win32'"]
 cpu = ["onnxruntime==1.21.1"]
+# 兼容已使用 streamvox[macos] 的安装命令。
+macos = []
 
 [dependency-groups]
-dev = ["pytest>=8,<10", "build>=1.2,<2", "packaging>=24.2", "setuptools>=77", "wheel>=0.45", "twine>=6,<7"]
+dev = ["librosa==0.11.0; sys_platform == 'darwin'", "pytest>=8,<10", "build>=1.2,<2", "packaging>=24.2", "setuptools>=77", "wheel>=0.45", "twine>=6,<7"]
 
 [tool.uv]
 conflicts = [

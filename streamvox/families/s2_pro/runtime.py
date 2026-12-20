@@ -108,6 +108,8 @@ class S2ProRuntime:
         model_spec: 可选模型规格覆盖，默认 ``S2_PRO_4B_GGUF_SPEC``。
     """
 
+    _apple_worker = None
+
     def __init__(
         self,
         request: RuntimeRequest,
@@ -217,6 +219,8 @@ class S2ProRuntime:
             raise FileNotFoundError(
                 f"S2-Pro 模型目录 {self.bundle_root} 缺少默认 Slow 模型：{self.paths['slow_gguf']}"
             )
+        if self.precision is PrecisionPolicy.APPLE_MIXED and self.subset_variant is not None:
+            raise ValueError("apple_mixed 需要原版 S2 GGUF 和词嵌入，外置子集头请用 lossless")
         self.assets = S2ProAssets(
             self.ckpt_root,
             num_codebooks=self.num_codebooks,
@@ -224,9 +228,12 @@ class S2ProRuntime:
         )
         self.codebook_size = self.assets.codebook_size
 
-        self._init_codec_and_pipeline()
-        self._init_ar_stages()
-        self._configure_slow_logit_mapping()
+        if self.precision is PrecisionPolicy.APPLE_MIXED:
+            self._init_apple_stages()
+        else:
+            self._init_codec_and_pipeline()
+            self._init_ar_stages()
+            self._configure_slow_logit_mapping()
 
         # 预分配单帧与 Fast 预填充复用缓冲，消除逐帧临时数组分配。
         self._slow_step_buf = np.empty((1, self.assets.text_embedding_dim), dtype=np.float32)
@@ -240,23 +247,29 @@ class S2ProRuntime:
         )
 
         assert self.codec_encoder is not None and self.vocoder is not None
-        self.backend_status = BackendStatus(
-            llama_backend=self.llama_resolution.backend,
-            llama_device_id=self.llama_resolution.gpu_index,
-            onnx_backend=self.onnx_resolution.backend,
-            onnx_device_id=self.onnx_resolution.device_index,
-            onnx_sessions={
-                "codec_encoder": self.codec_encoder.providers,
-                "codec_decoder": self.vocoder.providers,
-            },
-        )
+        if self._apple_worker is not None:
+            self.backend_status = BackendStatus(mlx_stages=("slow", "fast", "codec_encoder", "codec_decoder"))
+            compat_fp = bundle_result.compat_fingerprint or (
+                f"s2-pro:slow=36x2560:fast=4x2560:cb={self.num_codebooks}x{self.codebook_size}"
+            )
+        else:
+            self.backend_status = BackendStatus(
+                llama_backend=self.llama_resolution.backend,
+                llama_device_id=self.llama_resolution.gpu_index,
+                onnx_backend=self.onnx_resolution.backend,
+                onnx_device_id=self.onnx_resolution.device_index,
+                onnx_sessions={
+                    "codec_encoder": self.codec_encoder.providers,
+                    "codec_decoder": self.vocoder.providers,
+                },
+            )
 
-        assert self.slow_model is not None and self.fast_model is not None
-        compat_fp = bundle_result.compat_fingerprint or (
-            f"s2-pro:slow={self.slow_model.n_layer}x{self.slow_model.n_embd}"
-            f":fast={self.fast_model.n_layer}x{self.fast_model.n_embd}"
-            f":cb={self.num_codebooks}x{self.codebook_size}"
-        )
+            assert self.slow_model is not None and self.fast_model is not None
+            compat_fp = bundle_result.compat_fingerprint or (
+                f"s2-pro:slow={self.slow_model.n_layer}x{self.slow_model.n_embd}"
+                f":fast={self.fast_model.n_layer}x{self.fast_model.n_embd}"
+                f":cb={self.num_codebooks}x{self.codebook_size}"
+            )
         self.runtime_info = RuntimeInfo(
             model=self.model_name,
             family=self.model_spec.family_name,
@@ -266,14 +279,35 @@ class S2ProRuntime:
             metadata={
                 "bundle_root": str(self.bundle_root),
                 "precision": self.precision.value,
-                "llama_backend": self.llama_resolution.backend,
-                "onnx_backend": self.onnx_resolution.backend,
+                "llama_backend": self.backend_status.llama_backend or "mlx",
+                "onnx_backend": self.backend_status.onnx_backend or "mlx",
+                "mlx_stages": ",".join(self.backend_status.mlx_stages),
                 "slow_subset_head": str(self.subset_variant is not None),
                 "fast_merge_prefill": str(self.fast_merge_prefill),
                 "native_core": str(self.native_core is not None).lower(),
                 "init_seconds": f"{time.perf_counter() - started_at:.3f}",
             },
         )
+
+    def _init_apple_stages(self) -> None:
+        from ...backends.apple.inference_thread import InferenceThread
+        from .apple import AppleEncoder, AppleFastStage, AppleSlowStage, AppleVocoder
+
+        self._apple_worker = worker = InferenceThread("s2")
+        self.codec_encoder = AppleEncoder(self.paths["codec_encode"], self.codec_meta, worker)
+        self.vocoder = AppleVocoder(self.paths["codec_decode"], self.codec_meta)
+        self.pipeline = UnifiedStreamingPipeline(
+            self.vocoder, max_inflight_chunks=1, thread_name_prefix="streamvox-s2pro-vocoder",
+            frame_executor=worker.executor,
+        )
+        self.slow_stage = worker.call(AppleSlowStage, self, worker)
+        self.fast_stage = worker.call(AppleFastStage, self, worker)
+        self.fast_merge_prefill = True
+        self._subset_row_indices = self.slow_stage.row_indices
+        self._slow_logit_slice = self._slow_allowed_range = None
+        self._slow_slice_offset = 0
+        self._slow_im_end_local = self.codebook_size
+        self._slow_allowed_extras = ()
 
     def _init_codec_and_pipeline(self) -> None:
         """初始化确定性编码器、独立 CUDA 流声码器与同进程双流调度流水线。"""
@@ -498,6 +532,10 @@ class S2ProRuntime:
 
     def _mount_adapters_locked(self, mounts: Sequence[MountedAdapter]) -> None:
         """在已持有 ``_request_lock`` 的前提下热切换 Slow/Fast GGUF LoRA 适配器。"""
+        if self._apple_worker is not None:
+            from ...backends.apple import check_no_adapters
+
+            return check_no_adapters(mounts)
         assert self.slow_stage is not None and self.fast_stage is not None
         self._validate_adapter_mounts(mounts)
         self._record_adapter_keys(mounts)
@@ -533,6 +571,10 @@ class S2ProRuntime:
         self._acquire_request_lock("preload_adapters")
         try:
             self._ensure_open()
+            if self._apple_worker is not None:
+                from ...backends.apple import check_no_adapters
+
+                return check_no_adapters(mounts)
             assert self.slow_adapter_pool is not None and self.fast_adapter_pool is not None
             self._validate_adapter_mounts(mounts)
             self._record_adapter_keys(mounts)
@@ -556,7 +598,7 @@ class S2ProRuntime:
         """
         self._acquire_request_lock("evict_adapter")
         try:
-            if self._closed:
+            if self._closed or self._apple_worker is not None:
                 return
             assert self.slow_adapter_pool is not None and self.fast_adapter_pool is not None
 
@@ -618,6 +660,8 @@ class S2ProRuntime:
 
             total_frames = int(codes.shape[1])
             full_frames = (total_frames // self.stream_code_frames) * self.stream_code_frames
+            if self._apple_worker is not None:
+                full_frames = total_frames
             tail_codes = np.ascontiguousarray(codes[:, full_frames:], dtype=np.int64)
             if full_frames == 0:
                 return {}, tail_codes
@@ -644,7 +688,8 @@ class S2ProRuntime:
             logger.info("[s2-pro] 开始初始化预热：Codec Encoder/Decoder + Slow/Fast GGUF")
             try:
                 warmup_audio = np.zeros((1, 1, self.codec_meta.frame_length), dtype=np.float32)
-                self.codec_encoder.encode_audio(warmup_audio)
+                if self._apple_worker is None:
+                    self.codec_encoder.encode_audio(warmup_audio)
                 self.pipeline.warmup_vocoder()
 
                 min_token = self.im_end_id
@@ -743,6 +788,8 @@ class S2ProRuntime:
             长度为 ``num_codebooks`` 的独立 ``int64`` 一维码本向量。
         """
         assert self.fast_stage is not None
+        if self._apple_worker is not None:
+            return self.fast_stage.generate(semantic_token, hidden_state, sampler, fast_params)
         codes = np.empty((self.num_codebooks,), dtype=np.int64)
         first_code = int(np.clip(semantic_token - self.tokenizer.semantic_begin_id, 0, self.codebook_size - 1))
         codes[0] = first_code
@@ -846,9 +893,67 @@ class S2ProRuntime:
         )
 
         prompt_fp = str(voice.prompt_meta.get("prompt_fingerprint", "") or "")
-        if not prompt_fp:
+        if not prompt_fp or self._apple_worker is not None:
             prompt_fp = compute_prompt_fingerprint(prompt_texts, prompt_codes)
         return prompt_texts, prompt_codes, decoder_state, tail_codes, prompt_fp
+
+    def _prepare_prefix(
+        self, prompt_texts: Sequence[str], prompt_codes: np.ndarray | None, prompt_fp: str,
+    ) -> tuple[int, bool]:
+        """在请求锁内建立或复用当前角色的前缀。"""
+        assert self.slow_stage is not None
+        cache_key = self.slow_stage.make_prefix_cache_key(prompt_fp)
+
+        def _prefill_role_prefix(seq_id: int) -> int:
+            assert self.slow_stage is not None
+            if prompt_codes is not None:
+                built = build_role_prefix_prompt(
+                    self.tokenizer,
+                    self.num_codebooks,
+                    prompt_texts,
+                    [prompt_codes],
+                )
+            else:
+                built = build_system_prefix_prompt(self.tokenizer, self.num_codebooks)
+
+            prefix_len = int(built.values.shape[1])
+            if prefix_len + S2_PRO_CONTEXT_RESET_MARGIN >= self.config.n_ctx:
+                raise ValueError("S2-Pro 参考前缀过长，超出当前配置的 n_ctx 安全预算。")
+            emb = self.assets.build_sequence_embeddings(
+                built.values,
+                semantic_begin_id=self.tokenizer.semantic_begin_id,
+                semantic_end_id=self.tokenizer.semantic_end_id,
+            )
+            # 前缀尾部紧接 turn_prompt，无需白算 prefix 末位 logits/hidden。
+            self.slow_stage.prefill_embeddings(
+                [emb],
+                start_positions=(0,),
+                seq_ids=(seq_id,),
+                extract_logits=False,
+                extract_embeddings=False,
+            )
+            return prefix_len
+
+        return self.slow_stage.prefix_cache.prepare_for_request(
+            cache_key,
+            target_seq_ids=(0,),
+            prefill_fn=_prefill_role_prefix,
+        )
+
+    def prepare_reference(self, voice: VoiceProfile) -> None:
+        """Apple Silicon 上预填充一份角色 KV，持久化音色仍只保存可跨设备复用的数据。"""
+        if self._apple_worker is None:
+            return
+        self._acquire_request_lock("prepare_reference")
+        try:
+            self._ensure_open()
+            self._mount_adapters_locked(voice.adapters)
+            texts, codes, _, _, fingerprint = self._extract_voice_l1_assets(voice, voice.adapters)
+            self._prepare_prefix(texts, codes, fingerprint)
+            assert self.slow_stage is not None
+            self.slow_stage.prefix_cache.finish_request(succeeded=True, target_seq_ids=(0,))
+        finally:
+            self._request_lock.release()
 
     def stream_synthesis(
         self,
@@ -923,44 +1028,8 @@ class S2ProRuntime:
                     m.adapter_id for m in effective_adapters if round(float(m.scale), 4) != 0.0
                 )
 
-            cache_key = self.slow_stage.make_prefix_cache_key(prompt_fp)
             t_prefix0 = time.perf_counter()
-
-            def _prefill_role_prefix(seq_id: int) -> int:
-                assert self.slow_stage is not None
-                if prompt_codes is not None:
-                    built = build_role_prefix_prompt(
-                        self.tokenizer,
-                        self.num_codebooks,
-                        prompt_texts,
-                        [prompt_codes],
-                    )
-                else:
-                    built = build_system_prefix_prompt(self.tokenizer, self.num_codebooks)
-
-                prefix_len = int(built.values.shape[1])
-                if prefix_len + S2_PRO_CONTEXT_RESET_MARGIN >= self.config.n_ctx:
-                    raise ValueError("S2-Pro 参考前缀过长，超出当前配置的 n_ctx 安全预算。")
-                emb = self.assets.build_sequence_embeddings(
-                    built.values,
-                    semantic_begin_id=self.tokenizer.semantic_begin_id,
-                    semantic_end_id=self.tokenizer.semantic_end_id,
-                )
-                # 前缀尾部紧接 turn_prompt，无需白算 prefix 末位 logits/hidden。
-                self.slow_stage.prefill_embeddings(
-                    [emb],
-                    start_positions=(0,),
-                    seq_ids=(seq_id,),
-                    extract_logits=False,
-                    extract_embeddings=False,
-                )
-                return prefix_len
-
-            role_prefix_len, cache_hit = self.slow_stage.prefix_cache.prepare_for_request(
-                cache_key,
-                target_seq_ids=(0,),
-                prefill_fn=_prefill_role_prefix,
-            )
+            role_prefix_len, cache_hit = self._prepare_prefix(prompt_texts, prompt_codes, prompt_fp)
             prefix_prepared = True
             prefill_elapsed_ms = (time.perf_counter() - t_prefix0) * 1000.0
             if telemetry is not None:
@@ -969,10 +1038,13 @@ class S2ProRuntime:
 
             # 2. 构造 tail-aware 首包触发策略：若声码器已有 16 帧预热尾帧，仅需攒 5 帧即刻送解（比特等价立省 ~258ms）。
             tail_frames = int(tail_codes.shape[1]) if tail_codes is not None else 0
-            chunk_policy = ChunkPolicy(
-                steady_frames=self.stream_code_frames,
-                initial_buffered_frames=tail_frames,
-            )
+            if self._apple_worker is not None:
+                chunk_policy = ChunkPolicy(steady_frames=4, first_chunk_frames=5, second_chunk_frames=3)
+            else:
+                chunk_policy = ChunkPolicy(
+                    steady_frames=self.stream_code_frames,
+                    initial_buffered_frames=tail_frames,
+                )
             initial_vocoder_state: dict[str, np.ndarray] | None = None
             if decoder_state or tail_codes is not None:
                 initial_vocoder_state = dict(decoder_state)
@@ -1216,6 +1288,9 @@ class S2ProRuntime:
             except Exception as exc:
                 logger.warning("[s2-pro] 关闭 %s 时发生异常：%s", name, exc)
 
+        if self._apple_worker is not None:
+            self._apple_worker.close()
+            self._apple_worker = None
         self.vocoder = None
         self.slow_stage = None
         self.fast_stage = None

@@ -39,7 +39,7 @@ class BreezeStreamingVocoder:
         self,
         model_path: Path,
         *,
-        backend: Literal["cpu", "cuda", "dml", "tensorrt"],
+        backend: Literal["cpu", "cuda", "dml", "tensorrt", "mlx"],
         device_id: int = 0,
         use_tf32: bool = False,
         cpu_threads: int = 0,
@@ -76,7 +76,10 @@ class BreezeStreamingVocoder:
         )
 
         try:
-            if backend == "cuda":
+            if backend == "mlx":
+                # 由持久声码器线程建立并独占图和流。
+                self._mlx_path = path
+            elif backend == "cuda":
                 self._stream = CudaStream(self.device_id)
                 config = OrtSessionConfig(
                     backend="cuda",
@@ -123,7 +126,7 @@ class BreezeStreamingVocoder:
         """返回底层声码器 ONNX 会话实际激活的 ExecutionProvider 列表。"""
         if self._cuda_runner is not None:
             return self._cuda_runner.providers
-        if self._sync_runner is not None:
+        if self._sync_runner is not None and self.backend != "mlx":
             return self._sync_runner.providers
         return ()
 
@@ -131,6 +134,12 @@ class BreezeStreamingVocoder:
         """在唯一持久 Vocoder 工作线程中完成双图预捕获（CUDA）或空操作就绪确认。"""
         if self._closed:
             raise RuntimeError("BreezeStreamingVocoder 已关闭。")
+        if self.backend == "mlx" and self._sync_runner is None:
+            from ...backends.apple.breeze_codec import BreezeCodec
+
+            self._sync_runner = BreezeCodec(self._mlx_path)
+            self._decode_single_frame(np.zeros(self.num_codebooks, dtype=np.int64), 0)
+            self.reset()
         if self._cuda_runner is not None:
             self._cuda_runner.warmup()
 
@@ -223,10 +232,13 @@ class BreezeStreamingVocoder:
         assert self._sync_states is not None
 
         decoded = self._sync_runner.run({"codes": codes_3d, "position": pos_1d, **self._sync_states})
-        self._sync_states = {
-            spec.input_name: np.asarray(decoded[spec.output_name], dtype=np.float32)
-            for spec in self._state_specs
-        }
+        if self.backend == "mlx":
+            self._sync_states = {s.input_name: decoded[s.output_name] for s in self._state_specs}
+        else:
+            self._sync_states = {
+                spec.input_name: np.asarray(decoded[spec.output_name], dtype=np.float32)
+                for spec in self._state_specs
+            }
         return np.ascontiguousarray(decoded["audio"], dtype=np.float32).reshape(-1)
 
     def snapshot_state(self) -> dict[str, np.ndarray]:
@@ -237,7 +249,7 @@ class BreezeStreamingVocoder:
             return self._cuda_runner.snapshot_states()
         if self._sync_states is None:
             return {spec.input_name: np.zeros(spec.shape, dtype=np.float32) for spec in self._state_specs}
-        return {name: arr.copy() for name, arr in self._sync_states.items()}
+        return {name: np.asarray(arr, dtype=np.float32).copy() for name, arr in self._sync_states.items()}
 
     def close(self) -> None:
         """严格按执行器 -> CUDA 流的逆序幂等释放资源。"""

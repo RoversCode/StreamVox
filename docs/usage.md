@@ -87,7 +87,8 @@ with TTSEngine(
 
 | 档位 | 字符串 | 说明与适用场景 |
 | --- | --- | --- |
-| `PrecisionPolicy.LOSSLESS`（默认） | `"lossless"` | 日常推荐。启用全部无损或同量化加速，保证音质稳定。 |
+| `PrecisionPolicy.APPLE_MIXED` | `"apple_mixed"` | Apple Silicon 上内置模型的默认策略。分阶段使用 MLX、Metal 和 ONNX，支持范围见 [macOS 指南](macos.md)。 |
+| `PrecisionPolicy.LOSSLESS` | `"lossless"` | 日常推荐。启用全部无损或同量化加速，保证音质稳定。 |
 | `PrecisionPolicy.NATIVE_BF16` | `"native_bf16"` | NVIDIA CUDA 推荐。若模型目录包含通过校验的 CUDA BF16 图（如 VoxCPM2 默认包、Breeze `v2-q8-max`），自动启用以加快速度并节省显存。 |
 | `PrecisionPolicy.STRICT_FP32` | `"strict_fp32"` | 严格数值对拍档。关闭 BF16/F16 加速与快路径，用于精度回归排查。 |
 
@@ -234,7 +235,7 @@ alice_lora/
 
 首次按模型名初始化 `TTSEngine` 时，SDK 会自动从 ModelScope 下载对应权重并校验，默认存放在：
 - Windows：`%APPDATA%/StreamVox/ckpts/<model>`
-- Linux：`~/.streamvox/ckpts/<model>`
+- Linux 和 macOS 使用 `~/.streamvox/ckpts/<model>`
 
 启动前设置环境变量 `STREAMVOX_HOME` 可统一重定向模型目录（`ckpts/`）和音色仓库（`voices/`）。如果已经下载好完整模型目录，直接把路径传给 `TTSEngine(model="./ckpts/...")` 即可完全离线启动。
 
@@ -274,7 +275,7 @@ print(pinned.target_dir)
 | `device` | `"auto"` | 设备选择：`auto`、`cpu`、`gpu`、`gpu:<N>`。 |
 | `llama_backend` | `None` | 可选覆盖 GGUF 后端：`cpu`、`cuda`、`vulkan`、`metal`。 |
 | `onnx_provider` | `None` | 可选覆盖 ONNX 后端：`cpu`、`cuda`、`directml`、`tensorrt`。 |
-| `precision` | `PrecisionPolicy.LOSSLESS` | 精度档位：`lossless`、`native_bf16`、`strict_fp32`。 |
+| `precision` | `None` | 由运行平台选择。可显式指定 `apple_mixed`、`lossless`、`native_bf16` 或 `strict_fp32`。 |
 | `n_ctx` | `None` | 可选覆盖模型上下文长度，合法范围由各模型决定。 |
 | `verify_model_sha256` | `True` | 启动前是否核对模型资产 SHA256。 |
 | `fast_verify` | `False` | 是否复用上次全量校验生成的快速校验票据。 |
@@ -313,7 +314,7 @@ print(pinned.target_dir)
 
 | 常见问题 | 排查与解决 |
 | --- | --- |
-| 安装报错或导入冲突 | 确认环境为 CPython 3.12（Windows x64）；`cpu`、`directml`、`onnx-cuda` 只能选装其一。Linux 源码运行需带 `--no-install-project`。 |
+| 安装报错或导入冲突 | 确认环境为 CPython 3.12（Windows x64 或 macOS arm64）。`cpu`、`directml`、`onnx-cuda` 只能选装其一。Linux 源码运行需带 `--no-install-project`。 |
 | 找不到 DLL 或 `.so` 共享库 | Windows 源码环境运行 `python -m streamvox.native_assets --project-root .`；Linux 确认 `b8683` 共享库已复制到 `streamvox/bin/` 且配置了 `LD_LIBRARY_PATH`。 |
 | 模型校验报错 | 确认下载完整无中断；如果手动替换过模型文件，先关闭 `fast_verify` 或删除目录里的 `.streamvox_verified.json` 重新校验。 |
 | 音色找不到或指纹不匹配 | 跨进程复用的音色需在 `create_voice()` 时传 `persist=True`，或先调用 `register_voice()`；LoRA 音色包的 `base_compat_fingerprint` 必须与当前底座一致。 |

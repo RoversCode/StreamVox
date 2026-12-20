@@ -1,10 +1,7 @@
-"""
-mel.py - 极致对齐的 Mel 谱图提取器 (纯 NumPy & SciPy 实现)
-无需 librosa 依赖，完美对齐官方对 librosa.filters.mel 和 librosa.stft 的调用结果。
-"""
+"""Qwen3-TTS 的 Slaney Mel 滤组、周期 Hann 窗和原版单精度 FFT。"""
+
 import numpy as np
-from scipy.signal.windows import hann
-from scipy.fft import rfft
+
 
 class MelExtractor:
     """
@@ -23,7 +20,7 @@ class MelExtractor:
         self.mel_basis = self._build_mel_basis()
         
         # 2. 预计算窗函数 (periodic hann)
-        self.window = hann(n_fft, sym=False).astype(np.float32)
+        self.window = np.hanning(n_fft + 1)[:-1].astype(np.float32)
     
     def _hz_to_mel(self, frequencies):
         frequencies = np.asanyarray(frequencies)
@@ -95,7 +92,9 @@ class MelExtractor:
             strides=(wav_padded.strides[0] * self.hop_length, wav_padded.strides[0])
         )
         
-        # 执行 RFFT
+        # 仅新建参考音色时才需要 SciPy。
+        from scipy.fft import rfft
+
         stft_res = rfft(frames * self.window, n=self.n_fft, axis=1)
         
         # 3. 计算幅度

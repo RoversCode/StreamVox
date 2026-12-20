@@ -75,6 +75,34 @@ def _to_host_array(value: object) -> np.ndarray:
     return np.asarray(value.numpy()).copy()  # type: ignore[attr-defined]
 
 
+class _AppleDecoder:
+    """按需在声码器工作线程加载 MLX 图，保留原版输出字段。"""
+
+    providers = ()
+    backend = "mlx"
+
+    def __init__(self, path):
+        from ...backends.apple.inference_thread import MetalCache
+
+        self._cache = MetalCache()
+        self._path = path
+        self._graph = None
+        self._outputs = ("final_wav", "valid_samples", *(name for _, name in STATE_IO_PAIRS))
+
+    def run(self, feeds, *, keep_outputs_on_device):
+        if self._graph is None:
+            from ...backends.apple.qwen_codec import QwenCodec
+
+            self._graph = QwenCodec(self._path)
+        return dict(zip(self._outputs, self._graph.run(feeds), strict=True))
+
+    def close(self):
+        if self._graph is not None:
+            self._graph.close()
+            self._graph = None
+        self._cache.close()
+
+
 class Qwen3Vocoder:
     """实现 ``StreamingVocoderStage`` 协议的同进程有状态 Qwen3 声码器。
 
@@ -100,20 +128,20 @@ class Qwen3Vocoder:
         cuda_stream: CudaStream | None = None,
         sample_rate: int = 24000,
         chunk_size: int = 12,
+        use_mlx: bool = False,
     ) -> None:
         self.sample_rate = int(sample_rate)
         self.chunk_size = max(1, int(chunk_size))
         self._cuda_stream = cuda_stream
-        self._runner: OrtGraphRunner | None = OrtGraphRunner(
-            model_path,
-            session_config,
-            stream=cuda_stream,
+        self._runner: OrtGraphRunner | _AppleDecoder | None = (
+            _AppleDecoder(model_path) if use_mlx
+            else OrtGraphRunner(model_path, session_config, stream=cuda_stream)
         )
         self.providers: tuple[str, ...] = self._runner.providers
         self.backend = self._runner.backend
-        # 仅 CUDA 路径保留显存 OrtValue；CPU/DML/TensorRT 使用标准主机数组。
-        self._keep_state_on_device: bool = self.backend == "cuda"
-        self.dtype = self._detect_float_dtype(self._runner)
+        # CUDA 和 MLX 保留各自的设备状态，其他后端使用主机数组。
+        self._keep_state_on_device: bool = self.backend in {"cuda", "mlx"}
+        self.dtype = np.dtype(np.float16) if use_mlx else self._detect_float_dtype(self._runner)
         self._cuda_run_options: object | None = None
         self._valid_pinned: PinnedBuffer | None = None
         self._wav_pinned: PinnedBuffer | None = None
@@ -197,6 +225,9 @@ class Qwen3Vocoder:
         self.reset(warmup_state)
         warmup_codes = np.zeros((self.chunk_size, 16), dtype=np.int64)
         self._decode_atomic(warmup_codes, is_final=True)
+        if self.backend == "mlx":
+            for size in (7, 4):
+                self._decode_atomic(warmup_codes[:size], is_final=False)
         self.reset(None)
 
     def reset(self, initial_state: dict[str, np.ndarray] | None = None) -> None:
@@ -250,6 +281,11 @@ class Qwen3Vocoder:
         n_frames = int(codes.shape[0])
         # Qwen3 动态 ONNX 图中的 Conv 节点不支持 0 帧输入，空块直接返回空数组与旧版语义严格对齐。
         if n_frames == 0:
+            if self.backend == "mlx" and is_final:
+                latent = self._state_values["latent_buffer"]
+                # 预热后仅生成 1 到 3 帧也必须播放，不能把它们连同参考音尾部一起吞掉。
+                if latent.shape[-1] * SAMPLES_PER_FRAME > self._skip_samples:
+                    return self._decode_atomic(codes, is_final=True)
             return np.empty((0,), dtype=np.float32)
 
         if n_frames <= self.chunk_size:
@@ -394,7 +430,10 @@ class Qwen3Vocoder:
             except BaseException:
                 self._failed = True
                 raise
-        snapshot = {name: _to_host_array(self._state_values[name]) for name in STATE_INPUT_NAMES}
+        if self.backend == "mlx":
+            snapshot = {name: np.asarray(self._state_values[name]).copy() for name in STATE_INPUT_NAMES}
+        else:
+            snapshot = {name: _to_host_array(self._state_values[name]) for name in STATE_INPUT_NAMES}
         snapshot[SKIP_SAMPLES_KEY] = np.asarray([self._skip_samples], dtype=np.int64)
         return snapshot
 

@@ -31,6 +31,9 @@ def detect_runtime_environment(device: str = "auto") -> RuntimeEnvironment:
 
 def resolve_backend(device: str, os_name: str | None = None) -> str:
     normalized = device.lower()
+    resolved_os = (os_name or platform.system()).lower()
+    if resolved_os == "darwin" and normalized in ("auto", "gpu"):
+        return "metal" if platform.machine().lower() == "arm64" else "cpu"
     if normalized == "gpu":
         return "cuda"
     if normalized == "directml":
@@ -38,7 +41,6 @@ def resolve_backend(device: str, os_name: str | None = None) -> str:
     if normalized != "auto":
         return normalized
 
-    resolved_os = (os_name or platform.system()).lower()
     if resolved_os.startswith("win"):
         return "dml"
     if resolved_os == "linux":

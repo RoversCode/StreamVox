@@ -91,8 +91,9 @@ def test_native_library_dll_directory_failure_preserves_cwd(tmp_path: Path, monk
     def fail_add_dll_dir(_path: str) -> None:
         raise OSError("模拟目录注册失败")
 
-    monkeypatch.setattr(llama_native.os, "add_dll_directory", fail_add_dll_dir, raising=False)
-    monkeypatch.setattr(llama_native.os, "name", "nt")
+    # 不改全局 os.name，否则 PosixPath 的构造也会切到 Windows。
+    from types import SimpleNamespace
+    monkeypatch.setattr(llama_native, "os", SimpleNamespace(name="nt", add_dll_directory=fail_add_dll_dir))
     with pytest.raises(OSError, match="模拟目录注册失败"):
         llama_native.NativeLibrary(bin_dir)
     assert Path.cwd() == caller_dir

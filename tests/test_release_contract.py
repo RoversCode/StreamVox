@@ -52,4 +52,6 @@ def test_build_backend_writes_the_same_platform_tag(monkeypatch):
     command = namespace["StreamVoxBdistWheel"](setuptools.Distribution())
     command.finalize_options()
     assert command.root_is_pure is False
+    monkeypatch.setattr("sys.platform", "win32")
+    monkeypatch.setattr("platform.machine", lambda: "AMD64")
     assert command.get_tag() == ("cp312", "none", "win_amd64")

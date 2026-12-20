@@ -49,6 +49,7 @@ class FlowDiTStage:
         lora_manager: 可选 ONNX LoRA 管理器。
         fixed_slot_estimator_path: 可选带 Fixed-Slot LoRA 输入的估计器 ONNX 路径。
         base_runner: 可选已构造的底座执行器（用于依赖注入或单元测试）。
+        base_solver: 可选的整段 Euler 求解函数。共享噪声、时间网格与 CFG 参数。
         fixed_slot_runner_factory: 可选 Fixed-Slot 执行器工厂（懒加载或单元测试注入）。
         slot_tensor_loader: 可选 Fixed-Slot 权重读取器，默认读取 safetensors。
     """
@@ -63,10 +64,12 @@ class FlowDiTStage:
         lora_manager: OrtLoraManager | None = None,
         fixed_slot_estimator_path: Path | None = None,
         base_runner: Any | None = None,
+        base_solver: Callable[..., np.ndarray] | None = None,
         fixed_slot_runner_factory: Callable[[Path], Any] | None = None,
         slot_tensor_loader: Callable[[Path], dict[str, np.ndarray]] | None = None,
     ) -> None:
         self.stage_id = stage_id
+        self._base_solver = base_solver
         self.estimator_path = Path(estimator_path)
         self._session_config = session_config
         self._stream = stream
@@ -165,6 +168,13 @@ class FlowDiTStage:
             x = self._sample_noise(rng, (batch_size, channels, patch_size))
 
         # mu、cond 与 dt 在单 patch 整轮 Euler 中保持恒定，只写入一次避免重复搬运。
+        if self._base_solver is not None and self._active_mode == "base":
+            solved = self._base_solver(
+                x=x, t_span=self._get_t_span(timesteps), mu=mu_arr, cond=cond_arr,
+                cfg_value=cfg_value, use_cfg_zero_star=use_cfg_zero_star,
+            )
+            return np.ascontiguousarray(solved, dtype=np.float32)
+
         self._cond_in[:batch_size] = cond_arr
         self._cond_in[batch_size:] = cond_arr
         self._mu_in[:batch_size] = mu_arr
@@ -279,6 +289,7 @@ class FlowDiTStage:
         if self._closed:
             return
         self._closed = True
+        self._base_solver = None
         self._active_run_options = None
         self._active_mode = "base"
         self._adapter_fingerprint = "base"

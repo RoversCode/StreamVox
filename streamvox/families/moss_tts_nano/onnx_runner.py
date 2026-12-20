@@ -58,6 +58,7 @@ class MossOnnxRunner:
         device_id: GPU 设备编号。
         thread_partition: 按 P 核分区得到的线程分配方案。
         use_tf32: CUDA 下是否允许 TF32。
+        shared_onnx: 在 Apple Silicon 复用固定图的权重和参考前缀。
         runners: 可选外部注入的 ``OrtGraphRunner`` 字典（键为 ``prefill``/``decode``/``local_fixed``/可选 ``local_greedy``），供单元测试隔离使用。
     """
 
@@ -70,6 +71,7 @@ class MossOnnxRunner:
         device_id: int = 0,
         thread_partition: MossCpuThreadPartition,
         use_tf32: bool = False,
+        shared_onnx: bool = False,
         runners: dict[str, OrtGraphRunner] | None = None,
         fixed_slot_runners: dict[str, StatefulCudaGraphRunner] | None = None,
     ) -> None:
@@ -78,6 +80,7 @@ class MossOnnxRunner:
         self.tts_meta = bundle.tts_meta
         self.config = config
         self.backend = backend
+        self.shared_onnx = shared_onnx
         self.device_id = int(device_id)
 
         tts_cfg = self.manifest["tts_config"]
@@ -156,14 +159,22 @@ class MossOnnxRunner:
             intra_op_threads=thread_partition.llm_threads if is_cpu else 1,
             inter_op_threads=1,
             # CPU 下开启 spinning 配合 P 核分区，消除高频算子线程休眠抖动。
-            allow_spinning=is_cpu,
+            allow_spinning=is_cpu and not self.shared_onnx,
             enable_mem_pattern=is_cpu,
             deterministic_compute=False,
             use_tf32=use_tf32,
         )
 
-        self._runners["prefill"] = OrtGraphRunner(tts_dir / files["prefill"], session_cfg, stream=self._stream)
-        self._runners["decode"] = OrtGraphRunner(tts_dir / files["decode_step"], session_cfg, stream=self._stream)
+        if self.shared_onnx:
+            from ...backends.apple.moss import MossGlobalSession
+
+            shared = MossGlobalSession(
+                tts_dir / files["prefill"], tts_dir / files["decode_step"], manifest=self.manifest,
+            )
+            self._runners["prefill"] = self._runners["decode"] = shared
+        else:
+            self._runners["prefill"] = OrtGraphRunner(tts_dir / files["prefill"], session_cfg, stream=self._stream)
+            self._runners["decode"] = OrtGraphRunner(tts_dir / files["decode_step"], session_cfg, stream=self._stream)
         self._runners["local_fixed"] = OrtGraphRunner(
             tts_dir / files["local_fixed_sampled_frame"], session_cfg, stream=self._stream
         )
@@ -224,6 +235,7 @@ class MossOnnxRunner:
             ValueError: 某阶段传入非零 LoRA 但全部格式均非 ONNX 执行器支持格式时抛出。
         """
         self._ensure_open()
+        self._check_shared_adapters(mounts)
         active_valid = select_stage_adapters(
             mounts,
             supported_stages={"global_lm", "local_lm"},
@@ -264,6 +276,10 @@ class MossOnnxRunner:
                 self._fixed_slot_cache[cache_key] = slot_tensors
             self._fixed_slot_lora_manager.apply_fixed_slots(slot_runner, slot_tensors, mount.scale)
 
+    def _check_shared_adapters(self, mounts: Sequence[MountedAdapter]) -> None:
+        if self.shared_onnx and any(m.stage_id == "global_lm" for m in mounts):
+            raise ValueError("共享 MOSS 全局图不支持 LoRA，请用 precision='lossless'")
+
     def preload_adapters(self, mounts: Sequence[MountedAdapter]) -> None:
         """提前加载 ``onnx_adapter`` 与 ``onnx_fixed_slot`` 权重到内存池。
 
@@ -271,6 +287,7 @@ class MossOnnxRunner:
             mounts: 待预热的适配器挂载序列。
         """
         self._ensure_open()
+        self._check_shared_adapters(mounts)
         for mount in mounts:
             if mount.stage_id not in {"global_lm", "local_lm"}:
                 continue
@@ -437,6 +454,8 @@ class MossOnnxRunner:
         )
         if telemetry is not None:
             telemetry.prefill_ms += (time.perf_counter() - prefill_t0) * 1000.0
+            if self.shared_onnx:
+                telemetry.prefix_cache_hit = self._runners["prefill"].last_hit
 
         global_hidden = self._slice_last_hidden(prefill_out["global_hidden"])
         past_by_name: dict[str, object] = {

@@ -5,7 +5,6 @@ from __future__ import annotations
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
-import hashlib
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -14,6 +13,7 @@ from uuid import uuid4
 
 from ..utils.log import logger
 from ..utils.performance import timed_block
+from .verified_files import checked_sha256
 
 MANIFEST_FILENAME = "manifest.json"
 FAST_VERIFY_TICKET_FILENAME = ".streamvox_verified.json"
@@ -88,19 +88,8 @@ class BundleValidationResult:
 
 
 def sha256_file(path: str | Path) -> str:
-    """以 1 MiB 分块流式计算文件 SHA256，避免大模型权重占满内存。
-
-    Args:
-        path: 待校验的本地文件路径。
-
-    Returns:
-        返回 64 位小写十六进制 SHA256 摘要。
-    """
-    digest = hashlib.sha256()
-    with Path(path).open("rb") as handle:
-        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
+    """以流式读取方式重新计算整个文件的 SHA256。"""
+    return checked_sha256(path)
 
 
 def normalize_safe_relative_path(raw_path: str | Path) -> str:
