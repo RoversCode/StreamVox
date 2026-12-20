@@ -502,3 +502,15 @@ python -m tools.apple_eval.recognition --official "$CACHE/asr-upstream" --out "$
 python -m tools.apple_eval.recognition --paired "$CACHE/asr-timed.json" \
     --speech "$RUN/asr-balanced" "$RUN/asr-librispeech" --out "$CACHE/asr-timed-summary.json"
 ~~~
+
+原始录音和逐条文本只用于本地复核。以下页面把每条识别结果同原始音频的 SHA-256 和时长一起检查，保留两个版本的文字、错误分解、端到端耗时和原声。普通话、英语分别使用指定中文和自动识别。短应答面板固定原生权重，比较两种分块与提示策略。筛选只影响列表，顶部仍显示整组统计。
+
+~~~sh
+python -m tools.apple_eval.asr_review \
+    --panel "$CACHE/paired-asr-runtime-zh.json" "$RUN/asr-balanced" \
+    --panel "$CACHE/paired-asr-runtime-en.json" "$RUN/asr-librispeech" \
+    --panel "$CACHE/stress-asr-runtime-brief.json" "$RUN/asr-short-zh" \
+    --out "$PRIVATE/asr"
+~~~
+
+用浏览器打开本机的 `$PRIVATE/asr/index.html`。此目录含受语料使用条件约束的录音和转写，不能随 SDK 或聚合报告分发。短应答采集命令另附的无声测试行没有对应的语料原声，因此单独在分块测试报告里核验。

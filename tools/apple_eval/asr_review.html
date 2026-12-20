@@ -1,0 +1,202 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; media-src 'self' file:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>语音识别复核 · StreamVox</title>
+<style>
+:root{font:15px/1.5 -apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif;
+  color:#193735;background:#f5f6f1;--line:#d4dfd8;--dim:#526762;--dark:#113d38;--ink:#086552;--warm:#924c2c}
+*{box-sizing:border-box}body,p,h1,h2,h3{margin:0}body{font-variant-numeric:tabular-nums}
+main{max-width:1240px;padding:0 28px;margin:auto}h1{font-size:clamp(30px,4vw,44px);letter-spacing:-.04em;line-height:1.2}
+h2{font-size:19px}header,nav,.row,.summary,.filters,.line,.split,.foot{display:flex;align-items:center;flex-wrap:wrap;gap:10px}
+header,.row,.foot{justify-content:space-between}header{border-bottom:1px solid var(--line);padding:21px 0 17px}
+header b{letter-spacing:-.03em;font-size:17px;color:var(--dark)}header small{display:flex;align-items:center;gap:7px}
+header small::before{content:"";border-radius:50%;width:7px;height:7px;background:#268b71}
+small,.hint,footer{font-size:13px;color:var(--dim)}.lead{margin:32px 0 20px}.lead p{margin-top:9px}
+button,input,select{color:var(--ink);border:1px solid var(--line);border-radius:9px;background:white;padding:9px 13px;font:inherit;font-size:14px;max-width:100%;min-width:0}
+button,select{cursor:pointer}button:hover,select:hover{border-color:#619582}button:disabled{opacity:.43;cursor:default}
+:focus-visible{outline:3px solid #5d9fcb;outline-offset:2px}
+nav{background:#e6ede7;padding:4px;border-radius:12px;display:inline-flex;gap:3px}
+nav button{border:0;background:none;color:var(--dim);padding:8px 16px}nav button[aria-pressed=true]{background:var(--dark);color:white}
+.summary{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px}
+.card,article{border:1px solid var(--line);background:white;min-width:0;border-radius:16px}
+.card{padding:16px 20px;height:100%}.card .number{font-size:clamp(21px,2.3vw,31px);letter-spacing:-.025em;font-weight:600;line-height:1.28;margin:5px 0}
+.card:first-child{background:var(--dark);color:white;border-color:var(--dark)}.card:first-child small{color:#c1e5d9}
+#notes{margin-top:14px}.filters{margin:26px 0 14px}.filters input{flex:1 1 15em;color:var(--dark)}#count{margin-left:auto}
+.grid{display:grid;grid-template-columns:minmax(285px,.39fr) minmax(0,.61fr);gap:16px;align-items:start}
+#list{max-height:540px;overflow:auto;border-radius:15px;border:1px solid var(--line);background:white}
+.clip{display:flex;align-items:center;border:0;border-bottom:1px solid var(--line);border-radius:0;color:inherit;text-align:left;width:100%;gap:13px;padding:13px 16px;border-left:3px solid transparent}
+.clip:last-child{border-bottom:none}.clip:hover{background:#f3f9f6}
+.clip[aria-current=true]{background:#e2efe8;border-left-color:var(--ink)}
+.clip span{overflow:hidden;white-space:nowrap;text-overflow:ellipsis;flex:1;font-weight:520}
+.clip small{flex-shrink:0}.clip small:first-child{font:12px ui-monospace,monospace}
+.worse,.warm{color:var(--warm)!important}.better{color:var(--ink)!important}
+.empty{padding:25px;color:var(--dim)}article{padding:22px}audio{width:100%;margin:20px 0 14px;height:44px}
+#details h3{font-weight:500;font-size:17px;padding:12px 0}#details section{padding:15px 0 3px;border-top:1px solid var(--line)}
+.reading{line-height:1.7;font-size:18px;margin:9px 0 15px;overflow-wrap:anywhere;white-space:pre-line}
+#reference{font-size:20px;font-weight:600}.chip{font-size:13px;background:#f2f5f1;padding:4px 9px;border-radius:7px;color:var(--dim)}
+#steps{display:flex;gap:6px}#steps button{font-size:13px;padding:6px 11px}
+#notice{font-size:13px;color:var(--warm)}footer{margin:24px 0;padding:18px 0;border-top:1px solid var(--line)}
+footer p{margin:5px 0}
+@media(max-width:950px){.summary{grid-template-columns:1fr 1fr}.grid{grid-template-columns:minmax(240px,.4fr) minmax(0,.6fr)}.card{padding:14px}}
+@media(max-width:720px){main{padding:0 14px}.lead{margin:20px 0 15px}.summary{gap:8px}nav{margin-top:6px}nav button{padding:7px 12px}
+.grid{display:flex;flex-direction:column-reverse}article,#list{width:100%}article{padding:15px}.filters{gap:8px;margin-top:18px}.filters input{flex:1 1 100%}#list{max-height:360px}
+.card{padding:13px 10px}.card .number{font-size:20px}.card small{font-size:12px}.reading{font-size:16px}#reference{font-size:17px}#count{width:100%}}
+</style>
+</head>
+<body>
+<main>
+<header><b>StreamVox <span aria-hidden="true">/</span> NearMate</b><small>本机复核 · Qwen3-ASR 0.6B</small></header>
+<div class="lead row">
+  <div><h1>语音识别复核</h1><p class="hint" id="method"></p></div>
+  <nav id="groups" aria-label="选择语料"></nav>
+</div>
+<div class="summary" id="summary"></div>
+<p class="hint" id="notes"></p>
+<div class="filters">
+  <select id="filter" aria-label="筛选样本">
+    <option value="all">全部录音</option><option value="worse">新版错误更多</option><option value="better">新版错误更少</option>
+    <option value="wrong">新版仍有错误</option><option value="missing">新版有漏识</option><option value="insert">新版有多识</option>
+    <option value="slow">新版耗时增加</option><option value="same">错误数相同</option>
+  </select>
+  <select id="sort" aria-label="排列方式">
+    <option value="delta">错误增幅最大</option><option value="rate">新版错误率最高</option><option value="latency">新版耗时最长</option>
+    <option value="regress">耗时增幅最大</option><option value="gain">节省时间最多</option><option value="duration">录音最长</option>
+    <option value="index">按测试顺序</option>
+  </select>
+  <input type="search" id="query" aria-label="搜索原文或识别文本" placeholder="查找原文或任一版本的转写">
+  <span id="count" class="hint" aria-live="polite"></span>
+</div>
+<div class="grid">
+  <div id="list" aria-label="录音列表"></div>
+  <article>
+    <div class="row"><h2 id="title">选择一条录音</h2>
+      <div id="steps"><button id="prev">上一条</button><button id="next">下一条</button></div>
+    </div>
+    <audio controls preload="metadata" id="player" aria-label="原始录音"></audio>
+    <p id="notice" role="status"></p>
+    <div id="details" aria-live="polite">
+      <small>语料标注</small><p id="reference" class="reading"></p>
+      <section><div class="row"><b id="control">对照</b><span class="chip" id="base"></span></div><p class="reading" id="left"></p></section>
+      <section><div class="row"><b>NearMate 原生版</b><span class="chip" id="native"></span></div><p class="reading" id="right"></p></section>
+      <div class="foot"><small id="change"></small><small>← → 换录音　空格播放或暂停</small></div>
+    </div>
+  </article>
+</div>
+<footer>
+  <p>顶部显示整组结果。先听原始录音，再判断识别差异。标点、大小写和排版会保留在文本里，错误率按统一规则计算。</p>
+  <p>中文按规范化后的字母和数字逐字核对，英文按单词核对，保留词内撇号。误差区间按说话人分组重采样 4,000 次。耗时包含声学编码、提示处理和文字生成，不计录音和模型加载。</p>
+  <p>录音来自 AISHELL-3 和 LibriSpeech。此页包含原声和逐条文本，仅用于本机研究。请勿将页面或音频目录上传到公开服务。</p>
+</footer>
+</main>
+<script id="readings" type="application/json">__READINGS__</script>
+<script>
+"use strict"
+const $=id=>document.getElementById(id), data=JSON.parse($("readings").textContent)
+const text=(id,s)=>{$(id).textContent=s}
+const node=(tag,s,cls="")=>{const el=document.createElement(tag);el.textContent=s;el.className=cls;return el}
+const sum=a=>a.reduce((x,y)=>x+y,0), num=n=>String(n).padStart(3,"0")
+const pct=n=>(100*n).toFixed(2)+"%", pair=(arr,format)=>arr.map(format).join(" → ")
+const millis=n=>Math.round(n)+" ms", signed=n=>(n>0?"+":"")+n
+const byDelay=x=>x.delay[1]-x.delay[0]
+const player=$("player")
+let current,items=[],selected=-1,sets=[]
+function box(label,value,note){
+  const card=node("div","","card")
+  card.append(node("small",label),node("div",value,"number"),node("small",note))
+  $("summary").append(card)
+}
+function collection(i){
+  const p=data[i],q=p.quality
+  current=i
+  sets=p.rows.map((x,index)=>{
+    const e=x.changes.map(sum)
+    return {...x,index,e,delta:e[1]-e[0],rate:e[1]/x.units}
+  })
+  ;[...$("groups").children].forEach((btn,n)=>btn.setAttribute("aria-pressed",n===i))
+  $("summary").replaceChildren()
+  text("method",p.source+" · "+q.speakers+" 位说话人 · "+q.n+" 条录音 · "+p.method)
+  text("control",p.name==="短应答"?"原生权重与旧分块策略":"通用权重与旧分块策略")
+  const counts=[q.reference,q.candidate]
+  const errors=x=>x.replace+x.insert+x.delete
+  box(p.metric==="WER"?"词错误率 WER":"字符错误率 CER",pair(counts,x=>pct(x.error_rate)),pair(counts,errors)+" 处错误，共 "+q.units+(p.metric==="WER"?" 词":" 字"))
+  box("识别耗时中位数",pair(p.latencies,x=>Math.round(x.p50))+" ms","P95　"+pair(p.latencies,x=>Math.round(x.p95))+" ms")
+  box("错误减少的录音",q.better+" 条","错误增加 "+q.worse+" 条，持平 "+q.same_edits+" 条")
+  box("单条错误率超过 20%",pair(counts,x=>x.over_20_percent)+" 条","新版 P99 耗时 "+millis(p.latencies[1].p99))
+  const points=v=>signed(Number((v*100).toFixed(2)))
+  text("notes","顺序为对照 → 原生版。整组错误率相差 "+points(q.delta)+" 个百分点，95% 区间为 "+q.delta_ci95.map(points).join(" 至 ")+" 个百分点。")
+  $("query").value="";$("filter").value="all";$("sort").value="delta"
+  update()
+}
+function update(){
+  const f=$("filter").value,s=$("sort").value,t=$("query").value.trim().toLowerCase()
+  const ok=x=>({all:true,worse:x.delta>0,better:x.delta<0,wrong:x.e[1]>0,missing:x.changes[1][1]>0,
+    insert:x.changes[1][2]>0,slow:byDelay(x)>0,same:!x.delta})[f]
+  const rank=x=>({delta:x.delta,rate:x.rate,latency:x.delay[1],regress:byDelay(x),gain:-byDelay(x),duration:x.seconds,index:-x.index})[s]
+  items=sets.filter(x=>ok(x)&&(!t||[x.truth,...x.texts].some(v=>v.toLowerCase().includes(t))))
+    .sort((a,b)=>rank(b)-rank(a)||b.rate-a.rate||a.index-b.index)
+  text("count",items.length+" / "+sets.length+" 条")
+  const list=$("list")
+  list.replaceChildren()
+  items.forEach((x,i)=>{
+    const btn=node("button","","clip")
+    btn.append(node("small",num(x.index+1)),node("span",x.truth),
+      node("small",x.e.join(" → ")+(data[current].metric==="WER"?" 词":" 字"),x.delta>0?"worse":x.delta<0?"better":""))
+    btn.title=x.truth;btn.onclick=()=>select(i)
+    list.append(btn)
+  })
+  if(!items.length)list.append(node("div","没有匹配的录音。可以清空搜索词或切换筛选条件。","empty"))
+  list.scrollTop=0
+  select(items.length?0:-1)
+}
+function select(i){
+  player.pause()
+  const list=$("list")
+  if(list.children[selected])list.children[selected].removeAttribute("aria-current")
+  selected=i
+  $("prev").disabled=i<1
+  $("next").disabled=i<0||i>=items.length-1
+  $("details").hidden=player.hidden=i<0
+  text("notice","")
+  if(i<0){player.removeAttribute("src");player.load();text("title","没有匹配的录音");return}
+  const row=list.children[i],x=items[i]
+  row.setAttribute("aria-current","true")
+  const r=row.getBoundingClientRect(),l=list.getBoundingClientRect()
+  if(r.top<l.top)list.scrollTop+=r.top-l.top-2
+  if(r.bottom>l.bottom)list.scrollTop+=r.bottom-l.bottom+2
+  text("title","录音 "+num(x.index+1)+" · "+x.seconds.toFixed(2)+" 秒")
+  player.src=x.audio
+  text("reference",x.truth)
+  const detail=j=>{
+    const [a,b,c]=x.changes[j]
+    return "替换 "+a+"　漏识 "+b+"　多识 "+c+"　"+millis(x.delay[j])
+  }
+  text("base",detail(0));text("native",detail(1))
+  text("left",x.texts[0]||"（空白）");text("right",x.texts[1]||"（空白）")
+  $("native").className="chip "+(x.delta>0?"worse":x.delta<0?"better":"")
+  text("change","识别错误 "+signed(x.delta)+"　耗时变化 "+signed(Math.round(byDelay(x)))+" ms")
+}
+async function play(){
+  try{if(player.paused)await player.play();else player.pause()}
+  catch(error){if(error.name!=="AbortError")text("notice","无法播放，请检查音频目录。")}
+}
+data.forEach((x,i)=>{
+  const b=node("button",x.name);b.onclick=()=>collection(i);$("groups").append(b)
+})
+for(const id of ["filter","sort"])$(id).onchange=update
+$("query").oninput=update
+$("prev").onclick=()=>select(selected-1)
+$("next").onclick=()=>select(selected+1)
+player.onerror=()=>{if(!player.hidden)text("notice","未能读取原始录音，请检查 audio 文件夹。")}
+document.addEventListener("keydown",e=>{
+  if(e.metaKey||e.altKey||e.ctrlKey||e.target.closest("audio,input,select,textarea")||selected<0)return
+  if(e.code==="Space"&&!e.target.closest("button")){e.preventDefault();play()}
+  if(e.key==="ArrowRight"&&selected+1<items.length){e.preventDefault();select(selected+1)}
+  if(e.key==="ArrowLeft"&&selected>0){e.preventDefault();select(selected-1)}
+})
+collection(0)
+</script>
+</body>
+</html>

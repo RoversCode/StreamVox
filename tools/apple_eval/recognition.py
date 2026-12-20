@@ -13,18 +13,19 @@ from .metrics import edit_counts, normalize
 from .report import read, stats
 
 
-def error_rates(rows, *, words=False):
-    def tokens(text):
-        if not words:
-            return normalize(text)
-        return re.findall(r"[a-z0-9]+(?:'[a-z]+)?", text.lower().replace("’", "'"))
+def units_for(text, *, words=False):
+    if not words:
+        return normalize(text)
+    return re.findall(r"[a-z0-9]+(?:'[a-z]+)?", text.lower().replace("’", "'"))
 
+
+def error_rates(rows, *, words=False):
     clusters = defaultdict(list)
     for item in rows:
-        truth = tokens(item["truth"])
+        truth = units_for(item["truth"], words=words)
         if not truth:
             raise ValueError("Empty transcript")
-        before, after = [edit_counts(truth, tokens(item[key])) for key in ("before", "after")]
+        before, after = [edit_counts(truth, units_for(item[key], words=words)) for key in ("before", "after")]
         clusters[item["speaker"]].append((len(truth), *before, *after))
     if not clusters:
         raise ValueError("No ASR measurements")
