@@ -125,10 +125,18 @@ def capture(args):
 
 def predictor_layers(path, trajectories, frames):
     import mlx.core as mx
-    from streamvox.backends.apple.precise import project_half
     from streamvox.backends.apple.qwen_depth import QwenDepth
 
-    net = QwenDepth(path)
+    assets = None
+    if path.name == "qwen_predictor.mlx.json":
+        from streamvox.backends.apple.qwen_indexed import IndexedDepth
+        from streamvox.families.qwen3.assets import Qwen3Assets
+
+        (core,) = path.parent.glob("clone_*")
+        assets = Qwen3Assets(core, precomputed=True)
+        net = IndexedDepth(path, assets, max_bytes=1 << 20)
+    else:
+        net = QwenDepth(path)
 
     @mx.compile
     def replay(initial, ids):
@@ -147,10 +155,10 @@ def predictor_layers(path, trajectories, frames):
             layers.append(mx.stack(states))
             cache = updated
             hidden = mx.fast.rms_norm(x, net.norm, net.eps)
-            scores = project_half(hidden, net.output[j * 2048 : (j + 1) * 2048])
+            scores = net._scores(hidden, j)
             logits.append(scores.reshape(-1))
             if j < 14:
-                x = net.embedding[j * 2048 + ids[j + 1]].astype(mx.float32).reshape(1, 1, -1)
+                x = net._next_embedding(j, ids[j + 1])
         return mx.stack(layers), mx.stack(logits)
 
     records = []
@@ -163,6 +171,8 @@ def predictor_layers(path, trajectories, frames):
                 records.append((initial, codes, np.asarray(h).copy(), np.asarray(p).copy()))
     finally:
         net.close()
+        if assets is not None:
+            assets.close()
     return [np.stack(v) for v in zip(*records, strict=True)]
 
 
@@ -236,7 +246,10 @@ def compare(args):
             cases.append({k: sample[k] for k in sample.files})
     records = Observations()
     mx.set_cache_limit(128 << 20)
-    (binary,) = (args.model / "ckpt").glob("clone_*/qwen3_tts_predictor.f16.gguf")
+    if manifest["apple"]["mode"] == "fp16-indexed-stream":
+        binary = args.model / "ckpt" / "qwen_predictor.mlx.json"
+    else:
+        (binary,) = (args.model / "ckpt").glob("clone_*/qwen3_tts_predictor.f16.gguf")
     first, codes, layers, logits = predictor_layers(binary, cases, args.depth_frames)
     mx.synchronize()
     mx.clear_cache()

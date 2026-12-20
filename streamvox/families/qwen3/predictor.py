@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Sequence
+from typing import TYPE_CHECKING, Sequence
 
 import numpy as np
 
@@ -15,6 +15,11 @@ from ...stages.depth_predictor import DepthLoopSpec, DepthPredictorStage, SplitH
 from ...stages.gpu_ops import GpuLinearOps
 from ...stages.sampler import SamplingParams, UnifiedSampler
 from .assets import CODEBOOK_VOCAB_SIZE, NUM_CODEBOOKS, PredictorSplitHeadAssets, Qwen3Assets
+
+
+if TYPE_CHECKING:
+    from ...backends.apple.qwen_indexed import IndexedDepth
+    from ...backends.apple.qwen_lora import PredictorAdapters
 
 
 def build_predictor_sampling_params(
@@ -61,27 +66,43 @@ class Qwen3CodePredictor:
         adapter_pool: 可选 GGUF LoRA 句柄池。
         split_head_assets: 探测到的离线拆头权重；为空时走 2,048 切片回退路径。
         gpu_ops: 可选共享 ``GpuLinearOps`` 执行器。
+        indexed: 使用离线无损索引预测器。运行时持有模型和适配器池。
+        fused_predictor: 兼容旧版连续布局的 GGUF 预测器。
         native_core: 可选 ``streamvox_core`` 原生加速桥接器；命中时优先保留原始 Q8_0 拆头并走整帧紧循环。
     """
 
     def __init__(
         self,
         *,
-        model: LlamaModel,
+        model: LlamaModel | IndexedDepth,
         assets: Qwen3Assets,
         context_config: LlamaContextConfig,
-        adapter_pool: GgufAdapterPool | None = None,
+        adapter_pool: GgufAdapterPool | PredictorAdapters | None = None,
         split_head_assets: PredictorSplitHeadAssets | None = None,
         gpu_ops: GpuLinearOps | None = None,
         native_core: NativeCoreBridge | None = None,
         fused_predictor: Path | None = None,
+        indexed: bool = False,
     ) -> None:
         self.assets = assets
+        self._num_codebooks = assets.num_codebooks
+        # 预分配单帧复用缓冲，避免高频 AR 热循环中每帧重复分配小数组。
+        self._prefill_buf = np.empty((1, 2, assets.predictor_dim), dtype=np.float32)
+        self._summed_buf = np.empty((assets.hidden_dim,), dtype=np.float32)
+        self._codes_buf = np.empty((self._num_codebooks,), dtype=np.int64)
+
         self._apple = None
+        if indexed:
+            # IndexedDepth owns the predictor graph and all LoRA projections.
+            # The runtime closes the model after detaching its adapters.
+            self._apple = self.stage = model
+            self.using_split_heads = False
+            self.native_core = self._native_embed_tables = None
+            return
         if fused_predictor is not None:
             from ...backends.apple.qwen_depth import QwenDepth
+
             self._apple = QwenDepth(fused_predictor)
-        self._num_codebooks = assets.num_codebooks
         bound_core = bind_native_core_for_model(native_core, model)
         self.native_core: NativeCoreBridge | None = bound_core
 
@@ -111,15 +132,12 @@ class Qwen3CodePredictor:
 
         # 仅在启用原生整帧循环时构建连续 15 路 Predictor 查表矩阵，未启用时保持零额外内存占用。
         self._native_embed_tables: np.ndarray | None = (
-            np.ascontiguousarray(np.stack(assets.emb_tables_1024[1 : self._num_codebooks], axis=0), dtype=np.float32)
+            np.ascontiguousarray(
+                np.stack(assets.emb_tables_1024[1 : self._num_codebooks], axis=0), dtype=np.float32
+            )
             if self._apple is None and bound_core is not None and self._num_codebooks > 1
             else None
         )
-
-        # 预分配单帧复用缓冲，避免高频 AR 热循环中每帧重复分配小数组。
-        self._prefill_buf = np.empty((1, 2, assets.predictor_dim), dtype=np.float32)
-        self._summed_buf = np.empty((assets.hidden_dim,), dtype=np.float32)
-        self._codes_buf = np.empty((self._num_codebooks,), dtype=np.int64)
 
     @staticmethod
     def _build_split_head_projector(
@@ -199,13 +217,13 @@ class Qwen3CodePredictor:
         if self._num_codebooks <= 1:
             return self._codes_buf.copy(), self._summed_buf
 
-        # MLX 每帧只读回一次完整码本。挂载 LoRA 时由 llama.cpp 在同一 GGUF 上执行。
-        if self._apple is not None and self.adapter_fingerprint == "base":
+        # 每帧只读回一次完整码本。旧 F16 GGUF 附带 LoRA 时交给 llama.cpp。
+        if self._apple is not None and (self._apple is self.stage or self.adapter_fingerprint == "base"):
             codes = self._apple.frame(self._prefill_buf, sampler, sampling_params)
             self._codes_buf[1:] = codes
             for i, token in enumerate(codes, start=1):
-                self._summed_buf += self.assets.get_codec_embedding(i,int(token))
-            return self._codes_buf.copy(),self._summed_buf
+                self._summed_buf += self.assets.get_codec_embedding(i, int(token))
+            return self._codes_buf.copy(), self._summed_buf
 
         # 命中可选 streamvox_core 时走单次整帧原生紧循环；0.6B 原地完成嵌入累加，1.7B 仅回收主干 2048 维累加。
         if self.stage.uses_native_core and self._native_embed_tables is not None:
@@ -260,6 +278,9 @@ class Qwen3CodePredictor:
 
     def close(self) -> None:
         """幂等释放 Predictor 适配器绑定与底层上下文。"""
+        if self._apple is not None and self._apple is self.stage:
+            self.stage.unmount_adapters()
+            return
         if self._apple is not None:
             self._apple.close()
             self._apple = None

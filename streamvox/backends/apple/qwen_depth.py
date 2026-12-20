@@ -107,6 +107,12 @@ class QwenDepth(VoiceTransformer):
         # In the third FFN, real SwiGLU activations exceed the FP16 range.
         return super()._block(*args, **kwargs, project=lambda x, w: project_half(x, w[0]))
 
+    def _scores(self, hidden, j):
+        return project_half(hidden, self.output[j * 2048 : (j + 1) * 2048])
+
+    def _next_embedding(self, j, code):
+        return self.embedding[2048 * j + code].reshape(1, 1, 1024).astype(mx.float32)
+
     def _compile(self, temperature, k, p):
         def step(prefill, random):
             cache = None
@@ -114,11 +120,11 @@ class QwenDepth(VoiceTransformer):
             x = prefill
             for j in range(15):
                 hidden, cache = self.forward(x, 0 if j == 0 else j + 1, cache)
-                scores = project_half(hidden, self.output[j * 2048 : (j + 1) * 2048])
+                scores = self._scores(hidden, j)
                 code = sample(scores, random[j], k, p, temperature)
                 codes.append(mx.where(mx.all(mx.isfinite(scores)), code, -1))
                 if j < 14:
-                    x = self.embedding[2048 * j + code].reshape(1, 1, 1024).astype(mx.float32)
+                    x = self._next_embedding(j, code)
             return mx.stack(codes)
 
         return mx.compile(step)

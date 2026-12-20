@@ -9,7 +9,7 @@ import os
 from pathlib import Path
 import threading
 import time
-from typing import Any, Iterator, Sequence
+from typing import TYPE_CHECKING, Any, Iterator, Sequence
 
 import numpy as np
 from tokenizers import Tokenizer
@@ -76,10 +76,15 @@ def _read_env_positive_int(name: str) -> int:
         return 0
 
 
+if TYPE_CHECKING:
+    from ...backends.apple.qwen_indexed import IndexedDepth
+    from ...backends.apple.qwen_lora import PredictorAdapters
+
+
 def _compute_compat_fingerprint(
     model_name: str,
     talker_model: LlamaModel,
-    predictor_model: LlamaModel,
+    predictor_model: LlamaModel | IndexedDepth,
 ) -> str:
     """基于 Talker/Predictor 架构维度计算确定性底座兼容性指纹（兼容离线拆头变体）。"""
     payload = {
@@ -221,9 +226,9 @@ class Qwen3Runtime:
         self.codec_encoder: Qwen3CodecEncoder | None = None
         self.speaker_encoder: Qwen3SpeakerEncoder | None = None
         self.talker_model: LlamaModel | None = None
-        self.predictor_model: LlamaModel | None = None
+        self.predictor_model: LlamaModel | IndexedDepth | None = None
         self.talker_adapter_pool: GgufAdapterPool | None = None
-        self.predictor_adapter_pool: GgufAdapterPool | None = None
+        self.predictor_adapter_pool: GgufAdapterPool | PredictorAdapters | None = None
         self.talker: Qwen3Talker | None = None
         self.predictor: Qwen3CodePredictor | None = None
         self._cuda_stream: CudaStream | None = None
@@ -294,11 +299,20 @@ class Qwen3Runtime:
         predictor_path = core_dir / paths.predictor_filename
         precomputed = False
         fused = False
+        indexed = False
         mode = ""
         self._causal_prompt = None
         if native:
-            mode=json.loads(validation.manifest_path.read_bytes()).get("apple",{}).get("mode","")
-            fused=mode in {"fp16-mlx","q8-mlx","fp16-stream","q8-stream","fp16-stream32","q8-stream32"}
+            mode = json.loads(validation.manifest_path.read_bytes()).get("apple", {}).get("mode", "")
+            indexed = mode == "fp16-indexed-stream"
+            fused = indexed or mode in {
+                "fp16-mlx",
+                "q8-mlx",
+                "fp16-stream",
+                "q8-stream",
+                "fp16-stream32",
+                "q8-stream32",
+            }
             declared = set(validation.asset_paths)
             choices = [ext for ext in ("f16", "q8_0") if core_dir / f"qwen3_tts_talker.{ext}.gguf" in declared]
             if choices:
@@ -306,17 +320,26 @@ class Qwen3Runtime:
                 talker_path = core_dir / f"qwen3_tts_talker.{dtype}.gguf"
                 pred_dtype = "f16" if fused else dtype
                 predictor_path = core_dir / f"qwen3_tts_predictor.{pred_dtype}.gguf"
+                if indexed:
+                    if dtype != "f16":
+                        raise ValueError("Indexed predictor requires the F16 Talker")
+                    indexed_assets = apple_components(validation, ckpt_dir, "qwen_predictor", enabled=apple)
+                    if not indexed_assets:
+                        raise ValueError("Qwen3 原生包缺少预测器")
+                    predictor_path = indexed_assets["qwen_predictor"]
                 if len(choices) != 1 or predictor_path not in declared:
                     raise ValueError("Qwen3 Talker 与 Predictor 原生精度版本不符")
                 precomputed = True
             elif talker_path not in declared or predictor_path not in declared:
                 raise ValueError("原生包未登记 Qwen3 的两个 GGUF 主干")
-        fused_predictor = predictor_path if fused and precomputed else None
-        self.assets = Qwen3Assets(core_dir, gpu_ops=self.gpu_ops, precomputed=precomputed, fused_predictor=fused_predictor)
+        fused_predictor = predictor_path if fused and precomputed and not indexed else None
+        self.assets = Qwen3Assets(
+            core_dir, gpu_ops=self.gpu_ops, precomputed=precomputed, fused_predictor=fused_predictor
+        )
         self.prompt_builder = Qwen3PromptBuilder(self.tokenizer, self.assets)
 
         encoder = apple_components(validation, ckpt_dir, "mimi_encoder", enabled=bool(native))
-        codec_enc_path = encoder.get("mimi_encoder",ckpt_dir / paths.codec_encoder_filename)
+        codec_enc_path = encoder.get("mimi_encoder", ckpt_dir / paths.codec_encoder_filename)
         speaker = apple_components(validation, ckpt_dir, "speaker_encoder", enabled=bool(native))
         spk_enc_path = speaker.get("speaker_encoder", core_dir / paths.speaker_encoder_filename)
         if native and (codec_enc_path not in declared or spk_enc_path not in declared):
@@ -337,14 +360,20 @@ class Qwen3Runtime:
         self.native_core = load_native_core()
 
         # 先探测 *_split_heads 精简变体，兼容移除原版 30,720 词表 GGUF 的 ModelBundle v2 目录。
-        split_head_assets = discover_predictor_split_heads(
-            predictor_path,
-            variants=validation.variants,
-            preserve_raw_q8_0=self.native_core is not None,
+        split_head_assets = (
+            None
+            if indexed
+            else discover_predictor_split_heads(
+                predictor_path,
+                variants=validation.variants,
+                preserve_raw_q8_0=self.native_core is not None,
+            )
         )
         if split_head_assets is None and not predictor_path.is_file():
             raise FileNotFoundError(f"缺失 Qwen3 Predictor GGUF：{predictor_path}")
-        effective_predictor_path = split_head_assets.slim_gguf_path if split_head_assets is not None else predictor_path
+        effective_predictor_path = (
+            split_head_assets.slim_gguf_path if split_head_assets is not None else predictor_path
+        )
 
         self.talker_model = LlamaModel(
             talker_path,
@@ -352,17 +381,23 @@ class Qwen3Runtime:
             device_id=llama_dev_id,
             n_gpu_layers=self.config.talker_n_gpu_layers,
         )
-        self.predictor_model = LlamaModel(
-            effective_predictor_path,
-            backend=llama_res.backend,
-            device_id=llama_dev_id,
-            n_gpu_layers=self.config.predictor_n_gpu_layers,
-        )
-        self.native_core = bind_native_core_for_model(self.native_core, self.predictor_model)
-
         pool_bytes = self.config.adapter_pool_mb * 1024 * 1024
         self.talker_adapter_pool = GgufAdapterPool(self.talker_model, max_bytes=pool_bytes)
-        self.predictor_adapter_pool = GgufAdapterPool(self.predictor_model, max_bytes=pool_bytes)
+        if indexed:
+            from ...backends.apple.qwen_indexed import IndexedDepth as Predictor
+
+            self.predictor_model = Predictor(predictor_path, self.assets, max_bytes=pool_bytes)
+            self.predictor_adapter_pool = self.predictor_model.adapters
+            self.native_core = bind_native_core_for_model(self.native_core, self.talker_model)
+        else:
+            self.predictor_model = LlamaModel(
+                effective_predictor_path,
+                backend=llama_res.backend,
+                device_id=llama_dev_id,
+                n_gpu_layers=self.config.predictor_n_gpu_layers,
+            )
+            self.native_core = bind_native_core_for_model(self.native_core, self.predictor_model)
+            self.predictor_adapter_pool = GgufAdapterPool(self.predictor_model, max_bytes=pool_bytes)
 
         strict_fp32 = self.precision == PrecisionPolicy.STRICT_FP32
         kv_type = GGML_TYPE_F32 if strict_fp32 else GGML_TYPE_F16
@@ -410,6 +445,7 @@ class Qwen3Runtime:
             gpu_ops=self.gpu_ops,
             native_core=self.native_core,
             fused_predictor=fused_predictor,
+            indexed=indexed,
         )
 
         raw_decoder_path = native.get("qwen_decoder", ckpt_dir / paths.decoder_filename)
@@ -443,7 +479,7 @@ class Qwen3Runtime:
             sample_rate=self.sample_rate,
             chunk_size=self.config.chunk_size,
             use_mlx=apple,
-            causal=mode.endswith(("-stream","-stream32")),
+            causal=mode.endswith(("-stream", "-stream32")),
             full_decoder=mode.endswith("-stream32"),
         )
         self.pipeline = UnifiedStreamingPipeline(
@@ -464,9 +500,9 @@ class Qwen3Runtime:
             onnx_backend=onnx_res.backend,
             onnx_device_id=onnx_res.device_index,
             onnx_sessions=onnx_sessions,
-            mlx_stages=(("predictor","codec_decoder") if fused else (("codec_decoder",) if apple else ()))
-                       + (("codec_encoder",) if encoder else ())
-                       + (("speaker_encoder",) if speaker else ()),
+            mlx_stages=(("predictor", "codec_decoder") if fused else (("codec_decoder",) if apple else ()))
+            + (("codec_encoder",) if encoder else ())
+            + (("speaker_encoder",) if speaker else ()),
         )
 
         compat_fp = validation.compat_fingerprint or _compute_compat_fingerprint(
@@ -484,7 +520,11 @@ class Qwen3Runtime:
                 "n_ctx": str(self.config.n_ctx),
                 "chunk_size": str(self.config.chunk_size),
                 "mlx_stages": ",".join(self.backend_status.mlx_stages),
-                "predictor_mode": "mlx_f16" if fused else ("split_heads" if self.predictor.using_split_heads else "slice_2048"),
+                "predictor_mode": "mlx_indexed_f16"
+                if indexed
+                else "mlx_f16"
+                if fused
+                else ("split_heads" if self.predictor.using_split_heads else "slice_2048"),
                 "native_core": str(self.native_core is not None).lower(),
                 "fast_verified": str(validation.fast_verified).lower(),
             },

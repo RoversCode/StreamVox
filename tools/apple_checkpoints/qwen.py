@@ -111,7 +111,7 @@ def _gguf(src, template, target, predictor, mode, projected, *, fused=False):
         raise ValueError("GGUF tensor contract changed")
 
 
-def _tables(src, root, *, fused=False):
+def _tables(src, root, *, fused=False, indexed=False):
     folder = root / "embeddings"
     folder.mkdir(parents=True)
     projection = "talker.code_predictor.small_to_mtp_projection"
@@ -137,6 +137,8 @@ def _tables(src, root, *, fused=False):
             unfolded = unfolded @ p + bias
             if not fused or i == 0:
                 np.save(folder / f"predictor_embedding_{i}.npy", unfolded, allow_pickle=False)
+            elif indexed:
+                np.save(folder / f"predictor_embedding_{i}.npy", unfolded.astype("f2"), allow_pickle=False)
         projected.append(unfolded)
     # The text MLP uses SiLU. Fold only the final results to FP16, keeping both
     # affine transforms and the nonlinear operation in FP32 during conversion.
@@ -160,8 +162,11 @@ def _tables(src, root, *, fused=False):
     return projected
 
 
-def convert(b, original: Path, mode: str, *, mimi=False,speaker=False):
+def convert(b, original: Path, mode: str, *, mimi=False, speaker=False):
     requested = mode
+    indexed = mode == "fp16-indexed-stream"
+    if indexed:
+        mode = "fp16-stream"
     causal = mode.endswith(("-stream", "-stream32"))
     fused = causal or mode in {"fp16-mlx", "q8-mlx"}
     mode = mode.removesuffix("-mlx").removesuffix("-stream").removesuffix("-stream32")
@@ -171,14 +176,16 @@ def convert(b, original: Path, mode: str, *, mimi=False,speaker=False):
     if speaker:
         from .speaker import pack_speaker
 
-        pack_speaker(b,src)
+        pack_speaker(b, src)
     if mimi:
         from .mimi import pack_mimi
 
-        pack_mimi(b,original)
+        pack_mimi(b, original)
     for name in sorted(b.inputs):
-        if name.endswith("tokenizer.json") or (not speaker and name.endswith("_speaker_encoder.fp16.onnx")) or (
-            not mimi and name.endswith("_codec_encoder.fp16.onnx")
+        if (
+            name.endswith("tokenizer.json")
+            or (not speaker and name.endswith("_speaker_encoder.fp16.onnx"))
+            or (not mimi and name.endswith("_codec_encoder.fp16.onnx"))
         ):
             b.reuse(name)
     if causal:
@@ -188,8 +195,13 @@ def convert(b, original: Path, mode: str, *, mimi=False,speaker=False):
     else:
         pack_codec(b, "qwen")
     core = "clone_0.6B" if "0.6b" in b.model else "clone_1.7B"
-    tables = _tables(src, b.ckpt / core, fused=fused)
+    tables = _tables(src, b.ckpt / core, fused=fused, indexed=indexed)
     for predictor in (False, True):
+        if predictor and indexed:
+            from .qwen_indexed import pack_predictor
+
+            pack_predictor(b, src)
+            continue
         stem = "qwen3_tts_predictor" if predictor else "qwen3_tts_talker"
         kind = "fp16" if predictor and fused else mode
         template = b.base / core / (stem + (".q8_0.gguf" if predictor else ".q5_k.gguf"))
@@ -199,11 +211,13 @@ def convert(b, original: Path, mode: str, *, mimi=False,speaker=False):
     b.finish(
         {
             "talker": fmt,
-            "predictor": "GGUF F16 / MLX" if fused else fmt,
+            "predictor": "MLX FP16 / lossless uint12 indices"
+            if indexed
+            else ("GGUF F16 / MLX" if fused else fmt),
             "tables": "BF16/FP16/FP32",
             "codec": "FP32" if requested.endswith("32") else "FP16/FP32",
-            **({"speaker_encoder":"ECAPA-TDNN BF16, FP32 compute"} if speaker else {}),
-            **({"reference_encoder":"Mimi MLX FP32"} if mimi else {}),
+            **({"speaker_encoder": "ECAPA-TDNN BF16, FP32 compute"} if speaker else {}),
+            **({"reference_encoder": "Mimi MLX FP32"} if mimi else {}),
         },
         mode=requested,
     )

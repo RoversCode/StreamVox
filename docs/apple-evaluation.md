@@ -215,3 +215,14 @@ python -m tools.apple_eval.cross_asr --cache "$CACHE/whisper" --out "$CACHE/alte
 ~~~
 
 识别只提供语种，纯英文指定英文，含汉字或只有数字的样本指定中文。每条独立贪心解码，不提供文稿提示。保留 Whisper 原文和繁转简文本。两个转写器各算一份指标，不能挑选更低的错误率作为最终结果。仪表盘按音频 SHA-256 校验第二份结果，可按两次转写的分歧程度排序。完成盲听后，再展开查看转写。带逐条结果的仪表盘、试听包、缓存和参考音只用于本地复核。
+
+### Qwen3-TTS 的无损索引验证
+
+离线转换用相同上游参数与同一套声码器，分别导出 fp16-stream 和 fp16-indexed-stream 两份开发检查点。比较时以同一套真实生成历史驱动两个预测器，再单独与原始 PyTorch MPS 对照。每块 262,144 个半精度权重按位模式建立字典。若出现超过 4,096 种位模式，转换器直接报错，保留未压缩路径。导出、读回和 Metal 投影都要分别检查。
+
+~~~sh
+python -m tools.apple_eval.indexed_predictor --dense "$DENSE" --indexed "$INDEXED" \
+    --traces "$CACHE/qwen-capture" --out "$CACHE/qwen-bits.json"
+~~~
+
+上面的工具需要 qwen_probe 的 capture 结果。它从每段实际输入抽取多个位置，逐字节比较所有中间层、15 个码本的完整输出以及真实输入。工具还会在临时目录生成一个只用于验证挂载的 LoRA，执行预加载、挂载、卸载、重新挂载和驱逐，检查恢复结果。合成测试用适配器只验证隔离行为，不能代替个人 LoRA 的听感验证。
