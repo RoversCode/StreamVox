@@ -14,7 +14,7 @@ on:
   workflow_dispatch:
     inputs:
       windows_sdk:
-        description: Build and verify the Windows Python distribution only
+        description: Build the Windows Python distribution and check Windows and Linux routing
         type: boolean
         default: false
       windows_run:
@@ -48,6 +48,41 @@ jobs:
           WINDOWS_RUN: ${{ inputs.windows_run }}
           RELEASE_TAG: ${{ inputs.release_tag }}
         run: python3 tools/attach_windows_release.py
+
+  sdk_compatibility:
+    if: github.event_name == 'workflow_dispatch' && inputs.windows_sdk && inputs.windows_run == '' && inputs.release_tag == ''
+    name: Test SDK routing and distribution on ${{ matrix.os }}
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            runtime: directml
+          - os: ubuntu-24.04
+            runtime: cpu
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install the locked platform runtime
+        run: |
+          python -m pip install uv
+          uv sync --locked --group dev --extra ${{ matrix.runtime }} --no-install-project
+      # All tests here use local fixtures or mocks. No model download or inference benchmark.
+      - name: Check universal assets, backend choices and package boundaries
+        run: >-
+          uv run --no-sync python -m pytest -q --tb=short
+          tests/test_platform_routing.py tests/test_download.py tests/test_pinned_download.py
+          tests/test_assets_layer.py tests/test_execution_plan_llama_backend.py
+          tests/test_llama_backend_selection.py tests/test_explicit_backend.py
+          tests/test_no_torch_runtime.py tests/test_release_contract.py
 
   windows_sdk:
     if: github.event_name == 'workflow_dispatch' && inputs.windows_sdk && inputs.windows_run == '' && inputs.release_tag == ''
