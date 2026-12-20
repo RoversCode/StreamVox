@@ -2,7 +2,7 @@
 
 StreamVox 是一个本地运行的 Python 流式语音合成（TTS）库。传入文本和可选的参考音频、音色描述或 LoRA 音色包，引擎会逐块输出单声道 `float32` PCM 波形，可直接实时播放、网络推流或保存为 WAV 文件。
 
-运行时只依赖 `llama.cpp` 和 ONNX Runtime，**不需要安装 PyTorch**。首次按模型名调用时会自动从 ModelScope 下载并校验权重，之后全程离线运行。
+语音推理使用 llama.cpp 和 ONNX Runtime，Apple Silicon 还会使用 MLX。**不需要安装 PyTorch**。首次按模型名调用时会自动从 ModelScope 下载并校验权重，之后全程离线运行。
 
 **StreamVox 3.0.0** 提供 Windows x64 和 [macOS 15+ Apple Silicon](docs/macos.md) 的 CPython 3.12 安装包。Linux x86_64 可以从源码运行。2.x 用户请先阅读[接口与音色迁移指南](docs/migration-3.md)。SDK 自有代码采用 Apache-2.0，模型权重按各自许可条款使用。[SDK 许可证](LICENSE) · [模型许可](docs/model-licenses.md)
 
