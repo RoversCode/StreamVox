@@ -1,6 +1,10 @@
 version = 1
 revision = 3
 requires-python = "==3.12.*"
+resolution-markers = [
+    "sys_platform == 'darwin'",
+    "sys_platform != 'darwin'",
+]
 conflicts = [[
     { package = "streamvox", extra = "cpu" },
     { package = "streamvox", extra = "directml" },
@@ -30,7 +34,7 @@ name = "build"
 version = "1.6.1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "colorama", marker = "os_name == 'nt' or (extra == 'extra-9-streamvox-cpu' and extra == 'extra-9-streamvox-directml') or (extra == 'extra-9-streamvox-cpu' and extra == 'extra-9-streamvox-onnx-cuda') or (extra == 'extra-9-streamvox-directml' and extra == 'extra-9-streamvox-onnx-cuda')" },
+    { name = "colorama", marker = "(os_name == 'nt' and sys_platform != 'darwin') or (os_name != 'nt' and extra == 'extra-9-streamvox-cpu' and extra == 'extra-9-streamvox-directml') or (os_name != 'nt' and extra == 'extra-9-streamvox-cpu' and extra == 'extra-9-streamvox-onnx-cuda') or (os_name != 'nt' and extra == 'extra-9-streamvox-directml' and extra == 'extra-9-streamvox-onnx-cuda') or (sys_platform == 'darwin' and extra == 'extra-9-streamvox-cpu' and extra == 'extra-9-streamvox-directml') or (sys_platform == 'darwin' and extra == 'extra-9-streamvox-cpu' and extra == 'extra-9-streamvox-onnx-cuda') or (sys_platform == 'darwin' and extra == 'extra-9-streamvox-directml' and extra == 'extra-9-streamvox-onnx-cuda')" },
     { name = "packaging" },
     { name = "pyproject-hooks" },
 ]
@@ -106,7 +110,7 @@ name = "coloredlogs"
 version = "15.0.1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "humanfriendly" },
+    { name = "humanfriendly", marker = "sys_platform == 'darwin' or extra == 'extra-9-streamvox-cpu' or extra == 'extra-9-streamvox-directml' or extra == 'extra-9-streamvox-onnx-cuda'" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/cc/c7/eed8f27100517e8c0e6b923d5f0845d0cb99763da6fdee00478f91db7325/coloredlogs-15.0.1.tar.gz", hash = "sha256:7c991aa71a4577af2f82600d8f8f3a89f936baeaf9b50a9c197da014e5bf16b0", size = 278520, upload-time = "2021-06-11T10:22:45.202Z" }
 wheels = [
@@ -118,7 +122,7 @@ name = "cryptography"
 version = "45.0.7"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "cffi", marker = "platform_python_implementation != 'PyPy' or (extra == 'extra-9-streamvox-cpu' and extra == 'extra-9-streamvox-directml') or (extra == 'extra-9-streamvox-cpu' and extra == 'extra-9-streamvox-onnx-cuda') or (extra == 'extra-9-streamvox-directml' and extra == 'extra-9-streamvox-onnx-cuda')" },
+    { name = "cffi", marker = "(platform_python_implementation != 'PyPy' and sys_platform != 'darwin') or (platform_python_implementation == 'PyPy' and extra == 'extra-9-streamvox-cpu' and extra == 'extra-9-streamvox-directml') or (platform_python_implementation == 'PyPy' and extra == 'extra-9-streamvox-cpu' and extra == 'extra-9-streamvox-onnx-cuda') or (platform_python_implementation == 'PyPy' and extra == 'extra-9-streamvox-directml' and extra == 'extra-9-streamvox-onnx-cuda') or (sys_platform == 'darwin' and extra == 'extra-9-streamvox-cpu' and extra == 'extra-9-streamvox-directml') or (sys_platform == 'darwin' and extra == 'extra-9-streamvox-cpu' and extra == 'extra-9-streamvox-onnx-cuda') or (sys_platform == 'darwin' and extra == 'extra-9-streamvox-directml' and extra == 'extra-9-streamvox-onnx-cuda')" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/a7/35/c495bffc2056f2dadb32434f1feedd79abde2a7f8363e1974afa9c33c7e2/cryptography-45.0.7.tar.gz", hash = "sha256:4b1654dfc64ea479c242508eb8c724044f1e964a47d1d1cacc5132292d851971", size = 744980, upload-time = "2025-09-01T11:15:03.146Z" }
 wheels = [
@@ -247,7 +251,7 @@ name = "humanfriendly"
 version = "10.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "pyreadline3", marker = "sys_platform == 'win32'" },
+    { name = "pyreadline3", marker = "(sys_platform == 'win32' and extra == 'extra-9-streamvox-cpu') or (sys_platform == 'win32' and extra == 'extra-9-streamvox-directml') or (sys_platform == 'win32' and extra == 'extra-9-streamvox-onnx-cuda') or (extra == 'extra-9-streamvox-cpu' and extra == 'extra-9-streamvox-directml') or (extra == 'extra-9-streamvox-cpu' and extra == 'extra-9-streamvox-onnx-cuda') or (extra == 'extra-9-streamvox-directml' and extra == 'extra-9-streamvox-onnx-cuda')" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/cc/3f/2c29224acb2e2df4d2046e4c73ee2662023c58ff5b113c4c1adac0886c43/humanfriendly-10.0.tar.gz", hash = "sha256:6b0b831ce8f15f7300721aa49829fc4e83921a9a301cc7f606be6686a2288ddc", size = 360702, upload-time = "2021-09-17T21:40:43.31Z" }
 wheels = [
@@ -457,6 +461,33 @@ wheels = [
 ]
 
 [[package]]
+name = "mlx"
+version = "0.33.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "mlx-metal", marker = "sys_platform == 'darwin' or (extra == 'extra-9-streamvox-cpu' and extra == 'extra-9-streamvox-directml') or (extra == 'extra-9-streamvox-cpu' and extra == 'extra-9-streamvox-onnx-cuda') or (extra == 'extra-9-streamvox-directml' and extra == 'extra-9-streamvox-onnx-cuda')" },
+]
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/8a/c0/3a36d97dac560ffd1fb7d36d4ffd702c1808881fb0a2b9dedeede2f2aadb/mlx-0.33.0-cp312-cp312-macosx_15_0_arm64.whl", hash = "sha256:974ab0b9e187299e15bae3d12faf7978d6980e062e4df0bceb66fdb7981144ce", size = 688576, upload-time = "2026-12-18T07:27:23.401Z" },
+    { url = "https://files.pythonhosted.org/packages/e1/1d/07fa0b9571a0514e7894c35db0ee01c5ff86bad408fa923d9b962e2258d5/mlx-0.33.0-cp312-cp312-macosx_26_0_arm64.whl", hash = "sha256:ee09bb5d64c33fac8fbd19dbe3ce5af2f97eedd9bf1402ad0fda36cf6dc887f5", size = 688611, upload-time = "2026-12-18T07:27:24.964Z" },
+    { url = "https://files.pythonhosted.org/packages/b5/6e/ecc57f56a3fa9f0426c63aaa1def2e02d27a26fb43c24fec349ea479f48e/mlx-0.33.0-cp312-cp312-macosx_27_0_arm64.whl", hash = "sha256:a5bfc218a80489e212fbb80759775671f40faf520176df9369ee72070ef03b6f", size = 688610, upload-time = "2026-12-18T07:27:26.681Z" },
+    { url = "https://files.pythonhosted.org/packages/80/ff/9e5ef623851bf99c39606a507fc28293e82bb93f6f215d6cf1fed53c8e04/mlx-0.33.0-cp312-cp312-manylinux_2_39_aarch64.whl", hash = "sha256:a11b05b6d38a76eb7295463758c2fa2a5b10c35427e8ef691d9dcbe02145c0e2", size = 709399, upload-time = "2026-12-18T07:27:28.175Z" },
+    { url = "https://files.pythonhosted.org/packages/da/cc/357b2aab466d3d52f6a5979164833140af584f428846a922021037ba531b/mlx-0.33.0-cp312-cp312-manylinux_2_39_x86_64.whl", hash = "sha256:178e7ce4a3d64fbd42569f2361fdb266b1715b0644c9534518bddb85338a0a60", size = 809401, upload-time = "2026-12-18T07:27:29.943Z" },
+    { url = "https://files.pythonhosted.org/packages/49/a0/a013bfe7176b05fc1790357a22110e02c640625830918397b3aa283e29cc/mlx-0.33.0-cp312-cp312-win_amd64.whl", hash = "sha256:346294d03e704544502f96e9d93e3d0d28930b531e31ed6fa144b057ae9ad473", size = 667001, upload-time = "2026-12-18T07:27:31.282Z" },
+    { url = "https://files.pythonhosted.org/packages/d5/c3/200948d519cc12a99ef701246c0fc6dabcd83ddc7402872c51e7ddb25d5e/mlx-0.33.0-cp312-cp312-win_arm64.whl", hash = "sha256:97503f17ef7ad54206aa776fbb08319575afc19c5cadb0d9fdf282e6a9a79b72", size = 660109, upload-time = "2026-12-18T07:27:32.906Z" },
+]
+
+[[package]]
+name = "mlx-metal"
+version = "0.33.0"
+source = { registry = "https://pypi.org/simple" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/40/38/cf323af2368b4475c7d61fec941e39c7d70f5c0f1d2908abbb3ee32209a7/mlx_metal-0.33.0-py3-none-macosx_15_0_arm64.whl", hash = "sha256:fa23fed91f314ab5582aafc3aef731d16b4f0ac311322363fa604817cdbaa193", size = 46719870, upload-time = "2026-12-18T07:26:58.334Z" },
+    { url = "https://files.pythonhosted.org/packages/ca/61/cf1053951a27d0026b634f4ad46b860ff082404c44836e24a6af7ea80d0e/mlx_metal-0.33.0-py3-none-macosx_26_0_arm64.whl", hash = "sha256:a9d7fdb8586e99280ab25e3d9b978a00951f8147e8f23e2cec54c85bbd299fb7", size = 82398488, upload-time = "2026-12-18T07:27:01.706Z" },
+    { url = "https://files.pythonhosted.org/packages/e6/a0/07d860dc4c2a7502c8620a454975095e5423c3fa5686d9cbf69cb9698a11/mlx_metal-0.33.0-py3-none-macosx_27_0_arm64.whl", hash = "sha256:badd3decd5bbd9ddd905a6f35e5ac6111a72a43294acd0679b5414ab9dafc6e0", size = 83275527, upload-time = "2026-12-18T07:27:05.074Z" },
+]
+
+[[package]]
 name = "modelscope"
 version = "1.30.0"
 source = { registry = "https://pypi.org/simple" }
@@ -642,12 +673,12 @@ name = "onnxruntime"
 version = "1.21.1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "coloredlogs" },
-    { name = "flatbuffers" },
-    { name = "numpy" },
-    { name = "packaging" },
-    { name = "protobuf" },
-    { name = "sympy" },
+    { name = "coloredlogs", marker = "sys_platform == 'darwin' or extra == 'extra-9-streamvox-cpu' or (extra == 'extra-9-streamvox-directml' and extra == 'extra-9-streamvox-onnx-cuda')" },
+    { name = "flatbuffers", marker = "sys_platform == 'darwin' or extra == 'extra-9-streamvox-cpu' or (extra == 'extra-9-streamvox-directml' and extra == 'extra-9-streamvox-onnx-cuda')" },
+    { name = "numpy", marker = "sys_platform == 'darwin' or extra == 'extra-9-streamvox-cpu' or (extra == 'extra-9-streamvox-directml' and extra == 'extra-9-streamvox-onnx-cuda')" },
+    { name = "packaging", marker = "sys_platform == 'darwin' or extra == 'extra-9-streamvox-cpu' or (extra == 'extra-9-streamvox-directml' and extra == 'extra-9-streamvox-onnx-cuda')" },
+    { name = "protobuf", marker = "sys_platform == 'darwin' or extra == 'extra-9-streamvox-cpu' or (extra == 'extra-9-streamvox-directml' and extra == 'extra-9-streamvox-onnx-cuda')" },
+    { name = "sympy", marker = "sys_platform == 'darwin' or extra == 'extra-9-streamvox-cpu' or (extra == 'extra-9-streamvox-directml' and extra == 'extra-9-streamvox-onnx-cuda')" },
 ]
 wheels = [
     { url = "https://files.pythonhosted.org/packages/a5/42/274438bbc259439fa1606d0d6d2eef4171cdbd2d7a1c3b249b4ba440424b/onnxruntime-1.21.1-cp312-cp312-macosx_13_0_universal2.whl", hash = "sha256:f615c05869a523a94d0a4de1f0936d0199a473cf104d630fc26174bebd5759bd", size = 33658457, upload-time = "2025-04-18T12:01:22.937Z" },
@@ -661,12 +692,12 @@ name = "onnxruntime-directml"
 version = "1.21.1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "coloredlogs" },
-    { name = "flatbuffers" },
-    { name = "numpy" },
-    { name = "packaging" },
-    { name = "protobuf" },
-    { name = "sympy" },
+    { name = "coloredlogs", marker = "sys_platform != 'darwin'" },
+    { name = "flatbuffers", marker = "sys_platform != 'darwin'" },
+    { name = "numpy", marker = "sys_platform != 'darwin'" },
+    { name = "packaging", marker = "sys_platform != 'darwin'" },
+    { name = "protobuf", marker = "sys_platform != 'darwin'" },
+    { name = "sympy", marker = "sys_platform != 'darwin'" },
 ]
 wheels = [
     { url = "https://files.pythonhosted.org/packages/6d/c4/a13a6f300d413fa4779b56dded2aa75f2baf1a86eba7c51afe54b99d63d8/onnxruntime_directml-1.21.1-cp312-cp312-win_amd64.whl", hash = "sha256:ebef3f6ec3bf02bf7758401020f9a20b767acbb47fbb4c9fbf461fe94b13ab70", size = 24032361, upload-time = "2025-04-18T12:00:50.176Z" },
@@ -752,6 +783,22 @@ wheels = [
     { url = "https://files.pythonhosted.org/packages/85/29/64de04a0ac142fb685fd09999bc3d337943fb386f3a0ec57f92fd8203f97/protobuf-7.34.1-cp310-abi3-win32.whl", hash = "sha256:34b84ce27680df7cca9f231043ada0daa55d0c44a2ddfaa58ec1d0d89d8bf60a", size = 426628, upload-time = "2026-03-20T17:34:42.536Z" },
     { url = "https://files.pythonhosted.org/packages/4d/87/cb5e585192a22b8bd457df5a2c16a75ea0db9674c3a0a39fc9347d84e075/protobuf-7.34.1-cp310-abi3-win_amd64.whl", hash = "sha256:e97b55646e6ce5cbb0954a8c28cd39a5869b59090dfaa7df4598a7fba869468c", size = 437901, upload-time = "2026-03-20T17:34:44.112Z" },
     { url = "https://files.pythonhosted.org/packages/88/95/608f665226bca68b736b79e457fded9a2a38c4f4379a4a7614303d9db3bc/protobuf-7.34.1-py3-none-any.whl", hash = "sha256:bb3812cd53aefea2b028ef42bd780f5b96407247f20c6ef7c679807e9d188f11", size = 170715, upload-time = "2026-03-20T17:34:45.384Z" },
+]
+
+[[package]]
+name = "psutil"
+version = "7.2.2"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/aa/c6/d1ddf4abb55e93cebc4f2ed8b5d6dbad109ecb8d63748dd2b20ab5e57ebe/psutil-7.2.2.tar.gz", hash = "sha256:0746f5f8d406af344fd547f1c8daa5f5c33dbc293bb8d6a16d80b4bb88f59372", size = 493740, upload-time = "2026-01-28T18:14:54.428Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/e7/36/5ee6e05c9bd427237b11b3937ad82bb8ad2752d72c6969314590dd0c2f6e/psutil-7.2.2-cp36-abi3-macosx_10_9_x86_64.whl", hash = "sha256:ed0cace939114f62738d808fdcecd4c869222507e266e574799e9c0faa17d486", size = 129090, upload-time = "2026-01-28T18:15:22.168Z" },
+    { url = "https://files.pythonhosted.org/packages/80/c4/f5af4c1ca8c1eeb2e92ccca14ce8effdeec651d5ab6053c589b074eda6e1/psutil-7.2.2-cp36-abi3-macosx_11_0_arm64.whl", hash = "sha256:1a7b04c10f32cc88ab39cbf606e117fd74721c831c98a27dc04578deb0c16979", size = 129859, upload-time = "2026-01-28T18:15:23.795Z" },
+    { url = "https://files.pythonhosted.org/packages/b5/70/5d8df3b09e25bce090399cf48e452d25c935ab72dad19406c77f4e828045/psutil-7.2.2-cp36-abi3-manylinux2010_x86_64.manylinux_2_12_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:076a2d2f923fd4821644f5ba89f059523da90dc9014e85f8e45a5774ca5bc6f9", size = 155560, upload-time = "2026-01-28T18:15:25.976Z" },
+    { url = "https://files.pythonhosted.org/packages/63/65/37648c0c158dc222aba51c089eb3bdfa238e621674dc42d48706e639204f/psutil-7.2.2-cp36-abi3-manylinux2014_aarch64.manylinux_2_17_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:b0726cecd84f9474419d67252add4ac0cd9811b04d61123054b9fb6f57df6e9e", size = 156997, upload-time = "2026-01-28T18:15:27.794Z" },
+    { url = "https://files.pythonhosted.org/packages/8e/13/125093eadae863ce03c6ffdbae9929430d116a246ef69866dad94da3bfbc/psutil-7.2.2-cp36-abi3-musllinux_1_2_aarch64.whl", hash = "sha256:fd04ef36b4a6d599bbdb225dd1d3f51e00105f6d48a28f006da7f9822f2606d8", size = 148972, upload-time = "2026-01-28T18:15:29.342Z" },
+    { url = "https://files.pythonhosted.org/packages/04/78/0acd37ca84ce3ddffaa92ef0f571e073faa6d8ff1f0559ab1272188ea2be/psutil-7.2.2-cp36-abi3-musllinux_1_2_x86_64.whl", hash = "sha256:b58fabe35e80b264a4e3bb23e6b96f9e45a3df7fb7eed419ac0e5947c61e47cc", size = 148266, upload-time = "2026-01-28T18:15:31.597Z" },
+    { url = "https://files.pythonhosted.org/packages/b4/90/e2159492b5426be0c1fef7acba807a03511f97c5f86b3caeda6ad92351a7/psutil-7.2.2-cp37-abi3-win_amd64.whl", hash = "sha256:eb7e81434c8d223ec4a219b5fc1c47d0417b12be7ea866e24fb5ad6e84b3d988", size = 137737, upload-time = "2026-01-28T18:15:33.849Z" },
+    { url = "https://files.pythonhosted.org/packages/8c/c7/7bb2e321574b10df20cbde462a94e2b71d05f9bbda251ef27d104668306a/psutil-7.2.2-cp37-abi3-win_arm64.whl", hash = "sha256:8c233660f575a5a89e6d4cb65d9f938126312bca76d8fe087b947b3a1aaac9ee", size = 134617, upload-time = "2026-01-28T18:15:36.514Z" },
 ]
 
 [[package]]
@@ -972,8 +1019,8 @@ name = "secretstorage"
 version = "3.5.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "cryptography" },
-    { name = "jeepney" },
+    { name = "cryptography", marker = "sys_platform != 'darwin' or (extra == 'extra-9-streamvox-cpu' and extra == 'extra-9-streamvox-directml') or (extra == 'extra-9-streamvox-cpu' and extra == 'extra-9-streamvox-onnx-cuda') or (extra == 'extra-9-streamvox-directml' and extra == 'extra-9-streamvox-onnx-cuda')" },
+    { name = "jeepney", marker = "sys_platform != 'darwin' or (extra == 'extra-9-streamvox-cpu' and extra == 'extra-9-streamvox-directml') or (extra == 'extra-9-streamvox-cpu' and extra == 'extra-9-streamvox-onnx-cuda') or (extra == 'extra-9-streamvox-directml' and extra == 'extra-9-streamvox-onnx-cuda')" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/1c/03/e834bcd866f2f8a49a85eaff47340affa3bfa391ee9912a952a1faa68c7b/secretstorage-3.5.0.tar.gz", hash = "sha256:f04b8e4689cbce351744d5537bf6b1329c6fc68f91fa666f60a380edddcd11be", size = 19884, upload-time = "2025-11-23T19:02:53.191Z" }
 wheels = [
@@ -1057,21 +1104,27 @@ sdist = { url = "https://files.pythonhosted.org/packages/66/b7/4a1bc231e0681ebf3
 
 [[package]]
 name = "streamvox"
-version = "2.1.2"
+version = "3.0.0"
 source = { editable = "." }
 dependencies = [
+    { name = "audioread" },
     { name = "cn2an" },
     { name = "gguf" },
     { name = "hyperpyyaml" },
     { name = "inflect" },
     { name = "langdetect" },
-    { name = "librosa" },
+    { name = "librosa", marker = "sys_platform != 'darwin' or (extra == 'extra-9-streamvox-cpu' and extra == 'extra-9-streamvox-directml') or (extra == 'extra-9-streamvox-cpu' and extra == 'extra-9-streamvox-onnx-cuda') or (extra == 'extra-9-streamvox-directml' and extra == 'extra-9-streamvox-onnx-cuda')" },
+    { name = "mlx", marker = "(platform_machine == 'arm64' and sys_platform == 'darwin') or (platform_machine != 'arm64' and extra == 'extra-9-streamvox-cpu' and extra == 'extra-9-streamvox-directml') or (platform_machine != 'arm64' and extra == 'extra-9-streamvox-cpu' and extra == 'extra-9-streamvox-onnx-cuda') or (platform_machine != 'arm64' and extra == 'extra-9-streamvox-directml' and extra == 'extra-9-streamvox-onnx-cuda') or (sys_platform != 'darwin' and extra == 'extra-9-streamvox-cpu' and extra == 'extra-9-streamvox-directml') or (sys_platform != 'darwin' and extra == 'extra-9-streamvox-cpu' and extra == 'extra-9-streamvox-onnx-cuda') or (sys_platform != 'darwin' and extra == 'extra-9-streamvox-directml' and extra == 'extra-9-streamvox-onnx-cuda')" },
     { name = "modelscope" },
     { name = "munch" },
     { name = "numpy" },
+    { name = "onnxruntime", marker = "sys_platform == 'darwin' or (extra == 'extra-9-streamvox-cpu' and extra == 'extra-9-streamvox-directml') or (extra == 'extra-9-streamvox-cpu' and extra == 'extra-9-streamvox-onnx-cuda') or (extra == 'extra-9-streamvox-directml' and extra == 'extra-9-streamvox-onnx-cuda')" },
+    { name = "psutil", marker = "sys_platform == 'darwin' or (extra == 'extra-9-streamvox-cpu' and extra == 'extra-9-streamvox-directml') or (extra == 'extra-9-streamvox-cpu' and extra == 'extra-9-streamvox-onnx-cuda') or (extra == 'extra-9-streamvox-directml' and extra == 'extra-9-streamvox-onnx-cuda')" },
     { name = "requests" },
+    { name = "scipy" },
     { name = "sentencepiece" },
     { name = "soundfile" },
+    { name = "soxr" },
     { name = "srt" },
     { name = "tokenizers" },
 ]
@@ -1100,6 +1153,7 @@ onnx-cuda = [
 [package.dev-dependencies]
 dev = [
     { name = "build" },
+    { name = "librosa", marker = "sys_platform == 'darwin' or (extra == 'extra-9-streamvox-cpu' and extra == 'extra-9-streamvox-directml') or (extra == 'extra-9-streamvox-cpu' and extra == 'extra-9-streamvox-onnx-cuda') or (extra == 'extra-9-streamvox-directml' and extra == 'extra-9-streamvox-onnx-cuda')" },
     { name = "packaging" },
     { name = "pytest" },
     { name = "setuptools" },
@@ -1109,12 +1163,14 @@ dev = [
 
 [package.metadata]
 requires-dist = [
+    { name = "audioread", specifier = ">=3,<4" },
     { name = "cn2an", specifier = "==0.5.23" },
     { name = "gguf", specifier = "==0.18.0" },
     { name = "hyperpyyaml", specifier = ">=1.2.3" },
     { name = "inflect", specifier = "==7.5.0" },
     { name = "langdetect", specifier = "==1.0.9" },
-    { name = "librosa", specifier = "==0.11.0" },
+    { name = "librosa", marker = "sys_platform != 'darwin'", specifier = "==0.11.0" },
+    { name = "mlx", marker = "platform_machine == 'arm64' and sys_platform == 'darwin'", specifier = "==0.33.0" },
     { name = "modelscope", specifier = "==1.30.0" },
     { name = "munch", specifier = "==4.0.0" },
     { name = "numpy", specifier = ">=2.2.0,<3.0.0" },
@@ -1126,20 +1182,26 @@ requires-dist = [
     { name = "nvidia-cudnn-cu12", marker = "extra == 'onnx-cuda'", specifier = "==9.1.0.70" },
     { name = "nvidia-cufft-cu12", marker = "extra == 'onnx-cuda'", specifier = "==11.2.0.44" },
     { name = "nvidia-curand-cu12", marker = "extra == 'onnx-cuda'", specifier = "==10.3.5.119" },
+    { name = "onnxruntime", marker = "sys_platform == 'darwin'", specifier = "==1.21.1" },
     { name = "onnxruntime", marker = "extra == 'cpu'", specifier = "==1.21.1" },
     { name = "onnxruntime-directml", marker = "sys_platform == 'win32' and extra == 'directml'", specifier = "==1.21.1" },
     { name = "onnxruntime-gpu", marker = "extra == 'onnx-cuda'", specifier = "==1.21.1" },
+    { name = "psutil", marker = "sys_platform == 'darwin'", specifier = ">=7,<8" },
     { name = "requests", specifier = ">=2.32,<3" },
-    { name = "sentencepiece", specifier = ">=0.1.99" },
+    { name = "scipy", specifier = ">=1.12,<2" },
+    { name = "sentencepiece", marker = "sys_platform != 'darwin'", specifier = ">=0.1.99" },
+    { name = "sentencepiece", marker = "sys_platform == 'darwin'", specifier = "==0.2.1" },
     { name = "soundfile", specifier = "==0.13.1" },
+    { name = "soxr", specifier = ">=0.3.2,<2" },
     { name = "srt", specifier = "==3.5.3" },
     { name = "tokenizers", specifier = ">=0.22.2" },
 ]
-provides-extras = ["llama-cuda", "onnx-cuda", "directml", "cpu"]
+provides-extras = ["llama-cuda", "onnx-cuda", "directml", "cpu", "macos"]
 
 [package.metadata.requires-dev]
 dev = [
     { name = "build", specifier = ">=1.2,<2" },
+    { name = "librosa", marker = "sys_platform == 'darwin'", specifier = "==0.11.0" },
     { name = "packaging", specifier = ">=24.2" },
     { name = "pytest", specifier = ">=8,<10" },
     { name = "setuptools", specifier = ">=77" },
@@ -1152,7 +1214,7 @@ name = "sympy"
 version = "1.13.1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "mpmath" },
+    { name = "mpmath", marker = "sys_platform == 'darwin' or extra == 'extra-9-streamvox-cpu' or extra == 'extra-9-streamvox-directml' or extra == 'extra-9-streamvox-onnx-cuda'" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/ca/99/5a5b6f19ff9f083671ddf7b9632028436167cd3d33e11015754e41b249a4/sympy-1.13.1.tar.gz", hash = "sha256:9cebf7e04ff162015ce31c9c6c9144daa34a93bd082f54fd8f12deca4f47515f", size = 7533040, upload-time = "2024-07-19T09:26:51.238Z" }
 wheels = [

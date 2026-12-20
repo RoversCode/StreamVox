@@ -115,8 +115,9 @@ def verify_release_artifacts(dist_root: Path, version: str, source_commit: str) 
     metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
     entries = build_checksums(dist_root)
     expected = {f"streamvox-{version}-cp312-none-win_amd64.whl", f"streamvox-{version}.tar.gz"}
-    if {entry["path"] for entry in entries} != expected:
-        raise ValueError("发行目录必须只包含本次版本的唯一 wheel 与源码发行包。")
+    mac = f"streamvox-{version}-cp312-none-macosx_15_0_arm64.whl"
+    if {entry["path"] for entry in entries} not in (expected, expected | {mac}):
+        raise ValueError("发行目录需要 Windows wheel 和源码发行包，可附带同版本的 Apple Silicon wheel。")
     if (metadata.get("version"), metadata.get("source_commit"), metadata.get("source_repository")) != (
         version, validate_source_commit(source_commit), f"https://github.com/{PUBLIC_REPOSITORY}"
     ):

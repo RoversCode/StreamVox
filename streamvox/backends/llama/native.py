@@ -357,7 +357,8 @@ class NativeLibrary:
 
     def _load_backend(self, backend: str) -> int:
         """按需加载并注册单个指定后端，禁止静默回退或加载无关后端。"""
-        existing = self.ggml_backend_reg_by_name(backend.encode("utf-8"))
+        # b8683 在加载 libggml 时注册 Metal，注册名为 MTL。此 dylib 不导出插件入口。
+        existing = self.ggml_backend_reg_by_name(b"MTL" if backend == "metal" else backend.encode("utf-8"))
         if existing:
             return int(existing)
         stem = f"{self._prefix}ggml-{backend}"

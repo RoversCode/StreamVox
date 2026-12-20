@@ -12,6 +12,7 @@ from typing import Any, Mapping, Sequence
 
 import numpy as np
 
+from ...assets.prompt_audio import resample_channel
 from ...backends.device import CpuTopology, default_llama_bin_root, detect_cpu_topology
 from ...stages.base import MountedAdapter
 from .spec import MossTTSNanoConfig
@@ -446,10 +447,8 @@ def resample_and_match_channels(
         raise ValueError("参考音频不能为空。")
 
     if int(input_sample_rate) != int(target_sample_rate):
-        import librosa
-
         resampled = [
-            librosa.resample(channel, orig_sr=int(input_sample_rate), target_sr=int(target_sample_rate))
+            resample_channel(channel, orig_sr=int(input_sample_rate), target_sr=int(target_sample_rate))
             for channel in waveform
         ]
         waveform = np.stack(resampled, axis=0).astype(np.float32, copy=False)

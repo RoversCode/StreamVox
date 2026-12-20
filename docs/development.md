@@ -4,7 +4,7 @@
 
 本页覆盖 StreamVox 从源码开发、分层测试、离线资产转换门禁到 Windows 发行归档的完整流程。开发环境运行 SDK 源码与单测，离线导出环境承载需要 Torch 的上游参考转换，发行环境从确定的源码提交构建归档，三者依赖边界相互独立。
 
-StreamVox 2.1.2 的 wheel 面向 **Windows x64 / CPython 3.12**，Python 模块以可读源码分发，平台标签固定为 **`cp312-none-win_amd64`**（`none` 表示无 CPython 扩展 ABI 依赖，`win_amd64` 对应随包分发的原生动态库）。源码归档（sdist）携带同一套 DLL，可在同类环境中直接重建 wheel。Linux x86_64 直接从仓库源码与 Linux `.so` 共享库运行。
+StreamVox 3.0.0 的 [Apple Silicon 构建](macos.md) 使用 Metal 和 MLX。以下 Windows 发行流程面向 **Windows x64 / CPython 3.12**，Python 模块以可读源码分发，平台标签固定为 **`cp312-none-win_amd64`**（`none` 表示无 CPython 扩展 ABI 依赖，`win_amd64` 对应随包分发的原生动态库）。源码归档（sdist）携带同一套 DLL，可在同类环境中直接重建 wheel。Linux x86_64 直接从仓库源码与 Linux `.so` 共享库运行。
 
 ## 仓库结构与分支策略
 
@@ -38,6 +38,10 @@ tests/                       # 分层单测、原生核心桥接、家族单测�
 docs/                        # 使用指南、模型指南、进阶优化、架构文档与实测记录
 ```
 
+## macOS 开发环境
+
+Apple Silicon 支持从源码运行及本地 wheel 打包。参见 [macOS 指南](macos.md)。Mac 归档按目标架构单独构建和核验，Windows 发布流程保持原有平台检查。
+
 ## Windows 开发环境
 
 在仓库根目录同步 CPython 3.12 依赖并恢复固定版本原生 DLL：
@@ -63,7 +67,7 @@ SDK 运行环境始终保持**无 PyTorch 依赖**（由 `tests/test_no_torch_ru
 
 ## Linux 源码环境
 
-Linux x86_64 使用 `uv sync --no-install-project` 安装依赖（当前 `setup.py` 仅在 Windows 构建 wheel），直接从仓库根目录导入源码。预编译 `.so` 共享库下载见 [README Linux 安装](../README.md#linux-x86_64从源码运行)。
+Linux x86_64 使用 `uv sync --no-install-project` 安装依赖（Linux 通过共享库运行源码），直接从仓库根目录导入源码。预编译 `.so` 共享库下载见 [README Linux 安装](../README.md#linux-x86_64从源码运行)。
 
 ```bash
 uv sync --locked --python 3.12 --managed-python --extra cpu --group dev --no-install-project
@@ -168,12 +172,12 @@ uv run --no-sync python -m streamvox.package_release --project-root . --python .
 uv run --no-sync python -m streamvox.release_matrix --project-root . --python .venv/Scripts/python.exe --source-commit <公开仓库40位提交> --native-cache .artifacts/native/b8683
 ```
 
-`package_release` 会核对解释器平台、要求 `--source-commit` 精确等于 `HEAD` 且无已跟踪未提交修改、经 `git archive` 导出干净源码至暂存目录、恢复固定原生 DLL 后执行 `python -m build --sdist --wheel --no-isolation`，并审计 Python 源码摘要、三种 llama 后端、许可材料与平台标签，最终产出 `streamvox-2.1.2-cp312-none-win_amd64.whl` 与 `streamvox-2.1.2.tar.gz`。
+`package_release` 会核对解释器平台、要求 `--source-commit` 精确等于 `HEAD` 且无已跟踪未提交修改、经 `git archive` 导出干净源码至暂存目录、恢复固定原生 DLL 后执行 `python -m build --sdist --wheel --no-isolation`，并审计 Python 源码摘要、三种 llama 后端、许可材料与平台标签，最终产出 `streamvox-3.0.0-cp312-none-win_amd64.whl` 与 `streamvox-3.0.0.tar.gz`。
 
 发布前检查与干净环境验收：
 
 ```powershell
-uv run --no-sync python -m twine check dist/windows-py312/2.1.2/artifacts/*
+uv run --no-sync python -m twine check dist/windows-py312/3.0.0/artifacts/*
 ```
 
 1. 在干净 Windows x64 CPython 3.12 环境中安装最终 wheel 及选定 ONNX 依赖组，核对导入路径、原生 DLL、依赖边界与示例入口；
@@ -207,3 +211,14 @@ uv run --no-sync python tools/benchmark_streamvox_models.py --model ckpts/voxcpm
 - **全家族基准与转换记录**：覆盖 5 大家族共 10 项离线资产转换与 17 个隔离基准用例（RTX 4090 + i7-13700KF，Windows 11），详细记录见 [performance-phase1.json](performance-phase1.json)。
 - **Breeze Q8_0 有损任务验收**：已完成固定语料内容复核与人工试听，同时保留严格数值超限审计（`strict_numerical_gates_passed=false`、`numerical_equivalence_claimed=false`），未宣称 Q8_0 数学等价。[Breeze Q8 性能](models/breeze-tts-2.md#5-当前-q8-性能) · [原始验收记录](models/breeze-tts-2-validation.json)
 - 更换权重版本、计算后端、精度策略、长上下文或新硬件后，应针对受影响维度重新执行验证与试听。
+
+
+### 组合 Windows 与 macOS 发行包
+
+在最终 master 提交上手动运行已有的 `Build streamvox_core` 工作流，勾选 `windows_sdk`。该选项单独在 Windows x64 上构建并检查 SDK wheel 和 sdist，附件保存在本次运行的 `streamvox-windows-sdk` 产物中。默认的原生核心工作流不受影响。
+
+把 Windows 产物解压到一个空目录，例如 `.artifacts/windows`。在相同提交的 Apple Silicon 工作区运行下列命令。工具分别检查 Windows 与 macOS 包中的 Python 源码、原生库及许可，再把三个包与统一的摘要清单输出到新的目录。
+
+```sh
+.venv/bin/python -m tools.assemble_release --windows .artifacts/windows --outdir dist/combined
+```

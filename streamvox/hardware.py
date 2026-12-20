@@ -117,6 +117,8 @@ def assess_model_hardware(
     """
     # min_vram_gb 为 0 表示「不显式要求独显显存」（例如纯 CPU 路径），跳过 VRAM 检查
     min_vram_ok = snapshot.max_vram_gb >= requirement.min_vram_gb if requirement.min_vram_gb > 0 else True
+    if snapshot.os_name == "darwin" and snapshot.machine == "arm64":
+        min_vram_ok = snapshot.total_ram_gb >= requirement.min_vram_gb
     min_ram_ok = snapshot.total_ram_gb >= requirement.min_ram_gb
     # 推荐显存为 0 时同样视为不检查该项，避免无意义告警
     recommended_vram_ok = (
@@ -124,6 +126,8 @@ def assess_model_hardware(
         if requirement.recommended_vram_gb > 0
         else True
     )
+    if snapshot.os_name == "darwin" and snapshot.machine == "arm64":
+        recommended_vram_ok = snapshot.total_ram_gb >= requirement.recommended_vram_gb
     recommended_ram_ok = snapshot.total_ram_gb >= requirement.recommended_ram_gb
     return HardwareCompatibilityReport(
         snapshot=snapshot,
@@ -150,6 +154,12 @@ def log_hardware_compatibility(
         snapshot.available_ram_gb,
     )
 
+    if snapshot.os_name == "darwin":
+        if snapshot.machine == "arm64":
+            logger.info("[Hardware Check] Apple 统一内存，实际加速路径由模型的后端状态给出")
+        else:
+            logger.info("[Hardware Check] macOS x86_64 使用 CPU，实际延迟取决于模型和处理器")
+        return
     if snapshot.gpus:
         # 多卡时每条一行，与 max_vram_gb「取最大」的评估策略对照阅读
         for gpu in snapshot.gpus:
@@ -211,6 +221,8 @@ def assess_and_log_hardware(
 
 def _probe_gpus() -> list[GPUDeviceInfo]:
     # Linux/macOS 等常见路径：有 nvidia-smi 则优先拿到准确显存；Windows 下若仍无 NVIDIA 信息再尝试显示适配器
+    if platform.system() == "Darwin":
+        return []
     gpus = _probe_nvidia_gpus()
     if gpus:
         return gpus
@@ -313,6 +325,12 @@ def _probe_ram_bytes() -> tuple[int, int]:
     # Windows 用 GlobalMemoryStatusEx；Linux 用 /proc/meminfo（与 free 命令口径一致）
     if os.name == "nt":
         return _probe_ram_bytes_windows()
+    if platform.system() == "Darwin":
+        # macOS 没有 SC_AVPHYS_PAGES，按系统提供的可用内存估计，避免重复计算统一内存。
+        import psutil
+
+        memory = psutil.virtual_memory()
+        return memory.total, memory.available
     if platform.system() == "Linux":
         return _probe_ram_bytes_linux()
     return _probe_ram_bytes_posix()

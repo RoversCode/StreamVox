@@ -211,7 +211,7 @@ class S2Pro4BGGUFFamily:
             "decoder_state_names": sorted(decoder_state),
             "prompt_fingerprint": compute_prompt_fingerprint(prompt_texts, prompt_codes),
         }
-        return VoiceProfile(
+        profile = VoiceProfile(
             voice_id=voice_id,
             model=self.model_name,
             kind="prompt",
@@ -221,6 +221,8 @@ class S2Pro4BGGUFFamily:
             references=tuple(references),
             base_compat_fingerprint=runtime.runtime_info.compat_fingerprint,
         )
+        runtime.prepare_reference(profile)
+        return profile
 
     def synthesize(
         self,

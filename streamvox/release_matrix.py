@@ -14,7 +14,7 @@ from tempfile import TemporaryDirectory
 from .build_matrix import PACKAGE_VERSION, find_target
 from .package_release import BuildConfig, build_release, export_source_commit
 from .release_artifacts import PUBLIC_REPOSITORY, validate_source_commit, verify_release_artifacts, write_release_artifacts
-from .release_audit import audit_sdist, audit_wheel
+from .release_audit import audit_macos_wheel, audit_sdist, audit_wheel
 
 
 @dataclass(frozen=True, slots=True)
@@ -158,6 +158,12 @@ def publish_github_release(config: GitHubReleaseConfig, *, project_root: Path, r
         # 整包校验和只证明附件未变；重新审计安装内容，才能证明 wheel 也来自同一源码提交。
         audit_wheel(release_dir / target.wheel_filename, snapshot)
         audit_sdist(release_dir / target.sdist_filename, snapshot)
+        mac = release_dir / f"streamvox-{PACKAGE_VERSION}-cp312-none-macosx_15_0_arm64.whl"
+        if mac in files:
+            from .native_assets import LLAMA_TAG, prepare_macos_assets
+
+            prepare_macos_assets(project_root / ".artifacts/native" / LLAMA_TAG, snapshot / "streamvox/bin", "arm64")
+            audit_macos_wheel(mac, snapshot, arch="arm64")
         notes_file = Path(work) / "notes.md"
         notes_file.write_text(notes, encoding="utf-8")
         command = ["gh", "release", "create", config.tag, *map(str, files), "--repo", config.repo,

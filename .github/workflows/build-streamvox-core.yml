@@ -12,12 +12,62 @@ on:
   release:
     types: [published]
   workflow_dispatch:
+    inputs:
+      windows_sdk:
+        description: Build and verify the Windows Python distribution only
+        type: boolean
+        default: false
 
 permissions:
   contents: write
 
 jobs:
+  windows_sdk:
+    if: github.event_name == 'workflow_dispatch' && inputs.windows_sdk
+    name: Package CPython 3.12 SDK for Windows x64
+    permissions:
+      contents: read
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          architecture: x64
+      - name: Install locked build dependencies
+        run: |
+          python -m pip install uv
+          uv sync --locked --group dev --extra directml --no-install-project
+      - name: Build and audit from the selected commit
+        shell: pwsh
+        run: |
+          .venv\Scripts\python.exe -m streamvox.release_matrix --source-commit $env:GITHUB_SHA --release-dir dist/windows-release
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $files = Get-ChildItem dist/windows-release -File | Where-Object { $_.Name -match '(\.whl|\.tar\.gz)$' }
+          .venv\Scripts\python.exe -m twine check --strict $files.FullName
+      - name: Verify clean wheel installation
+        shell: pwsh
+        run: |
+          $wheel = Get-Item dist/windows-release/*-cp312-none-win_amd64.whl
+          uv venv --python 3.12 .artifacts/installed
+          uv pip install --python .artifacts/installed/Scripts/python.exe "$($wheel.FullName)[directml]"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          uv pip check --python .artifacts/installed/Scripts/python.exe
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          .artifacts\installed\Scripts\python.exe -I -c "import streamvox, pathlib, sys; from streamvox.native_assets import validate_native_directory; root = pathlib.Path(streamvox.__file__).parent; assert root.is_relative_to(sys.prefix); validate_native_directory(root/'bin'); print(streamvox.__version__)"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: streamvox-windows-sdk
+          path: dist/windows-release/*
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
   build:
+    if: github.event_name != 'workflow_dispatch' || !inputs.windows_sdk
     name: Build & Verify (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
     strategy:

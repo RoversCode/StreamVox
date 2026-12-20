@@ -9,7 +9,7 @@ VoxCPM2、MOSS-TTS-Nano 和 Breeze TTS 2。第三方组件、派生文件及模�
 
 组件来源、许可证副本与分发要求见 THIRD_PARTY_NOTICES.md 和 third_party/licenses/。
 模型权重通过模型目录单独取得，来源与独立许可见
-https://github.com/RoversCode/StreamVox/blob/v2.1.2/docs/model-licenses.md。
+https://github.com/RoversCode/StreamVox/blob/v3.0.0/docs/model-licenses.md。
 
 Breeze TTS 2 派生实现参考提交 daa6cb2efe5471f09369229f322d20bb956cb3c3。
 模型检查点固定为 BreezeBlue/breeze-tts-2 的 3e28c5151381a722f1d8661b4118c298caa77aa4。

@@ -7,6 +7,7 @@ from ctypes.util import find_library
 from dataclasses import dataclass, field
 from enum import Enum
 import os
+import platform
 from pathlib import Path
 import shutil
 import subprocess
@@ -40,6 +41,7 @@ class PrecisionPolicy(str, Enum):
     STRICT_FP32 = "strict_fp32"
     LOSSLESS = "lossless"
     NATIVE_BF16 = "native_bf16"
+    APPLE_MIXED = "apple_mixed"
 
 
 @dataclass(frozen=True, slots=True)
@@ -131,6 +133,8 @@ class BackendStatus:
     onnx_device_id: int | None = None
     onnx_sessions: dict[str, tuple[str, ...]] = field(default_factory=dict)
 
+    mlx_stages: tuple[str, ...] = ()
+
     def to_public_dict(self) -> dict[str, object]:
         """转换为对外公开的后端状态字典。
 
@@ -142,6 +146,8 @@ class BackendStatus:
             result["llama"] = str(self.llama_backend)
         if self.onnx_backend is not None:
             result["onnx"] = "directml" if self.onnx_backend == "dml" else str(self.onnx_backend)
+        if self.mlx_stages:
+            result["mlx"] = list(self.mlx_stages)
         result["onnx_sessions"] = {name: list(providers) for name, providers in self.onnx_sessions.items()}
         return result
 
@@ -250,6 +256,24 @@ def normalize_precision_policy(precision: PrecisionPolicy | str) -> PrecisionPol
         raise ValueError(f"precision must be one of: {valid}") from exc
 
 
+def default_engine_precision(
+    device: str,
+    *,
+    llama_backend: LlamaBackendName | None = None,
+    onnx_provider: OnnxProviderName | None = None,
+) -> PrecisionPolicy:
+    """内置模型默认在原生 Apple Silicon 使用 Metal 和 MLX，尊重后端覆盖。"""
+    if (
+        sys.platform == "darwin"
+        and platform.machine() == "arm64"
+        and parse_device_spec(device).mode != "cpu"
+        and llama_backend in (None, "metal")
+        and onnx_provider in (None, "cpu")
+    ):
+        return PrecisionPolicy.APPLE_MIXED
+    return PrecisionPolicy.LOSSLESS
+
+
 def build_execution_plan(
     device: str,
     *,
@@ -277,6 +301,13 @@ def build_execution_plan(
     llama_pref = normalize_llama_backend(llama_backend)
     onnx_pref = normalize_onnx_provider(onnx_provider)
     resolved_precision = normalize_precision_policy(precision)
+    if resolved_precision is PrecisionPolicy.APPLE_MIXED:
+        if sys.platform != "darwin" or platform.machine() != "arm64":
+            raise RuntimeError("apple_mixed 需要 Apple Silicon 原生 Python")
+        if (spec.mode == "cpu" or spec.device_index not in (None, 0)
+                or llama_pref not in (None, "metal") or onnx_pref not in (None, "cpu")):
+            raise ValueError("apple_mixed 需要 Metal 设备 0 和 CPU ONNX 后端")
+        llama_pref, onnx_pref = "metal", "cpu"
 
     targets: dict[str, ExecutionTarget] = {}
     for family in families:
@@ -697,6 +728,25 @@ def _probe_windows_cpu_topology(logical_cpus: int) -> CpuTopology | None:
     )
 
 
+def _darwin_core_count(key: str) -> int | None:
+    """查询 macOS 当前芯片拓扑，不启动外部进程。"""
+    read = ctypes.CDLL(None).sysctlbyname
+    read.argtypes = (ctypes.c_char_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_size_t),
+                     ctypes.c_void_p, ctypes.c_size_t)
+    read.restype = ctypes.c_int
+    value = ctypes.c_uint32()
+    size = ctypes.c_size_t(ctypes.sizeof(value))
+    if read(key.encode("ascii"), ctypes.byref(value), ctypes.byref(size), None, 0) != 0:
+        return None
+    return value.value or None
+
+
+def _probe_darwin_cpu_topology(logical_cpus: int) -> CpuTopology:
+    physical = min(logical_cpus, _darwin_core_count("hw.physicalcpu") or logical_cpus)
+    performance = min(physical, _darwin_core_count("hw.perflevel0.physicalcpu") or physical)
+    return CpuTopology(logical_cpus, physical, 1, physical, performance)
+
+
 def _probe_linux_cpu_topology(logical_cpus: int) -> CpuTopology | None:
     """从 Linux sysfs 读取插槽、物理核以及异构大核（按最大频/容量分组）拓扑。"""
     try:
@@ -771,6 +821,8 @@ def detect_cpu_topology() -> CpuTopology:
     try:
         if os.name == "nt":
             probed = _probe_windows_cpu_topology(logical_cpus)
+        elif sys.platform == "darwin":
+            probed = _probe_darwin_cpu_topology(logical_cpus)
         elif sys.platform.startswith("linux"):
             probed = _probe_linux_cpu_topology(logical_cpus)
     except Exception:
@@ -876,6 +928,7 @@ __all__ = [
     "PrecisionPolicy",
     "ThreadPlan",
     "build_execution_plan",
+    "default_engine_precision",
     "default_llama_bin_root",
     "detect_cpu_topology",
     "llama_backend_available",

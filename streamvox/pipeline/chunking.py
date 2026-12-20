@@ -22,23 +22,22 @@ class ChunkPolicy:
         steady_frames: 稳态每块聚合的帧数，必须为正整数。
         first_chunk_frames: 首包聚合的目标总帧数；为 None 时沿用 ``steady_frames``。
         initial_buffered_frames: 声码器内部在本次请求前已缓冲的尾帧数，默认为 0。
+        second_chunk_frames: 可选的第二块帧数，为长句开头留出播放余量。
     """
 
     steady_frames: int
     first_chunk_frames: int | None = None
     initial_buffered_frames: int = 0
+    second_chunk_frames: int | None = None
 
     def __post_init__(self) -> None:
         """校验分块阈值的合法性，防止布尔值或非正数破坏流式状态机。"""
         if isinstance(self.steady_frames, bool) or not isinstance(self.steady_frames, int) or self.steady_frames <= 0:
             raise ValueError("steady_frames 必须为正整数。")
-        if self.first_chunk_frames is not None:
-            if (
-                isinstance(self.first_chunk_frames, bool)
-                or not isinstance(self.first_chunk_frames, int)
-                or self.first_chunk_frames <= 0
-            ):
-                raise ValueError("first_chunk_frames 必须为正整数或 None。")
+        for field in ("first_chunk_frames", "second_chunk_frames"):
+            count = getattr(self, field)
+            if count is not None and (isinstance(count, bool) or not isinstance(count, int) or count <= 0):
+                raise ValueError(f"{field} 必须为正整数或 None。")
         if (
             isinstance(self.initial_buffered_frames, bool)
             or not isinstance(self.initial_buffered_frames, int)
@@ -70,7 +69,11 @@ class ChunkScheduler:
     @property
     def current_threshold(self) -> int:
         """返回下一块触发所需的帧数阈值。"""
-        return self.policy.steady_frames if self._first_emitted else self.policy.first_trigger_frames
+        if not self._first_emitted:
+            return self.policy.first_trigger_frames
+        if self._emitted_chunks == 1 and self.policy.second_chunk_frames is not None:
+            return self.policy.second_chunk_frames
+        return self.policy.steady_frames
 
     @property
     def pending_count(self) -> int:

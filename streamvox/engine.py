@@ -31,6 +31,7 @@ from .backends.device import (
     OnnxProviderName,
     PrecisionPolicy,
     build_execution_plan,
+    default_engine_precision,
     normalize_llama_backend,
     normalize_onnx_provider,
     normalize_precision_policy,
@@ -64,7 +65,7 @@ class TTSEngine:
         device: str = "auto",
         llama_backend: LlamaBackendName | None = None,
         onnx_provider: OnnxProviderName | None = None,
-        precision: PrecisionPolicy | str = PrecisionPolicy.LOSSLESS,
+        precision: PrecisionPolicy | str | None = None,
         n_ctx: int | None = None,
         verify_model_sha256: bool = True,
         fast_verify: bool = False,
@@ -81,7 +82,7 @@ class TTSEngine:
             device: 通用设备意图（``auto``、``cpu``、``gpu``、``gpu:<N>``）。
             llama_backend: 显式指定的 llama.cpp 后端（``cpu``/``cuda``/``vulkan``/``metal``）。
             onnx_provider: 显式指定的 ONNX Runtime 提供程序（``cpu``/``cuda``/``directml``/``tensorrt``）。
-            precision: 运行期精度门禁等级（默认 ``PrecisionPolicy.LOSSLESS``）。
+            precision: 精度策略。Apple Silicon 的内置模型默认使用 apple_mixed，其他情况使用 lossless。
             n_ctx: 可选覆盖模型的默认上下文窗口容量。
             verify_model_sha256: 加载前是否核对运行期模型文件 SHA256。
             fast_verify: 是否允许命中已校验元数据票据时跳过全盘重复哈希。
@@ -96,6 +97,13 @@ class TTSEngine:
         self.device = device
         self.llama_backend = normalize_llama_backend(llama_backend)
         self.onnx_provider = normalize_onnx_provider(onnx_provider)
+        if precision is None:
+            precision = (
+                default_engine_precision(
+                    device, llama_backend=self.llama_backend, onnx_provider=self.onnx_provider,
+                )
+                if registry is None or registry is default_registry else PrecisionPolicy.LOSSLESS
+            )
         self.precision = normalize_precision_policy(precision)
         self.n_ctx = self._validate_n_ctx(n_ctx)
         if not isinstance(verify_model_sha256, bool):
@@ -135,6 +143,10 @@ class TTSEngine:
             precision=self.precision,
         )
 
+        if self.precision is PrecisionPolicy.APPLE_MIXED:
+            from .backends.apple import require_metal
+
+            require_metal()
         text_cfg_getter = getattr(self.family, "get_text_preprocess_config", None)
         text_preprocess_config = None if text_cfg_getter is None else text_cfg_getter()
         self.runtime = self.family.load_runtime(
@@ -168,7 +180,7 @@ class TTSEngine:
         """O(1) 返回初始化完成的静态后端事实快照，无对象图反射。
 
         Returns:
-            包含实际 ``llama``、``onnx`` 后端以及进程内全部 ``onnx_sessions`` 的公开字典。
+            列出实际使用的 llama、onnx、mlx 阶段与当前驻留的 ONNX 会话。
         """
         status = getattr(self.runtime, "backend_status", None)
         if isinstance(status, BackendStatus):
@@ -351,7 +363,7 @@ class TTSEngine:
         return profile
 
     def preload_voice(self, voice: str | VoiceProfile) -> None:
-        """预加载音色关联的全部 LoRA 适配器到运行时缓存池，消除首次热切抖动。
+        """预加载音色 LoRA，Apple Silicon 上也可预填充支持的参考前缀。
 
         Args:
             voice: 已注册的音色标识或 ``VoiceProfile`` 对象。
@@ -364,6 +376,10 @@ class TTSEngine:
         self._ensure_open()
         profile = self._resolve_existing_voice(voice)
         self._validate_adapter_stages(profile.adapters)
+        if self.precision is PrecisionPolicy.APPLE_MIXED:
+            prepare = getattr(self.runtime, "prepare_reference", None)
+            if callable(prepare):
+                prepare(profile)
         if not profile.adapters:
             return
         preload = getattr(self.runtime, "preload_adapters", None)
@@ -482,6 +498,10 @@ class TTSEngine:
         )
         self._validate_adapter_stages(resolved_voice.adapters)
 
+        # 仅在调用方未指定分块时使用运行时建议。显式分块参数仍遵循模型的原有约定。
+        options = getattr(self.runtime, "default_chunk_options", None)
+        if isinstance(options, dict) and not model_kwargs.keys() & options.keys():
+            model_kwargs.update(options)
         normalized_kwargs = self.family.normalize_synthesize_kwargs(
             max_length=max_length,
             min_length=min_length,

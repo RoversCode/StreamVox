@@ -11,8 +11,8 @@ def test_release_is_readable_source_without_python_extension_abi():
     """原生 DLL 不应伪装成需要 CPython 扩展接口的模块。"""
     targets = list_targets()
     assert len(targets) == 1
-    assert targets[0].wheel_filename == "streamvox-2.1.2-cp312-none-win_amd64.whl"
-    assert targets[0].sdist_filename == "streamvox-2.1.2.tar.gz"
+    assert targets[0].wheel_filename == "streamvox-3.0.0-cp312-none-win_amd64.whl"
+    assert targets[0].sdist_filename == "streamvox-3.0.0.tar.gz"
 
 
 def test_source_archive_declares_documentation_evidence():
@@ -52,4 +52,6 @@ def test_build_backend_writes_the_same_platform_tag(monkeypatch):
     command = namespace["StreamVoxBdistWheel"](setuptools.Distribution())
     command.finalize_options()
     assert command.root_is_pure is False
+    monkeypatch.setattr("sys.platform", "win32")
+    monkeypatch.setattr("platform.machine", lambda: "AMD64")
     assert command.get_tag() == ("cp312", "none", "win_amd64")

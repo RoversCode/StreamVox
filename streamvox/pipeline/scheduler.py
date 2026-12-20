@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import deque
-from concurrent.futures import Future, ThreadPoolExecutor, wait
+from concurrent.futures import Executor, Future, ThreadPoolExecutor, wait
 import threading
 import time
 from typing import Callable, Iterator
@@ -47,6 +47,7 @@ class UnifiedStreamingPipeline:
         vocoder: 实现 ``StreamingVocoderStage`` 协议的流式声码器。
         max_inflight_chunks: 允许同时排入 Vocoder 线程的最大在途块数，默认 2（双缓冲重叠）。
         thread_name_prefix: 持久声码器工作线程的名称前缀。
+        frame_executor: 模型持有的单线程执行器。提供时可在当前块解码期间预取一帧。
     """
 
     def __init__(
@@ -55,10 +56,12 @@ class UnifiedStreamingPipeline:
         *,
         max_inflight_chunks: int = 2,
         thread_name_prefix: str = "streamvox-vocoder",
+        frame_executor: Executor | None = None,
     ) -> None:
         if isinstance(max_inflight_chunks, bool) or not isinstance(max_inflight_chunks, int) or max_inflight_chunks <= 0:
             raise ValueError("max_inflight_chunks 必须为正整数。")
         self.vocoder = vocoder
+        self._frame_executor = frame_executor
         self.max_inflight_chunks = max_inflight_chunks
         self._executor: ThreadPoolExecutor | None = ThreadPoolExecutor(
             max_workers=1,
@@ -143,6 +146,7 @@ class UnifiedStreamingPipeline:
         scheduler = ChunkScheduler(chunk_policy)
         inflight: deque[Future[tuple[np.ndarray, float]]] = deque()
         producer_iter: Iterator[np.ndarray] | None = None
+        prefetched: Future[tuple[np.ndarray | None, float]] | None = None
         start_time = time.perf_counter() if stream_started_at is None else float(stream_started_at)
         first_chunk_recorded = False
         total_samples = 0
@@ -202,14 +206,23 @@ class UnifiedStreamingPipeline:
                 chunks_emitted += 1
                 return pcm
 
+            def _next_frame() -> tuple[np.ndarray | None, float]:
+                assert producer_iter is not None
+                started = time.perf_counter()
+                item = next(producer_iter, None)
+                return item, time.perf_counter() - started
+
             while not token.is_cancelled:
-                t_ar0 = time.perf_counter()
-                try:
-                    frame = next(producer_iter)
-                except StopIteration:
-                    total_ar_s += time.perf_counter() - t_ar0
+                if self._frame_executor is None:
+                    frame, elapsed = _next_frame()
+                else:
+                    if prefetched is None:
+                        prefetched = self._frame_executor.submit(_next_frame)
+                    frame, elapsed = prefetched.result()
+                    prefetched = None
+                total_ar_s += elapsed
+                if frame is None:
                     break
-                total_ar_s += time.perf_counter() - t_ar0
 
                 frame_arr = np.asarray(frame)
                 last_frame_shape = frame_arr.shape
@@ -224,6 +237,9 @@ class UnifiedStreamingPipeline:
                 chunk_len = int(chunk.shape[0])
                 _submit_decode(chunk, submitted_frame_offset, False)
                 submitted_frame_offset += chunk_len
+                if self._frame_executor is not None and not token.is_cancelled:
+                    # 整块已经复制，可以安全地让生成器复用其工作缓冲。预取只允许一帧。
+                    prefetched = self._frame_executor.submit(_next_frame)
 
                 # 首块凑齐立刻收割并产出，把 TTFB 压缩到单块最小延迟；稳态保持双流并发重叠。
                 if was_first or len(inflight) >= self.max_inflight_chunks:
@@ -252,11 +268,17 @@ class UnifiedStreamingPipeline:
                         yield audio
         finally:
             token.cancel()
+            if prefetched is not None:
+                prefetched.cancel()
+                wait([prefetched])
             if producer_iter is not None:
                 close_producer = getattr(producer_iter, "close", None)
                 if callable(close_producer):
                     try:
-                        close_producer()
+                        if self._frame_executor is None:
+                            close_producer()
+                        else:
+                            self._frame_executor.submit(close_producer).result()
                     except Exception:
                         pass
             # 先尝试取消尚未开始执行的排队解码任务，避免早停浪费重型 Vocoder 算力，再等待在途任务排空。

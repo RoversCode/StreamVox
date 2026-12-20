@@ -1450,3 +1450,66 @@ def test_gpu_linear_ops_reregister_and_concurrent_safety(monkeypatch: pytest.Mon
 
     concurrent_ops.close()
     assert not env2.device_mem and not env2.pinned_mem
+
+
+def test_frame_executor_overlaps_exactly_one_patch_and_drains_on_cancel():
+    from concurrent.futures import ThreadPoolExecutor
+
+    ready = threading.Event()
+    closed = threading.Event()
+    generated = []
+    producer_ids = set()
+
+    class BlockingDecoder(FakeStreamingVocoder):
+        def decode_chunk(self, codes_or_latent, *, frame_offset, is_final=False):
+            assert ready.wait(3), "解码未与下一帧生成重叠"
+            return super().decode_chunk(codes_or_latent, frame_offset=frame_offset, is_final=is_final)
+
+    def producer(token):
+        try:
+            for i in range(4):
+                producer_ids.add(threading.get_ident())
+                generated.append(i)
+                if i == 1:
+                    ready.set()
+                yield np.array([i], dtype=np.int64)
+        finally:
+            producer_ids.add(threading.get_ident())
+            closed.set()
+
+    def failing_producer(token):
+        yield np.zeros(1)
+        raise ValueError("next frame failed")
+
+    vocoder = BlockingDecoder()
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        pipe = UnifiedStreamingPipeline(vocoder, max_inflight_chunks=1, frame_executor=executor)
+        policy = ChunkPolicy(steady_frames=1)
+        with closing(pipe.run_stream(frame_producer=producer, chunk_policy=policy)) as stream:
+            assert next(stream).size == 10
+            assert generated == [0, 1]
+        assert closed.is_set()
+        assert len(producer_ids) == 1 and producer_ids.isdisjoint(vocoder.thread_ids)
+        with pytest.raises(ValueError, match="next frame failed"):
+            list(pipe.run_stream(frame_producer=failing_producer, chunk_policy=policy))
+        assert len(list(pipe.run_stream(frame_producer=producer, chunk_policy=policy))) == 4
+        pipe.close()
+        assert executor.submit(lambda: True).result()
+
+
+def test_second_chunk_threshold_does_not_leak_into_next_request():
+    policy = ChunkPolicy(steady_frames=4, first_chunk_frames=5, second_chunk_frames=3)
+    scheduler = ChunkScheduler(policy)
+    for _ in range(2):
+        chunks = []
+        for i in range(17):
+            chunk = scheduler.push_frame(np.array([i], dtype=np.int64))
+            if chunk is not None:
+                chunks.append(chunk)
+        chunks.append(scheduler.flush())
+        assert [len(c) for c in chunks] == [5, 3, 4, 4, 1]
+        np.testing.assert_array_equal(np.concatenate(chunks).ravel(), np.arange(17))
+        scheduler.reset()
+    for bad in (0, True, -1):
+        with pytest.raises(ValueError):
+            ChunkPolicy(steady_frames=3, second_chunk_frames=bad)
