@@ -124,9 +124,32 @@ def crossed(baseline, candidate, *, draws=4000):
     return out
 
 
+def validate_policy(model, configs, control):
+    """Keep strategy ablations separate from same-parameter precision evidence."""
+    left, right = configs
+    a, b = left["options"], right["options"]
+    if control is None:
+        if a != b:
+            raise ValueError("Mismatched sampling controls")
+        return {}
+    if model != "moss-tts-nano-onnx" or control not in {"end_guard", "max_length"}:
+        raise ValueError("Expected one supported MOSS control")
+    if {k: v for k, v in left.items() if k != "options"} != {k: v for k, v in right.items() if k != "options"}:
+        raise ValueError("Only one policy on the same checkpoint can change")
+    changed = {k for k in set(a) | set(b) if (k in a) != (k in b) or a.get(k) != b.get(k)}
+    if changed != {control}:
+        raise ValueError("Expected exactly the declared MOSS control to change")
+    return dict(control=control, reference=a.get(control), candidate=b.get(control))
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--out", type=Path, required=True)
+    p.add_argument(
+        "--moss-control",
+        choices=("end_guard", "max_length"),
+        help="A single policy change on the same MOSS checkpoint. Excluded from precision comparisons.",
+    )
     p.add_argument("baseline", type=Path)
     p.add_argument("candidate", type=Path)
     args = p.parse_args()
@@ -142,11 +165,12 @@ def main():
         )
     (ref, a), (test, b) = data
     cfg = [report["config"] for report, _ in data]
-    if ref["model"] != test["model"] or any(
-        cfg[0][k] != cfg[1][k] for k in ("references", "corpus", "options")
-    ):
+    if ref["model"] != test["model"] or any(cfg[0][k] != cfg[1][k] for k in ("references", "corpus")):
         raise ValueError("Mismatched model, voices, corpus or sampling controls")
+    policy = validate_policy(ref["model"], cfg, args.moss_control)
     report = crossed(a, b)
+    if policy:
+        report["policy_change"] = policy
     if not all(key in report and report[key]["delta"]["n"] == len(a) for key in ("speaker", "utmos", "cer")):
         raise ValueError("Missing quality measurements")
     report.update(

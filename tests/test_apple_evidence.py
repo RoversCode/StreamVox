@@ -59,3 +59,30 @@ def test_unmatched_trials_are_not_silently_discarded():
             crossed(a, b)
     with pytest.raises(ValueError):
         crossed(a[:-1], a[:-1])
+
+
+def test_moss_policy_only_varies_the_declared_control_on_the_same_checkpoint():
+    from tools.apple_eval.evidence import validate_policy
+
+    model = "moss-tts-nano-onnx"
+    a = dict(model_manifest="same", options={"max_length": 80})
+    b = dict(a, options=dict(a["options"], end_guard=True))
+    assert validate_policy(model, [a, a], None) == {}
+    assert validate_policy(model, [a, b], "end_guard") == {
+        "control": "end_guard",
+        "reference": None,
+        "candidate": True,
+    }
+    assert validate_policy(model, [a, dict(a, options={"max_length": 50})], "max_length")["candidate"] == 50
+    invalid = [
+        (model, [a, b], None),
+        (model, [a, a], "end_guard"),
+        ("breeze-tts-2-gguf", [a, b], "end_guard"),
+        (model, [a, b], "max_length"),
+        (model, [a, dict(b, model_manifest="different")], "end_guard"),
+        (model, [a, dict(b, options=dict(b["options"], audio_top_k=5))], "end_guard"),
+        (model, [a, dict(b, reference_filter="alternate")], "end_guard"),
+    ]
+    for choice, configs, control in invalid:
+        with pytest.raises(ValueError):
+            validate_policy(choice, configs, control)

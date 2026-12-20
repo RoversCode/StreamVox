@@ -246,3 +246,16 @@ done
 ~~~
 
 1.7B 使用单独的检查点、原始权重与缓存目录。`qwen_original` 的字节统计只包含两阶段投影和输出头，整个检查点还包含参考音网络、文本表、解码器等。Metal 的多行矩阵实现参考了 [MLX 对 Apple GPU 片段的布局](https://github.com/ml-explore/mlx/blob/v0.33.0/mlx/backend/metal/kernels/steel/gemm/mma.h)。
+
+### MOSS 分句及结束采样
+
+提示模板对照固定采样配置，分别使用缺失和补全首个回合标记的检查点。比较分句或结束保护时，固定检查点和所有其他条件。两类结果分开记录。以下命令只允许对应参数发生变化，且要求完整的配对试验。
+
+~~~sh
+python -m tools.apple_eval.evidence --moss-control end_guard \
+    --out "$CACHE/moss-stop.json" "$CONTROL" "$GUARDED"
+python -m tools.apple_eval.evidence --moss-control max_length \
+    --out "$CACHE/moss-split.json" "$LIMIT80" "$LIMIT50"
+~~~
+
+以上四个输入是各自的 `*-records.json`。结束保护会改变结束码的分布，应分别核查完全相同的波形占比、提前结束和额外生成，并完整听完所有受影响的样本。不能以删掉句尾的方式降低时延。
