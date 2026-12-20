@@ -235,7 +235,7 @@ python -m tools.apple_eval.indexed_predictor --dense "$DENSE" --indexed "$INDEXE
 
 ### 从原始 BF16 验证两个 Qwen 生成网络
 
-正式候选使用 `bf16-indexed-stream`，高精度对照使用 `bf16-indexed-stream32`。两者都传入 `--mimi --speaker`。后者在离线阶段保留 FP32 文本投影结果和 FP32 波形解码器。分开验证下列问题。
+工程对照使用 `bf16-indexed-stream`，正式候选使用 `bf16-indexed-stream32`。两者都传入 `--mimi --speaker`。后者在离线阶段保留 FP32 文本投影结果和 FP32 波形解码器。分开验证下列问题。
 
 1. 把磁盘上每个 12 位地址还原为原始 BF16 位模式，核对 Talker 和预测器的全部投影、归一化参数及输出头。遇到无法表示的块，转换失败。不能把 12 位地址当作 12 位近似数值。
 2. 让两个计算后端读取同一批真实隐藏向量和历史，检查分层相对误差、KL 散度、总变差及最大概率码的变化。比较固定历史时不让离散采样偏差传到下一帧。
@@ -330,3 +330,122 @@ python -m tools.apple_eval.endpoints --out "$CACHE/endpoints" "$RUN/reference" "
 - `endpoints` 从原始 PCM16 和分包记录筛选需要复听的句尾和接点。最后 5 毫秒高于 −40 dBFS、首尾单点幅度超过 0.02 分开统计。分包处的相邻差分若同时超过 0.02 和附近差分第 99 百分位的四倍，记录样本位置。以上阈值只用于筛选。无法凭此认定发生截音、漏字或可听杂音。
 
 当说话人的口音导致识别器错判语种时，在 NearMate 的 `tools/apple_eval/transcribe.py` 加上 `--english-only --out "$CACHE/asr-en"`，使用相同的权重和音频，只指定纯英文条目的语种。随后给 `tools.apple_eval.language` 增加 `--english-only "$CACHE/asr-en"` 并改用新的输出文件。保留自动语种、指定语种与独立识别器三套结果，不使用目标词提示。
+
+### S2-Pro 原始 Transformer 的独立核对
+
+`sensitivity` 在 MLX 内回放。要检查不同推理框架是否给出相近的分布，还可以直接执行[固定提交的上游模块](https://github.com/fishaudio/fish-speech/blob/0f8a12e8a651062fdee9c33a894bdccd3a8513f1/fish_speech/models/text2semantic/llama.py)。`FISH_SOURCE` 指向该提交的源码根目录。工具核对文件的 SHA-256，按层将原始权重读入 PyTorch MPS，运行官方的注意力、RoPE、前馈层和归一化。保留上游旋转频率表的 BF16 舍入。快慢模型各用独立的固定输入。这样在 16 GB 的机器上也能比较完整的 36 层和 4 层。
+
+~~~sh
+uv pip install einops==0.8.1 loguru==0.7.3
+for dtype in float32 bfloat16; do
+    PYTORCH_ENABLE_MPS_FALLBACK=0 python -m tools.apple_eval.s2_reference teacher \
+        --original "$ORIGINAL/s2" --code "$FISH_SOURCE" --traces "$TRACES" \
+        --dtype "$dtype" --output "$CACHE/official-$dtype"
+    python -m tools.apple_eval.s2_reference replay --teacher "$CACHE/official-$dtype" \
+        --model "$OUT/s2" --output "$CACHE/s2-comparison-$dtype.json"
+done
+~~~
+
+使用自建语料时把校准说话人 ID 以逗号分隔传给 `teacher --exclude`。慢模型最后一层只保留 4,096 个语音候选和结束符。快模型第一位置提供条件，后九个位置分别核对 4,096 个分数。右侧补齐的输入不计分。激活、KV 和条件向量可能包含声音信息，只在本机保存。该组固定历史得到的 KL 不反映后续采样分叉，须另做整句测试。
+
+#### 同精度的批次顺序检查
+
+当上游对照出现异常峰值，先把同一批完整序列循环移动 11 行。工具会还原计分位置，核对输入、模型和运行环境，保留每一层的相对误差、完全一致的位置数和相对误差超过 10% 的位置数。两次运行只改变批次位置。相同精度和后端的误差需先单独查明，不能直接归因于模型转换。在本次 M5 的特定输入尺寸下，PyTorch 2.7.0 与 2.12.1 的 MPS BF16 批量执行都出现了顺序敏感的情况。保留这两组诊断结果，精度排序使用另行复测的 FP32 上游对照。单条生成和其他设备需要另行验证。
+
+~~~sh
+for dtype in float32 bfloat16; do
+    PYTORCH_ENABLE_MPS_FALLBACK=0 python -m tools.apple_eval.s2_reference teacher \
+        --original "$ORIGINAL/s2" --code "$FISH_SOURCE" --traces "$TRACES" --shift 11 \
+        --dtype "$dtype" --output "$CACHE/rotated-$dtype"
+    python -m tools.apple_eval.s2_reference order --original "$CACHE/official-$dtype" \
+        --rotated "$CACHE/rotated-$dtype" --output "$CACHE/order-$dtype.json"
+done
+~~~
+
+### 双层 24 kHz 模型的上游整句对照
+
+单独建立 PyTorch 2.12.1 环境，避免改变其他模型的评测依赖。`BREEZE_CODE` 指向[固定的未修改源码](https://github.com/breezeblue-ai/breeze-tts/tree/daa6cb2efe5471f09369229f322d20bb956cb3c3)，`QWEN_CODE` 指向上文的 12 Hz 语音分词器。要求原始分片、分词器、配置和解码器都在本地。MPS 上按段独立执行文本编码，避免拼成不同长度的填充批次时目标文本向量发生异常。生成部分使用上游 BF16 模型和原生采样，整句音频使用同一来源的 FP32 解码器。
+
+~~~sh
+uv venv --python 3.12 .breeze-evaluation
+BPY=.breeze-evaluation/bin/python
+uv pip install --python "$BPY" torch==2.12.1 transformers==4.57.3 \
+    numpy==2.4.6 soundfile==0.14.0 safetensors==0.8.0 accelerate==1.12.0 \
+    einops==0.8.2 librosa==1.0.1
+PYTORCH_ENABLE_MPS_FALLBACK=0 HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 \
+    "$BPY" -m tools.apple_eval.breeze_reference --code "$BREEZE_CODE" \
+    --tokenizer "$QWEN_CODE" --original "$ORIGINAL/breeze" --design "$DATA/design" \
+    --output "$RUN/upstream" --speakers 0,1,2,3,4,5 --sentences 3,7,16,23 --seeds 17,2026
+~~~
+
+两端都用上述六个虚构音色、同一份语言复核语料、相同种子和默认采样。原生 MLX 的 `language-test` 覆盖全部 24 句。为两组生成 `report`、`cross_asr` 和英语限定的转写缓存后执行下列命令。
+
+~~~sh
+python -m tools.apple_eval.breeze_comparison --cache "$CACHE" \
+    --reference "$RUN/upstream" --candidate "$RUN/language-test" \
+    --out "$CACHE/breeze-upstream.json"
+~~~
+
+工具检查预先选定的四条语句与完整的音色、种子组合，并在这 48 条上重新计算跨句声纹。参考音的 16 个码本逐项核对。PyTorch 和 NumPy 的随机数流不同，这组实验包含分词、文本编码、采样和声码器等多项差异。整句输出没有流式首包时间。
+
+### 两路引导的主干推理
+
+Breeze 的语气引导可以同时使用两条分支。两路指令可能长短不同。MLX 稠密 BF16 主干每步只读取一次相同的投影权重，分别累加两个输入向量。RoPE、注意力掩码和 KV 仍按各自位置处理。单路推理、GGUF 及压缩主干保持原路径。
+
+~~~sh
+python -m tools.apple_eval.capture --model "$OUT/breeze" --voices "$DATA/design/voices.json" \
+    --output "$CACHE/pair-traces" --speakers 0,1,2,3,4,5 --sentences 0,3 --frames 13 --seed 17
+python -m tools.apple_eval.breeze_pair --model "$OUT/breeze" --traces "$CACHE/pair-traces" \
+    --out "$CACHE/pair.json"
+~~~
+
+上述命令使用两个实际前缀，逐步比较相同的后续输入，轮换执行顺序，最后核对所有 KV。另用 `tools.apple_eval.breeze_pair serial` 代替 `tools.apple_eval.generate` 执行同一份 `--expression` 任务，保留独立输出目录。两端使用相同检查点，按试验标识配对比较 WAV 文件的 SHA-256。单步耗时只涵盖主干，整句 RTF 包含预填充、深度网络、声码器和调度。
+
+### 只听 24 kHz 声码器的差异
+
+先按上文生成上游声码，再用同一套缓存运行解码器。以下示例中的四个目录分别对应 Qwen 的原生 FP32 解码器、早期混合精度版本，及双层 24 kHz 模型的原生 FP32 解码器和早期混合版本。整个过程不调用语言模型。
+
+~~~sh
+python -m tools.apple_eval.qwen_codec --cache "$CACHE/reconstruction" \
+    --models "$OUT/qwen06" "$QWEN_MIXED" "$OUT/breeze" "$BREEZE_MIXED"
+python -m tools.apple_eval.codec_listen --cache "$CACHE/reconstruction" \
+    --speech "$SPEECH" --out "$LOCAL/codec"
+~~~
+
+页面中的参考音由原始录音的摘要顺序重建，复用编码器的实际输入长度。两端共用完整的 16 路声码。每种方案中整段或分包边界信噪比最低的 5% 都纳入「优先复核」，标签只帮助定位误差较大的片段。参考音可能由同一说话人的多句录音拼接而成。
+
+本地盲听页在每项打分时记录是否播放过相应音轨。先评分后播放的记录只作笔记，重新盲评后方可计入汇总。网页无法确认听者是否听完每条音轨。导出的评分包含答案，请与未完成的听者分开保存。
+
+### 隔离抽样随机数的影响
+
+PyTorch MPS 和 SDK 接受同一个种子时，抽到的数字仍然可能不同。为诊断跨框架差异，可复现 [PyTorch 2.12.1 单次多项式抽样的实现](https://github.com/pytorch/pytorch/blob/v2.12.1/aten/src/ATen/native/mps/operations/Distributions.mm)。沿完整词表依次生成独立指数随机数，将每个候选的概率除以相应随机数后取最大值。先用上游模型运行固定的两个种子，记录实际概率和选择，逐项验证随机数流，再把验证后的随机数交给开发版 MLX 对照。MLX 独立计算分数和语音，重放时无须访问上游生成结果。
+
+~~~sh
+PYTORCH_ENABLE_MPS_FALLBACK=0 HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 \
+    "$BPY" -m tools.apple_eval.breeze_draws --code "$BREEZE_CODE" \
+    --tokenizer "$QWEN_CODE" --original "$ORIGINAL/breeze" --design "$DATA/design" \
+    --draws "$CACHE/draws" --reference "$RUN/upstream"
+
+python -m tools.apple_eval.breeze_draws render "$CACHE/draws" --model "$OUT/breeze" \
+    --output "$RUN/matched" --voices "$DATA/design/voices.json" --strict \
+    --corpus tools/apple_eval/breeze_language.tsv --sentences 3,7,16,23 --seeds 17,2026
+~~~
+
+完成两套转写、音质测量及英语限定的复核后，调用上面的 `breeze_comparison`，将候选目录改为 `"$RUN/matched"`。原始模型与开发版的语音不必相同，早期的一个离散声码差异就可能改变后续所有采样。统计公共前缀与完全相同的序列数，保留默认采样器独立种子的结果。此实验不会将 PyTorch 或随机数文件引入正式 SDK。
+
+### 中文与混读识别诊断
+
+保留 Qwen3-ASR 的自动识别结果，另在 NearMate 执行以下命令。只向识别器传入语言信息，不传目标词。包含汉字和拉丁字母的混读句也参与第二遍识别。
+
+~~~sh
+python tools/apple_eval/transcribe.py --chinese --out "$CACHE/asr-zh" "$RUN_A" "$RUN_B"
+~~~
+
+回到 StreamVox，使用前文已生成逐条报告的试验名。可用 `--sentences 3,7,16,23` 限制为预先选好的共同子集。
+
+~~~sh
+python -m tools.apple_eval.mandarin --cache "$CACHE" --out "$CACHE/mandarin.json" \
+    "$(basename "$RUN_A")" "$(basename "$RUN_B")"
+~~~
+
+工具分别汇总所有含汉字的句子、混读句、不含拉丁字母的中文句。混读中逐个取出汉字和拉丁字母的错误率只用于查找异常。字母拼写、音译和口音都可能增加识别错误，最终仍要试听两侧的同一句话。
