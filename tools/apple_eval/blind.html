@@ -27,7 +27,7 @@ footer{padding:5px 0 24px}.meter{height:4px;background:#dde5de;flex:1;border-rad
 .hint{color:#9d4307}#results{padding:10px 14px;white-space:pre-line;background:#e5ede5;border-radius:8px}
 @media(max-width:710px){main{padding:12px}.panel{padding:14px}.players{grid-template-columns:1fr 1fr}.bar label{width:100%}.bar,.row,.group{gap:6px}.bar button{min-width:52px}nav label{flex:1 1 104px}nav label:first-child{flex:1 1 100%;min-width:0}h1{font-size:21px}}
 </style></head><body><main>
-<header><strong>StreamVox　/　盲听室</strong><div class="group"><small id="summary"></small><button id="download">导出评分</button></div></header>
+<header><strong>StreamVox　/　盲听室</strong><div class="group"><small id="summary"></small><input id="restore" type="file" accept=".json,application/json" hidden><button id="load">恢复评分</button><button id="download">导出评分</button></div></header>
 <h1>哪段更像参考音？</h1>
 <p class="dim">每条语音单独随机分配 A 和 B。先听原声，再比较音色、读音和情绪。X 随机重复其中一段，帮助判断差别能否听出来。</p>
 <nav class="group">
@@ -50,23 +50,26 @@ footer{padding:5px 0 24px}.meter{height:4px;background:#dde5de;flex:1;border-rad
 <div class="bar" data-key="voice"><label>音色更接近</label></div>
 <div class="bar" data-key="natural"><label>更自然、稳定</label></div>
 <div class="bar" data-key="accurate"><label>读音和内容更准确</label></div>
+<div class="bar" data-key="expression"><label>语气和情绪更贴切</label></div>
 <div class="bar" data-key="abx"><label>X 和哪段相同</label></div>
 <input id="note" placeholder="记录听感，例如 B 句尾有重复，A 情绪偏平" aria-label="听感备注">
 <div class="spread"><button id="prev">← 上一组</button><div class="group"><span class="dim" id="saved"></span><button id="next" class="primary">下一组 →</button></div></div>
 </section>
 <p id="empty" hidden>没有符合条件的音频，请调整筛选。</p>
 <footer class="dim">
-<p><kbd>R</kbd> 原声　<kbd>A</kbd> <kbd>B</kbd> <kbd>X</kbd> 切换播放　<kbd>←</kbd> <kbd>→</kbd> 上下组。保留原始采样率和音量，切换从头播放。</p>
+<p><kbd>R</kbd> 原声　<kbd>A</kbd> <kbd>B</kbd> <kbd>X</kbd> 切换播放　<kbd>←</kbd> <kbd>→</kbd> 上下组。按住 <kbd>Shift</kbd> 再切换 A、B 或 X 可从相同秒数继续听。音速、音量和采样率保持原样。</p>
 <p>优先复核包括时长异常、重复、漏读或声纹偏移等自动报警。识别和声纹模型也会出错，请以实际听感为准。</p>
-<p>所有音频和评分都留在这台电脑。浏览器可能清理本地记录，建议完成后导出评分。揭晓后补填的答案会标记为非盲评。</p>
-<details><summary>查看本次实验的评分汇总</summary><p id="results"></p></details>
+<p>所有音频和评分都留在这台电脑。浏览器可能清理本地记录，建议完成后导出评分。恢复评分只会补入同一实验中本机尚未回答的组。</p>
+<p>汇总只计入实际播放过相关音轨的盲评。ABX 排除两段音频完全相同的组。揭晓答案或查看汇总后，已评分组的后续改票会标记为非盲评。</p>
+<details id="stats"><summary>查看本次实验的评分汇总</summary><p id="results"></p></details>
 </footer></main>
 <script>
 "use strict";
+const bookmarks=__BOOKMARKS__
 const dataset=__DATA__, tag="streamvox-abx-__FINGERPRINT__", $=s=>document.getElementById(s)
 let votes={}, filtered=[], pos=0, active, track=-1, serial=0, canSave=true
 try{votes=JSON.parse(localStorage.getItem(tag)||"{}")}catch(e){canSave=false}
-const labels=["A","B","参考音","X"], kinds=["voice","natural","accurate","abx"]
+const labels=["A","B","参考音","X"], kinds=["voice","natural","accurate","expression","abx"]
 const add=(id,title,value)=>$(id).add(new Option(title,value))
 for(const [key,g] of Object.entries(dataset.groups))add("compare",g.title+" · "+g.count,key)
 for(const [id,k,name] of [["voice","role","全部角色"],["kind","category","全部语料"]]){
@@ -80,23 +83,37 @@ function save(){
  $("saved").textContent=canSave?"已在本地保存":"仅当前页面，记得导出"
  totals()
 }
+function eligible(v,k,r){
+ const tracks=k==="abx"?[0,1,3]:k==="voice"?[0,1,2]:[0,1]
+ return !!v[k] && !(v.seen||[]).includes(k) && tracks.every(i=>(v.heard||[]).includes(i))
+   && (k!=="abx" || r.files[0]!==r.files[1])
+}
 function totals(){
  const all=dataset.pairs.filter(r=>r.group===$("compare").value)
  const count=all.filter(rated).length
  $("summary").textContent="已评 "+count+" / "+all.length
  $("progress").style.width=100*count/Math.max(all.length,1)+"%"
+ if(!$("stats").open){$("results").textContent="";return}
  const gg=dataset.groups[$("compare").value]
  const results=kinds.map((k,i)=>{
-  let a=0,b=0,c=0
+  let a=0,b=0,c=0,bad=0,excluded=0
   for(const r of all){
    const v=votes[r.id]||{}, val=v[k]
-   if(!val||(v.seen||[]).includes(k))continue
+   if(!val)continue
+   if(!eligible(v,k,r)){excluded++;continue}
+   if(val==="都不好"){bad++;continue}
    if(!["A","B"].includes(val)){c++;continue}
    if(k==="abx"?(labels[r.x]===val):(labels[r.swap]===val))a++;else b++
   }
-  return ["音色","自然度","发音","ABX"][i]+"　"+(k==="abx"?"答对 "+a+"　答错 "+b:gg.names[0]+" "+a+"　"+gg.names[1]+" "+b)+"　无偏好或不确定 "+c
+  return ["音色","自然度","发音","语气和情绪","ABX"][i]+"　"+(k==="abx"?"答对 "+a+"　答错 "+b:gg.names[0]+" "+a+"　"+gg.names[1]+" "+b)+(k==="abx"?"　不确定 "+c:"　差不多 "+c+"　都不好 "+bad)+"　未计入 "+excluded
  })
  $("results").textContent=results.join("\n")
+}
+$("stats").ontoggle=()=>{
+ if($("stats").open){
+  for(const r of dataset.pairs)if(r.group===$("compare").value&&rated(r))votes[r.id].revealed=true
+  save()
+ }else totals()
 }
 function refresh(){
  const v=vote(),g=dataset.groups[active.group]
@@ -116,6 +133,7 @@ function stop(){
  for(const b of document.querySelectorAll("[data-i]"))b.classList.remove("active")
 }
 function render(){
+ $("stats").open=false
  stop()
  active=filtered[pos]
  $("empty").hidden=!!active;$("panel").hidden=!active
@@ -127,7 +145,7 @@ function render(){
  $("speaker").textContent=active.role+(active.flag?"　·　优先复核":"")
  $("text").textContent=active.text
  $("prev").disabled=pos===0;$("next").disabled=pos===filtered.length-1
- $("message").textContent="选择参考音、A、B 或 X 播放。"
+ $("message").textContent=active.turns?"同一角色连续 "+active.turns+" 句。每条音轨内的模型固定，句间插入 350 毫秒静音。":"选择参考音、A、B 或 X 播放。"
  refresh()
 }
 function filter(){
@@ -136,16 +154,27 @@ function filter(){
  if(state)filtered=filtered.filter(r=>state==="marked"?r.flag:state==="done"?rated(r):!rated(r))
  pos=0;render()
 }
-function play(i){
+function play(i,follow=false){
  if(!active)return
- stop();const id=serial
  const player=$("player")
+ const offset=follow && track!==2 && i!==2 && !player.ended ? player.currentTime : 0
+ stop();const id=serial
+ player.onloadedmetadata=()=>{
+  if(offset && id===serial && offset<player.duration)player.currentTime=offset
+ }
+ player.addEventListener("playing",()=>{
+  if(id!==serial)return
+  const v=vote()
+  v.heard=[...new Set([...(v.heard||[]),i])]
+  if($("stats").open)$("stats").open=false
+  save()
+ },{once:true})
  track=i;player.src=i===2?active.ref:active.files[i===3?active.x:i]
  $("message").textContent="当前音轨　"+labels[i]
  for(const b of document.querySelectorAll("[data-i]"))b.classList.toggle("active",Number(b.dataset.i)===i)
  player.play().catch(()=>{if(serial===id)$("message").textContent="无法播放，请确认 audio 文件夹和页面在一起。"})
 }
-for(const b of document.querySelectorAll("[data-i]"))b.onclick=()=>play(Number(b.dataset.i))
+for(const b of document.querySelectorAll("[data-i]"))b.onclick=e=>play(Number(b.dataset.i),e.shiftKey)
 for(const el of document.querySelectorAll("select"))el.onchange=filter
 for(const bar of document.querySelectorAll(".bar")){
  const k=bar.dataset.key
@@ -153,6 +182,7 @@ for(const bar of document.querySelectorAll(".bar")){
   const b=document.createElement("button")
   b.textContent=b.dataset.value=val
   b.onclick=()=>{
+   if($("stats").open)$("stats").open=false
    const v=vote()
    if(v[k]===val)delete v[k];else v[k]=val
    if(v.revealed)v.seen=[...new Set([...(v.seen||[]),k])]
@@ -169,17 +199,72 @@ document.onkeydown=e=>{
  if(["SELECT","INPUT","AUDIO","TEXTAREA"].includes(e.target.tagName)||e.metaKey||e.ctrlKey||e.altKey)return
  if(e.key==="ArrowRight")$("next").click()
  if(e.key==="ArrowLeft")$("prev").click()
- const i=["a","b","r","x"].indexOf(e.key.toLowerCase());if(i>=0)play(i)
+ const i=["a","b","r","x"].indexOf(e.key.toLowerCase());if(i>=0)play(i,e.shiftKey)
 }
-$("download").onclick=()=>{
+function exportVotes(){
  const records=dataset.pairs.filter(r=>votes[r.id]&&(rated(r)||votes[r.id].note)).map(r=>({
    id:r.id,group:r.group,A:dataset.groups[r.group].names[r.swap],B:dataset.groups[r.group].names[1-r.swap],
-   X:labels[r.x],answers:votes[r.id]
+   X:labels[r.x],answers:votes[r.id],eligible:kinds.filter(k=>eligible(votes[r.id],k,r)),
+   inputs:{ref:r.ref,A:r.files[0],B:r.files[1]}
  }))
- const url=URL.createObjectURL(new Blob([JSON.stringify({session:tag,records},null,2)],{type:"application/json"}))
+ return {session:tag,records}
+}
+function importVotes(payload){
+ if(payload.session!==tag || !Array.isArray(payload.records))throw Error("评分文件与当前实验版本不一致")
+ const all=new Map(dataset.pairs.map(r=>[r.id,r])),pending=new Map()
+ for(const obj of payload.records){
+  const r=all.get(obj.id),v=obj.answers
+  if(!r || !v || pending.has(obj.id) || obj.group!==r.group || obj.A!==dataset.groups[r.group].names[r.swap]
+      || obj.B!==dataset.groups[r.group].names[1-r.swap] || obj.X!==labels[r.x])throw Error("文件中的音轨和实验记录不匹配")
+  const values={}
+  for(const k of kinds)if(v[k]){
+   const choices=k==="abx"?["A","B","不确定"]:["A","B","差不多","都不好"]
+   if(!choices.includes(v[k]))throw Error("无法识别评分")
+   values[k]=v[k]
+  }
+  values.note=typeof v.note==="string"?v.note:""
+  values.heard=Array.isArray(v.heard)?v.heard.filter(x=>[0,1,2,3].includes(x)):[]
+  values.seen=Array.isArray(v.seen)?v.seen.filter(k=>kinds.includes(k)):[]
+  values.open=false;values.revealed=!!(v.revealed||v.open)
+  pending.set(r.id,values)
+ }
+ let n=0
+ for(const [key,v] of pending){
+  if(rated(all.get(key))||votes[key]?.note)continue
+  if(votes[key]?.revealed)v.revealed=true
+  votes[key]=v;n++
+ }
+ filter();save()
+ return n
+}
+$("load").onclick=()=>$("restore").click()
+$("restore").onchange=async e=>{
+ const file=e.target.files[0]
+ if(!file)return
+ try{
+  if(file.size>32*1024*1024)throw Error("评分文件过大")
+  const n=importVotes(JSON.parse(await file.text()))
+  $("summary").textContent="已恢复 "+n+" 组"
+ }catch(error){$("summary").textContent="恢复失败，"+error.message}
+ e.target.value=""
+}
+$("download").onclick=()=>{
+ const url=URL.createObjectURL(new Blob([JSON.stringify(exportVotes(),null,2)],{type:"application/json"}))
  const link=document.createElement("a")
  link.href=url;link.download="StreamVox-ABX.json";link.click()
  setTimeout(()=>URL.revokeObjectURL(url),1000)
 }
-filter()
+function navigate(){
+ const link=new URLSearchParams(location.hash.slice(1))
+ const id=link.get("case")
+ const pair=id?dataset.pairs.find(v=>v.id===id):dataset.pairs[bookmarks[link.get("item")]]
+ const group=pair?.group||link.get("group")
+ if(group&&Object.hasOwn(dataset.groups,group))$("compare").value=group
+ for(const key of ["voice","kind","status"])$(key).value=""
+ if(link.get("status")==="marked"&&!pair)$("status").value="marked"
+ filter()
+ if(pair){pos=filtered.indexOf(pair);render()}
+}
+window.addEventListener("hashchange",navigate)
+navigate()
 </script></body></html>

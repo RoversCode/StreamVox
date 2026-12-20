@@ -106,10 +106,11 @@ def summary(rows):
     out.update(
         n=len(good),
         failed=len(rows) - len(good),
-        first_calls=[r["first_ms"] for r in good if r["ordinal"] == 0],
-        rtf_total=sum(x["elapsed_s"] for x in good) / sum(x["audio_s"] for x in good),
+        first_calls=[r["first_ms"] for r in good if r["ordinal"] == 0 and r.get("first_ms") is not None],
         audio_seconds=sum(x["audio_s"] for x in good),
     )
+    if all("elapsed_s" in r for r in good):
+        out["rtf_total"] = sum(x["elapsed_s"] for x in good) / sum(x["audio_s"] for x in good)
     scored = [r for r in good if "cer" in r]
     if scored:
         out["edits"] = {
@@ -234,8 +235,9 @@ class Store:
             if "error" in row:
                 continue
             sha, ref = row["sha256"], refs[row["role"]]
-            row["gap80"] = row["deficit_ms"] > 80
-            row["gap200"] = row["deficit_ms"] > 200
+            if not row.get("offline"):
+                row["gap80"] = row["deficit_ms"] > 80
+                row["gap200"] = row["deficit_ms"] > 200
             row["sample_rate"] = row.pop("rate")
             row["rate"] = len(normalize(row["text"])) / row["audio_s"]
             t = self.root / "asr" / (sha + ".json")

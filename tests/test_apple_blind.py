@@ -60,3 +60,39 @@ def test_blind_refuses_mismatched_reference(tmp_path):
     voices[0]["sha256"] = "0" * 64
     with pytest.raises(ValueError):
         build(tmp_path, voices, spec, tmp_path / "out", seed=42)
+
+
+def test_multi_turn_comparison_keeps_each_side_fixed_and_preserves_pcm(tmp_path):
+    from tools.apple_eval.blind import build
+
+    voices, spec = _fixture(tmp_path)
+    out = tmp_path / "out"
+    spec[0]["sequences"] = [[2, 0, 1]]
+    for n, name in enumerate(("original", "optimized")):
+        for i in range(3):
+            p = tmp_path / name / f"p-{i:03}-42-000.wav"
+            with wave.open(str(p), "wb") as f:
+                f.setparams((1, 2, 16000, 0, "NONE", ""))
+                f.writeframes(bytes([n * 10 + i + 1, 0]) * 13)
+            info = json.loads(p.with_suffix(".json").read_bytes())
+            info["sha256"] = hashlib.sha256(p.read_bytes()).hexdigest()
+            p.with_suffix(".json").write_text(json.dumps(info))
+    result = build(tmp_path, voices, spec, out, seed=42)
+    assert len(result["pairs"]) == 1
+    row = result["pairs"][0]
+    assert row["turns"] == 3
+    for n in (0, 1):
+        p = out / row["files"][n ^ row["swap"]]
+        with wave.open(str(p), "rb") as f:
+            pcm = f.readframes(f.getnframes())
+            assert f.getframerate() == 16000
+        assert pcm == bytes(5600 * 2).join(bytes([n * 10 + i + 1, 0]) * 13 for i in (2, 0, 1))
+
+
+def test_sequence_never_silently_skips_missing_parts(tmp_path):
+    from tools.apple_eval.blind import build
+
+    voices, spec = _fixture(tmp_path)
+    spec[0]["sequences"] = [[0, 5]]
+    with pytest.raises(ValueError):
+        build(tmp_path, voices, spec, tmp_path / "out", seed=42)

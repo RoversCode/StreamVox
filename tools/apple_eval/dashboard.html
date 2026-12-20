@@ -1,0 +1,268 @@
+<!doctype html>
+<html lang="zh-CN">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none';style-src 'unsafe-inline';script-src 'unsafe-inline';base-uri 'none'">
+<title>StreamVox · 声音对照</title>
+<style>
+:root{font:15px/1.55 -apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif;color:#173738;background:#f5f5f0;--ink:#143d3b;--a:#526997;--b:#08775f;--line:#dbe1dd;--muted:#52676a;--gold:#974a21}
+*{box-sizing:border-box}body,h1,h2,h3,p{margin:0}body{font-variant-numeric:tabular-nums}main{margin:auto;max-width:1310px;padding:26px 34px 48px}
+header,.between,.row,nav,.legend,label{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+header,.between{justify-content:space-between}header{padding-bottom:18px;border-bottom:1px solid #cdd7d0}
+mark{background:transparent;color:var(--b);font-weight:750;letter-spacing:.08em}small,footer,.note{font-size:13px;color:var(--muted)}h1{font-size:clamp(27px,3vw,39px);letter-spacing:-1px;line-height:1.3}h2{font-size:19px;margin-bottom:4px}h3{font-size:15px}
+a{color:#00614c;text-decoration:none;border-bottom:1px solid #90b3a7}button,select,.go{font:inherit;font-size:14px;border:1px solid #cad6d1;color:var(--ink);background:#fff;border-radius:9px;padding:8px 12px;max-width:100%;cursor:pointer}select:hover,button:hover{border-color:var(--b)}
+button:focus-visible,select:focus-visible,a:focus-visible,input:focus-visible{outline:3px solid #d9943f;outline-offset:3px}
+.go{background:var(--ink);color:#fff;border-color:transparent}.go:hover{background:var(--b)}[hidden]{display:none!important}
+.hero{margin:26px 0 14px}.hero p{margin-top:8px;max-width:850px}nav{margin:19px 0}label{font-size:13px;gap:7px}
+.grid{display:grid;align-items:stretch;grid-template-columns:1.35fr 1fr;gap:18px}.box{border:1px solid var(--line);background:#fff;border-radius:16px;padding:20px;min-width:0}
+.legend{font-size:13px;margin:14px 0 8px}.legend span:before{content:"";display:inline-block;width:9px;height:9px;border-radius:50%;background:var(--b);margin-right:6px}.legend span:first-child:before{background:var(--a)}
+.chart{margin:10px 0}#cloud{width:100%;height:280px;display:block;cursor:crosshair;touch-action:manipulation}#point{min-height:44px;display:block;color:var(--ink);font-size:14px;padding:10px;background:#f3f7f5;border-radius:9px}
+.scroller{overflow-x:auto}table{width:100%;border-collapse:collapse;font-size:13px;white-space:nowrap}td,th{text-align:right;padding:8px 10px;border-bottom:1px solid #e9ece8;font-weight:450}
+td:first-child,th:first-child{text-align:left;padding-left:1px}th{color:var(--muted);font-weight:550}td:nth-child(2){color:var(--a)}td:nth-child(3){color:var(--b);font-weight:630}tr:last-child td{border-bottom:0}
+tr.focus{background:#eff7f2}.cardTitle{margin-bottom:13px}.big{font-size:28px;letter-spacing:-.5px;color:var(--b);font-weight:650}.accent{color:var(--gold)}.spaced{margin-top:18px}
+#buffer{width:100%;accent-color:var(--b);cursor:pointer}#bars .track{margin:7px 0 14px;background:#e4ece7;border-radius:5px;overflow:hidden;height:10px}#bars .track i{display:block;height:100%;background:#ae562a}
+#list{margin:16px 0}#list td{padding:10px 8px;color:var(--ink);font-weight:450}#list td:first-child{width:48%;min-width:260px;text-align:left;white-space:normal;overflow-wrap:anywhere}#list td:last-child{padding-right:0}#list small{display:block;margin-top:3px}#list tbody tr:hover{background:#f6faf7}
+summary{cursor:pointer;padding:8px 0;color:var(--ink);font-weight:600}footer{padding:20px 4px 0;overflow-wrap:anywhere}footer p{margin-top:7px}#technical{overflow-wrap:anywhere}
+@media(max-width:880px){.grid{grid-template-columns:1fr}main{padding:15px}.box{padding:14px}.hero{margin-top:20px}label{max-width:100%}#cloud{height:240px}}
+</style></head>
+<body><main>
+<header><div class="row"><mark>STREAMVOX</mark><span>声音对照</span><small>Apple Silicon · 本地报告</small></div>
+<div class="row"><a id="csv" download>导出配对数据</a><a class="go" id="listen">进入盲听室 ↗</a></div></header>
+<div class="hero between"><div><h1 id="title"></h1><p id="note" class="note"></p></div><label>对照组<select id="exp"></select></label></div>
+<nav><label>角色<select id="voice"></select></label><label>语料<select id="genre"></select></label><label>种子<select id="seed"></select></label>
+<button id="clear">清空筛选</button><span class="note" id="count" role="status"></span></nav>
+<div class="grid">
+<section class="box">
+<div class="between"><h2>每句话的变化</h2><label>对照指标<select id="metric"></select></label></div>
+<div class="legend"><span id="one"></span><span id="two"></span></div>
+<p class="note">每个点代表一对录音。横轴为参照，纵轴为候选。线上方表示候选数值更大。选择一个点查看对应句子。</p>
+<div class="chart"><canvas id="cloud" aria-label="逐句指标散点图，详细数值见下表"></canvas></div><div id="point"></div>
+</section>
+<section class="box"><h2>音色与表达</h2><p class="note">同一参考音、文本和种子。空缺值不参与平均。</p>
+<div class="scroller"><table id="quality"></table></div>
+<p class="note" id="qualityNote"></p></section>
+<section class="box"><h2>流式播放</h2><p class="note">按录到的音频块到达时间回放。以下仅计算起播缓冲，未计入扬声器、网络与静音门控。</p>
+<div id="latency" class="scroller"></div>
+<div class="spaced between"><h3>首包到达后，额外等多久再播？</h3><output class="big" id="duration"></output></div>
+<input type="range" id="buffer" min="0" max="10000" step="20" value="300" aria-label="初始缓冲毫秒">
+<div id="bars"></div><p class="note">色条表示起播后至少一次落后超过 80 毫秒的样本比例。滑块只作模拟，不改变声音或实际设置。</p></section>
+<section class="box"><h2>性能与资源</h2><p class="note">按完整实验统计。不同内存指标存在重叠，请分开看。</p><div id="resources" class="scroller"></div>
+<p class="note spaced">功耗和 GPU 活跃度为合成时间内的整机采样。其他程序也会影响结果。冷启动为新进程加载，系统可能仍有文件缓存。</p></section>
+</div>
+<section class="box spaced"><div class="between"><h2>逐条复核</h2><label>排序<select id="sort"><option value="abs">当前指标变化最大</option><option value="voice">候选声纹相似度最低</option><option value="asr">漏读或多读最多</option><option value="conflict">两次转写分歧最大</option><option value="late">候选缓冲缺口最大</option><option value="index">语料顺序</option></select></label></div>
+<p class="note">试听入口会打开对应的随机 A/B/X，不显示答案。看过分数后再听可能产生预期，建议先完成盲听。</p>
+<div id="list" class="scroller"></div>
+<div class="between"><button id="prev">上一页</button><small id="page"></small><button id="next">下一页</button></div></section>
+<footer>
+<details><summary>统计方法和检查点</summary><div id="technical"></div>
+<p>字错率按替换、漏字、多字总数除以文本字符总数计算。主转写使用 Qwen3-ASR。做过第二次核验的样本可展开查看 Whisper 结果。转写分歧按两次识别结果之间的编辑距离除以目标字符数计算。转写器在语种混合、口语数字、符号或口音上也会出错。声纹相似度取 CAM++ 余弦，跨句一致性在同角色、同种子和同轮次的全部配对文本内计算。长句最低值使用四秒窗口。F0 和谐噪比由 Praat 估计。UTMOS 是自然度的代理量，不能取代人耳判断。</p>
+<p>热首包排除各进程首次请求。RTF 为合成耗时合计除以音频时长合计，低于 1 代表平均跟得上播放。连续播放的理论最小等待使用完整轨迹事后推算，实际应用不能预知未来。模型切换、换页和其他任务都可能影响这台设备的测量。</p></details>
+<p>Built with Fish Audio · Derived from Breeze TTS 2 by BreezeBlue and licensed for research and non-commercial use only.</p>
+</footer></main>
+<script>
+const groups=__GROUPS__, $=id=>document.getElementById(id)
+const dimensions=[
+ ["speaker","参考声纹相似度"],["role_similarity","跨句一致性"],["speaker_floor","长句声纹最低值"],
+ ["speaker_drift","长句首尾声纹变化"],["utmos","UTMOS"],["cer","逐句字错率","%"],["spoken_cer","口读归一字错率","%"],
+ ["wer","英文逐句词错率","%"],["f0_median","基频中位数"," Hz"],["range_st","音域"," 半音"],["pause_fraction","停顿占比","%"],
+ ["rate","语速"," 字符/秒"],["tail_ms","尾部静音"," ms"],["hnr_db","谐噪比"," dB"],["audio_s","音频时长"," s"],
+ ["first_ms","首个 PCM"," ms"],["rtf","单句 RTF"],["deficit_ms","缓冲缺口"," ms"],["start","起播延迟"," ms"],["second_cer","Whisper 逐句字错率","%"],["disagreement","两次转写分歧","%"]]
+let exp,rows=[],page=0,marks=[],focus=null
+const addOption=(n,x,v)=>$(n).add(new Option(x,v))
+const unit=k=>dimensions.find(a=>a[0]===k)?.[2]||""
+const mean=a=>a.length?a.reduce((s,x)=>s+x,0)/a.length:null
+const sum=a=>a.reduce((p,v)=>p+v,0)
+const pct=(a,q=.5)=>{
+ const b=a.slice().sort((x,y)=>x-y),z=q*(b.length-1),i=Math.floor(z)
+ return b.length?b[i]+(z-i)*(b[Math.ceil(z)]-b[i]):null
+}
+function fmt(v,u="",sig=null){
+ if(!Number.isFinite(v))return "—"
+ const dec=sig??(u==="%"?2:u===" ms"?0:u===""?3:2)
+ return (u==="%"?100*v:v).toLocaleString("zh-CN",{minimumFractionDigits:dec,maximumFractionDigits:dec})+u
+}
+function el(kind,body){const x=document.createElement(kind);if(body!=null)x.textContent=body;return x}
+function pairtable(root,values){
+ const t=el("table"),h=t.createTHead().insertRow()
+ for(const text of ["指标","参照","候选"])h.append(el("th",text))
+ const body=t.createTBody()
+ for(const [name,series,u,dec,id] of values) {
+  if(!series.some(Number.isFinite))continue
+  const row=body.insertRow()
+  if(id===$("metric").value)row.className="focus"
+  row.insertCell().textContent=name
+  for(const v of series)row.insertCell().textContent=fmt(v,u,dec)
+ }
+ $(root).replaceChildren(...(root==="quality"?Array.from(t.children):[t]))
+}
+function choices(name,any,items){
+ $(name).replaceChildren();addOption(name,any,"")
+ for(const v of [...new Set(items)].sort((a,b)=>String(a).localeCompare(String(b),"zh-CN",{numeric:true}))){
+  addOption(name,name==="voice"?"角色 "+v:String(v),String(v))
+ }
+}
+function setup(){
+ exp=groups.find(g=>g.id===$("exp").value)||groups[0]
+ $("title").textContent=exp.name
+ $("one").textContent="参照 · "+exp.labels[0];$("two").textContent="候选 · "+exp.labels[1]
+ $("note").textContent=exp.description
+ $("csv").href=exp.id+".csv"
+ $("listen").hidden=!exp.listen
+ if(exp.listen)$("listen").href="../"+exp.listen+"/index.html#group="+encodeURIComponent(exp.id)
+ $("technical").replaceChildren(...exp.runs.map((r,i)=>el("p",exp.labels[i]+" · SHA-256 "+r.pin)))
+ const hasReadings=exp.rows.some(r=>r.a.readings||r.b.readings)
+ $("sort").querySelector('[value="conflict"]').disabled=!hasReadings
+ if(!hasReadings&&$("sort").value==="conflict")$("sort").value="abs"
+ $("metric").replaceChildren()
+ for(const [key,label] of dimensions)if(exp.rows.some(r=>Number.isFinite(r.a[key])&&Number.isFinite(r.b[key])))addOption("metric",label,key)
+ const res=f=>exp.runs.map(f)
+ pairtable("resources",[
+  ["样本数",res(r=>r.n),"",0],["模型加载中位数",res(r=>r.load)," s"],["进程首次首包",res(r=>r.cold)," ms"],
+  ["首次整句中位数",res(r=>r.first_request)," s"],["汇总 RTF",res(r=>r.rtf)],["MLX 峰值",res(r=>r.peak?.mlx_peak_mib)," MiB",0],
+  ["进程物理占用峰值",res(r=>r.peak?.peak_mib)," MiB",0],["进程 RSS 峰值",res(r=>r.peak?.peak_rss_mib)," MiB",0],
+  ["GPU 活跃度",res(r=>r.gpu),"%"],["GPU 平均功率",res(r=>r.watts)," W"],
+  ["采样覆盖率",res(r=>r.coverage),"%"]])
+ if(!$("resources").querySelector("tbody").children.length)$("resources").textContent="这组仅有声音对照。"
+ choices("voice","全部角色",exp.rows.map(r=>r.voice))
+ choices("genre","全部语料",exp.rows.map(r=>r.category))
+ choices("seed","全部种子",exp.rows.map(r=>r.seed))
+ update()
+}
+function update(){
+ rows=exp.rows.filter(r=>[["voice",r.voice],["genre",r.category],["seed",r.seed]].every(([key,v])=>!$(key).value||$(key).value===String(v)))
+ $("count").textContent=rows.length+" / "+exp.rows.length+" 对，PCM 相同 "+rows.filter(r=>r.same).length+" 对"
+ const forTwo=fn=>["a","b"].map(k=>fn(rows.map(r=>r[k])))
+ const edits=forTwo(a=>sum(a.map(r=>r.deletions+r.insertions+r.substitutions))/sum(a.map(r=>r.chars)))
+ const spoken=forTwo(a=>sum(a.map(r=>r.spoken_edits))/sum(a.map(r=>r.spoken_chars)))
+ const metrics=[["总字错率",edits,"%"],["口读归一总字错率",spoken,"%"]]
+ if(rows.some(r=>r.a.readings||r.b.readings)){
+  const other=forTwo(a=>a.every(r=>r.readings)?sum(a.map(r=>r.second_edits))/sum(a.map(r=>r.chars)):null)
+  metrics.push(["Whisper 总字错率",other,"%"])
+ }
+ for(const [key,title,u]of dimensions.slice(0,14)){
+  if(["cer","spoken_cer"].includes(key))continue
+  const pairs=rows.filter(r=>Number.isFinite(r.a[key])&&Number.isFinite(r.b[key]))
+  metrics.push([title,["a","b"].map(k=>mean(pairs.map(p=>p[k][key]))),u,undefined,key])
+ }
+ for(const [k,name]of [["deletions","漏字"],["insertions","多字"],["substitutions","错字"],["repeated","重复报警"]]){
+  metrics.push([name,forTwo(a=>a.length?sum(a.map(r=>Number(r[k]))):null),"",0,k])
+ }
+ pairtable("quality",metrics)
+ $("qualityNote").textContent=rows.length?"跨句值使用完整配对组内的同角色对照。字数和报警来自自动转写，需复听确认。":"这个筛选条件没有匹配录音。"
+ const latencies=[]
+ for(const q of [.5,.95,.99])latencies.push(["热首包 P"+Math.round(q*100),forTwo(a=>pct(a.filter(r=>r.ordinal>0).map(r=>r.first_ms).filter(Number.isFinite),q))," ms"])
+ for(const [field,title]of [["minimum","连续播放理论下限"],["start","应用模拟起播"],["remaining_late","缓冲后缺口"]]){
+  latencies.push([title+" P50",forTwo(a=>pct(a.map(r=>r[field]).filter(Number.isFinite)))," ms"])
+  latencies.push([title+" P95",forTwo(a=>pct(a.map(r=>r[field]).filter(Number.isFinite),.95))," ms"])
+ }
+ pairtable("latency",latencies)
+ page=0;focus=null;list();chart();simulate()
+}
+function simulate(){
+ let v=Number($("buffer").value)
+ $("duration").textContent=fmt(v," ms");$("bars").replaceChildren()
+ for(const [k,label]of [["a","参照"],["b","候选"]]){
+  const a=rows.map(r=>r[k].deficit_ms).filter(Number.isFinite)
+  if(!a.length)continue
+  const late=a.filter(x=>x>v+80).length
+  const line=el("div");line.className="between"
+  line.append(el("small",label+"　"+late+" / "+a.length),el("b",fmt(late/a.length,"%",1)))
+  const track=el("div"),bar=el("i");track.className="track";bar.style.width=100*late/a.length+"%";track.append(bar);$("bars").append(line,track)
+ }
+ if(!$("bars").childElementCount)$("bars").textContent="这组没有分包记录。"
+}
+function listen(r){
+ const a=el("a","盲听 ↗")
+ if(!exp.listen||!r.item)return el("span","—")
+ a.href="../"+exp.listen+"/index.html#item="+r.item
+ a.target="_blank";a.rel="noopener"
+ return a
+}
+function list(){
+ const key=$("metric").value
+ function magnitude(r){
+  switch($("sort").value){
+   case "voice":return -r.b.speaker
+   case "conflict":return Math.max(r.a.disagreement??0,r.b.disagreement??0)
+   case "asr":return r.b.deletions+r.b.insertions
+   case "late":return r.b.deficit_ms
+   case "index":return -r.ix
+   default:return Math.abs(r.a[key]-r.b[key])
+  }
+ }
+ const grade=r=>Number.isFinite(magnitude(r))?magnitude(r):-Infinity
+ const sorted=rows.slice().sort((x,y)=>grade(y)-grade(x))
+ let t=el("table"),h=t.createTHead().insertRow()
+ for(const text of ["语料",exp.labels[0],exp.labels[1],"候选漏字 / 多字","逐条试听"])h.append(el("th",text))
+ const body=t.createTBody()
+ for(const r of sorted.slice(page*10,page*10+10)){
+  const tr=body.insertRow()
+  const summary="角色 "+r.voice+" · "+r.category+" · 种子 "+r.seed
+  const txt=tr.insertCell()
+  txt.append(document.createTextNode(r.text),el("small",summary))
+  if(r.a.readings||r.b.readings){
+   const show=el("details")
+   show.append(el("summary","核对两种转写"))
+   for(const [i,side]of [r.a,r.b].entries())if(side.readings){
+    show.append(el("b",exp.labels[i]),el("p","Qwen3-ASR　"+side.readings[0]),el("p","Whisper　"+side.readings[1]))
+   }
+   txt.append(show)
+  }
+  for(const side of ["a","b"])tr.insertCell().textContent=fmt(r[side][key],unit(key))
+  tr.insertCell().textContent=(r.b.deletions??"—")+" / "+(r.b.insertions??"—")
+  tr.insertCell().append(listen(r))
+ }
+ $("list").replaceChildren(t)
+ $("page").textContent=rows.length?(page+1)+" / "+Math.ceil(rows.length/10):"没有匹配样本"
+ $("prev").disabled=!page
+ $("next").disabled=(page+1)*10>=rows.length
+}
+function chart(){
+ const canvas=$("cloud"),w=canvas.clientWidth,h=canvas.clientHeight,dpr=window.devicePixelRatio||1
+ canvas.width=w*dpr;canvas.height=h*dpr
+ const c=canvas.getContext("2d");c.scale(dpr,dpr)
+ const key=$("metric").value,u=unit(key)
+ marks=[]
+ const found=rows.filter(r=>Number.isFinite(r.a[key])&&Number.isFinite(r.b[key]))
+ if(!found.length){$("point").textContent="未测量或没有成对数据";return}
+ const values=found.flatMap(r=>[r.a[key],r.b[key]])
+ const low=Math.min(...values),high=Math.max(...values),span=high-low||Math.max(.01,Math.abs(high)*.1)
+ const lo=low-span*.055,hi=high+span*.055
+ const x=v=>64+(w-86)*(v-lo)/(hi-lo)
+ const y=v=>h-30-(h-47)*(v-lo)/(hi-lo)
+ c.font="11px -apple-system,sans-serif"
+ for(let i=0;i<=4;i++){
+  let v=low+i*(high-low)/4
+  c.strokeStyle="#e7ece8";c.beginPath();c.moveTo(x(lo),y(v));c.lineTo(x(hi),y(v));c.stroke()
+  c.fillStyle="#516669";c.textAlign="right";c.fillText(fmt(v,u,u===" ms"?0:2),58,y(v)+3)
+  c.textAlign="center";c.fillText(fmt(v,u,u===" ms"?0:2),x(v),h-9)
+  if(low===high)break
+ }
+ c.strokeStyle="#92a7ab";c.setLineDash([4,5]);c.beginPath();c.moveTo(x(lo),y(lo));c.lineTo(x(hi),y(hi));c.stroke();c.setLineDash([])
+ for(const r of found){
+  const px=x(r.a[key]),py=y(r.b[key])
+  marks.push({px,py,r})
+  c.fillStyle=r.b[key]>r.a[key]?"rgba(6,117,94,.58)":"rgba(74,99,155,.55)"
+  c.beginPath();c.arc(px,py,3.7,0,Math.PI*2);c.fill()
+ }
+ const p=marks.find(v=>v.r===focus)||marks.reduce((z,v)=>Math.abs(v.r.a[key]-v.r.b[key])>Math.abs(z.r.a[key]-z.r.b[key])?v:z)
+ c.strokeStyle="#183e39";c.lineWidth=1.6;c.beginPath();c.arc(p.px,p.py,6,0,Math.PI*2);c.stroke()
+ const r=p.r
+ $("point").replaceChildren(el("div","角色 "+r.voice+" · "+r.category+" · "+r.seed+"　"+fmt(r.a[key],u)+" → "+fmt(r.b[key],u)),el("div",r.text),listen(r))
+}
+$("cloud").onclick=e=>{
+ if(!marks.length)return
+ const d=r=>Math.hypot(r.px-e.offsetX,r.py-e.offsetY)
+ focus=marks.reduce((a,b)=>d(a)<d(b)?a:b).r;chart()
+}
+$("prev").onclick=()=>{if(page>0){page--;list()}}
+$("next").onclick=()=>{if((page+1)*10<rows.length){page++;list()}}
+$("sort").onchange=()=>{page=0;list()}
+$("clear").onclick=()=>{for(const id of ["voice","genre","seed"])$(id).value="";update()}
+$("buffer").oninput=simulate
+for(const name of ["voice","seed","genre","metric"])$(name).onchange=update
+for(const group of groups)addOption("exp",group.name,group.id)
+$("exp").onchange=()=>{history.replaceState(null,"","#"+$("exp").value);setup()}
+window.addEventListener("resize",chart)
+if(groups.some(x=>x.id===location.hash.slice(1)))$("exp").value=location.hash.slice(1)
+setup()
+</script></body></html>

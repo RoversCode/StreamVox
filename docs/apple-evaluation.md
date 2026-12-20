@@ -14,7 +14,7 @@
 uv venv --python 3.12 .evaluation
 source .evaluation/bin/activate
 uv pip install . numpy==2.4.6 scipy==1.17.1 gguf==0.18.0 mlx==0.33.0 \
-    torch==2.7.0 transformers==4.57.2 safetensors==0.7.0 onnx==1.19.1 \
+    torch==2.7.0 torchaudio==2.7.0 transformers==4.57.2 safetensors==0.7.0 onnx==1.19.1 \
     praat-parselmouth==0.4.7 soxr==1.1.0 soundfile==0.13.1
 ```
 
@@ -73,6 +73,8 @@ Qwen3 的副采样器有独立种子，须在对照中一致。可用 `--options
 - `tools.apple_eval.speculative` 计算校准草稿与目标分布的重叠率，在共同历史上实测单步、草稿和成对验证的 GPU 耗时，并单独核对批量形状变化引入的数值差异。其速度估计只用于决定是否继续实验。
 - `tools.apple_eval.moss_probe` 对比全局隐藏态、控制信号和 16 个局部输出头。`tools.apple_eval.qwen_probe capture` 和 `compare` 按相同提示、历史向量和声码重放 Talker 与预测器。两者都使用经摘要核验的原始权重。
 - `tools.apple_eval.moss_codec`、`s2_codec`、`qwen_codec` 分别检查参考和增量解码结果。Qwen 与双层 24 kHz 模型共用同源声码器权重。对相同声码测波形误差、相关性、信噪比及分包边界，跨越注意力窗口后再单独比较。具体参数可运行对应模块的 `--help`。
+- `tools.apple_eval.s2_reconstruction` 对照 S2-Pro 原始 FP32 参数和 MLX。编码部分同时报告每个码本的差异以及每帧第一个偏离的码本。解码对照固定使用原始码字，分别统计整段、后半段和每处分包边界前后 256 个样本。
+- `tools.apple_eval.vox_codec` 由 [上游 AudioVAE](https://github.com/OpenBMB/VoxCPM/blob/300e4260b509066151d623dc9c0aa922cf82232b/src/voxcpm/modules/audiovae/audio_vae_v2.py) 提取原始潜变量。对比编码器后，固定使用同一组潜变量解码。每四帧产生 7,680 个采样点。`tools.apple_eval.vox_probe` 测两个语言模型和扩散输出。测完每步误差后回填 BF16 对照的声学片段和停止判断，防止已生成的差异污染下一个位置。连续潜变量使用相对 L2 和余弦，二分类停止头使用 KL 和首选变化比例。
 - `tools.apple_eval.anchors prepare` 生成同一说话人的替换录音、短参考、双片段、20 dB 加噪和降低 20 dB 电平等条件。`anchors score` 使用未入模的同人录音作声纹对照。
 
 ## 音质、资源与盲听
@@ -103,4 +105,113 @@ python -m tools.apple_eval.blind --root "$RUN" --voices "$DATA/voices.json" \
 open "$RUN/listen/index.html"
 ```
 
-页面完全离线运行。先听参考，再对随机顺序的 A、B 和未知 X 做判断，保存主观评分后再揭晓版本。切换试验时使用新目录保存结果。自动测试产生的试验记录不得用于推断人类辨别率。
+页面完全离线运行。先听参考，再对随机顺序的 A、B 和未知 X 做判断，保存主观评分后再揭晓版本。按住 Shift 切换 A、B、X 时保留上一段的播放秒数，适合反复检查句尾或接缝。两段音频的语速可能不同。汇总只纳入实际播放了相关音轨的盲评，排除完全相同波形的 ABX 判断和查看答案或汇总后的改票。播放记录表示音轨已开始播放，不能证明听完。独立保存导出的评分文件，可在同一版实验中恢复。本地界面自动化的评分不能用来推断人类辨别率。
+
+ABX 测试只判断听者能否区分这两段具体音频。自回归采样会放大很小的数值差异，即使相同参数和种子，也可能生成可以区分的两次朗读。请将能否分辨、音质偏好、参考还原度与多种子波动分别解释。
+
+## 区分前处理、采样和网络误差
+
+对照可以使用研究路径或原始模型。请明确每组具体控制了什么。直接从上游权重构建的优化图与上游仓库自己的推理程序属于不同对照。复用声码器的 BF16 试验用于隔离生成网络，声码器仍须用固定码字对原始解码器单独验证。
+
+### MOSS 的上游推理
+
+使用 [OpenMOSS 固定快照](https://huggingface.co/OpenMOSS-Team/MOSS-TTS-Nano-100M/tree/06763950eac213fec40672af7aed85b025716a59) 中的源码、分词器和原始参数，另备同版本的音频分词器。评测工具会检查本地文件摘要。需要 torchaudio 2.7.0。上游离线生成使用 PyTorch MPS、FP32 和 eager attention，不参与流式首包统计。默认贪心控制组只用一个种子。第二组使用 SDK 的采样参数和上游的多项式采样。即使传入同一个种子，PyTorch 和 NumPy 生成的随机数也不同。
+
+```sh
+export TRANSFORMERS_OFFLINE=1 HF_HUB_OFFLINE=1
+python -m tools.apple_eval.moss_reference --original "$ORIGINAL/moss" \
+    --codec "$ORIGINAL/moss-tokenizer" --voices "$DATA/voices.json" \
+    --output "$RUN/hf-greedy"
+python -m tools.apple_eval.moss_reference --original "$ORIGINAL/moss" \
+    --codec "$ORIGINAL/moss-tokenizer" --voices "$DATA/voices.json" \
+    --output "$RUN/hf-sampled" --sample --seeds 42,1387
+```
+
+对照默认贪心模式时，给 `generate` 设置 `--seeds 42 --options '{"do_sample":false,"audio_repetition_penalty":1.0,"max_length":50,"max_new_frames":300}'`。`moss_probe` 从音频码序列检查中间层和条件概率，排除第一处采样差异对后续历史的影响。
+
+#### 记录输入差异和第一处分歧
+
+保留上面的单样本控制组。批量控制组调用同一上游模型的分句、左填充、生成和解码函数，使用上游的概率过滤与重复惩罚。带有采样的批量版本将最后一步多项式抽样换成按概率降序和逐句 PCG64 均匀数选取，以对齐 SDK 的随机数。逐次记录完整提示矩阵的摘要、参考码和生成码。左填充、不同精度的运算与随机数映射仍可能产生数值差异。单次推理与批量结果分开报告。
+
+~~~sh
+python -m tools.apple_eval.moss_frontend --model "$MOSS" --voices "$DATA/voices.json" \
+    --speech "$SPEECH" --out "$CACHE/moss-filters.json"
+python -m tools.apple_eval.moss_reference --original "$ORIGINAL/moss" \
+    --codec "$ORIGINAL/moss-tokenizer" --voices "$DATA/voices.json" \
+    --output "$RUN/moss-original" --sample --batch 12 --seeds 42,1387
+python -m tools.apple_eval.moss_alignment record --model "$MOSS" \
+    --voices "$DATA/voices.json" --moss-filter torchaudio \
+    --output "$RUN/moss-native" --seeds 42,1387 --strict
+python -m tools.apple_eval.moss_alignment --reference "$RUN/moss-original" \
+    --candidate "$RUN/moss-native" --out "$CACHE/first-divergence.json"
+python -m tools.apple_eval.moss_endings observe --model "$MOSS" --voices "$DATA/voices.json" \
+    --output "$RUN/stop-observe" --strict
+~~~
+
+输入有差异的样本单列。对输入完全相同的样本，首处分歧之后两边的条件历史已经不同，后续逐码不一致率不能当作转换误差。检查上游贪心结果时，删去采样开关，保留批量开关并使用单一种子。SDK 侧同步设置前述贪心参数。
+
+结束诊断工具对每帧单独记录两种控制符的分差、初始随机数与是否结束。实验组可将 observe 换成 offset、survival、survival-mixed 或 guard，并指定另一个输出目录。前三个干预改变种子对应的生成轨迹，guard 还直接改变停止概率。诊断会额外等待 GPU 返回，不用于计时或正式合成。
+
+### Qwen3 系列的参考音与声纹
+
+`QWEN_CODE` 为 [Qwen3-TTS 的 tokenizer_12hz 源码目录](https://github.com/QwenLM/Qwen3-TTS/tree/022e286b98fbec7e1e916cb940cdf532cd9f488e/qwen_tts/core/tokenizer_12hz)，`QWEN_MODEL` 为同一提交的 `qwen_tts/core/models/modeling_qwen3_tts.py`。`SPEECH` 目录中每条录音有同名 JSON，内容至少包括 `role` 与 `sha256`。相同角色的片段按序连接。固定长度和不规则长度的结果需分别报告，后者包含为覆盖边界而重复的波形。两种 Qwen3-TTS 与 24 kHz 双层模型都使用上游同一组语音分词器参数。
+
+```sh
+python -m tools.apple_eval.qwen_codec --cache "$CACHE/reconstruction" \
+    --code "$QWEN_CODE" --weights "$ORIGINAL/qwen06/speech_tokenizer" --speech "$SPEECH" --limit 240
+python -m tools.apple_eval.reference_encoder mimi --cache "$CACHE/reconstruction" \
+    --speech "$SPEECH" --model "$OUT/qwen06" --old-qwen "$UNIVERSAL/qwen3-tts-clone-0.6b-gguf" \
+    --old-breeze "$UNIVERSAL/breeze-tts-2-gguf" --out "$CACHE/mimi.json"
+python -m tools.apple_eval.reference_encoder speaker --cache "$CACHE/reconstruction" \
+    --speech "$SPEECH" --code "$QWEN_MODEL" --original "$ORIGINAL/qwen06" --size 0.6 \
+    --model "$OUT/qwen06" --old-qwen "$UNIVERSAL/qwen3-tts-clone-0.6b-gguf" \
+    --out "$CACHE/ecapa.json"
+```
+
+不规则长度测试在 `mimi` 命令中另加 `--code "$QWEN_CODE" --original "$ORIGINAL/qwen06" --voices "$DATA/voices.json"`，换一个输出文件。声纹对照保持输入 Mel 特征相同，比较 1024 或 2048 维向量。CAM++ 则用于测量实际合成波形，两者用途不同。
+
+### 跨句与情绪对照
+
+```sh
+python -m tools.apple_eval.evidence --out "$CACHE/paired.json" \
+    "$CACHE/reports/reference-records.json" "$CACHE/reports/candidate-records.json"
+python -m tools.apple_eval.effects --cache "$CACHE" --out "$CACHE/variation.json" \
+    "$RUN/reference" "$RUN/candidate"
+python -m tools.apple_eval.prosody --cache "$CACHE" --out "$CACHE/aligned.json" \
+    "$RUN/reference" "$RUN/candidate"
+```
+
+- `evidence` 要求完整的配对网格，按说话人和文本两个维度独立进行 4,000 次整组重采样，保留每一格的种子和重复。区间反映这组样本的敏感性。角色数量有限，置信区间包含零不足以证明听感等价。
+- `effects` 在每个角色内部，将方差分为条件、文本、种子和所有交互项，同时计算只换随机种子、只换文本、只换实现时的 CAM++ 相似度。条件可能同时改变精度、后端和编码器。主效应小也可能有较大的逐句交互差异。使用单次循环、多个种子的完整交集。
+- `prosody` 每 20 毫秒提取一次对数 Mel 倒谱的第 1 到 20 阶系数，去掉总能量系数。用带宽为归一化长度 15% 的动态时间规整匹配声学内容。F0 和能量均不参与路径代价。统计清浊音不一致、浊音基频相差超过 20% 的比例、半音误差、音高走势和响度相关，同时保留对齐位移及未对齐的时长和停顿。声学走势不能单独判定词汇声调和情绪正确。
+- `generate --expression` 对有指令接口的 S2-Pro、24k Dual 和 VoxCPM2，固定两句台词，分别生成平静、兴奋、难过及耳语四种表达。指令保存在每条记录中，识别对照只使用台词。执行 `python -m tools.apple_eval.expression --out "$CACHE/directions.json" "$CACHE/reports/reference-records.json" "$CACHE/reports/candidate-records.json"`，比较各自相对平静版本的变化。
+- 在盲听配置的组内添加 `"sequences":[[15,23,16],[6,13,22,29]]`，将同一角色和种子的多条已生成录音按指定顺序合并。每个选项中固定使用同一条件，保留每条 PCM，仅在句间插入 350 毫秒的静音。这种拼接仅用于评价跨句音色。请用 `stability` 检查引擎在真实连续请求和取消上的行为。
+
+### 多码本推测解码实验
+
+参考 [Leviathan 等的推测解码方法](https://proceedings.mlr.press/v202/leviathan23a.html)、[MLX LM 生成循环](https://github.com/ml-explore/mlx-lm/blob/main/mlx_lm/generate.py) 和 [llama.cpp 的草稿验证策略](https://github.com/ggml-org/llama.cpp/blob/master/docs/speculative.md)。试验在同一声学帧内提出若干码字，使用完整目标网络核验。拒绝时按正残差分布重抽，并回滚后续 KV。验证内核保留 [MLX 0.33.0 的单行规约次序](https://github.com/ml-explore/mlx/blob/v0.33.0/mlx/backend/metal/kernels/quantized.h)，共享多行的读取。其他 MLX 版本、设备及编译器需重新实测。
+
+```sh
+python -m tools.apple_eval.draft build --model "$CANDIDATE" --original "$ORIGINAL/s2" \
+    --draft "$CACHE/s2_fast_draft.mlx.json" --moments "$S2_REPOSITORY/conversion/moments.npz"
+python -m tools.apple_eval.draft check --model "$CANDIDATE" --traces "$TRACES" \
+    --draft "$CACHE/s2_fast_draft.mlx.json" --out "$CACHE/verified-blocks.json"
+python -m tools.apple_eval.draft render --model "$CANDIDATE" \
+    --draft "$CACHE/s2_fast_draft.mlx.json" --output "$RUN/proposals" \
+    --voices "$DATA/voices.json" --seeds 42,1387 --strict
+```
+
+草稿单独离线构建，仅用于实验。`check` 分别测串行、相同随机数逐位置验证及拒绝采样。`render` 使用独立进程测完整音频，限制为默认采样参数。阶段耗时不能替代实际端到端结果。
+
+### 独立转写复核
+
+固定使用 [Whisper large-v3-turbo 的 MLX 检查点](https://huggingface.co/mlx-community/whisper-large-v3-turbo/tree/a4aaeec0636e6fef84abdcbe3544cb2bf7e9f6fb)。在单独的评测环境安装 mlx-whisper 0.4.3、mlx 0.33.0、soxr 1.2.0、soundfile 0.14.0 和 opencc-python-reimplemented 0.1.7。事先下载 config.json、weights.safetensors 到同一目录。以下第一步只依赖该评测环境，第二步使用主评测环境。
+
+~~~sh
+"$WHISPER_PYTHON" -m tools.apple_eval.cross_asr --model "$WHISPER" --cache "$CACHE/whisper" \
+    "$RUN/reference" "$RUN/candidate"
+python -m tools.apple_eval.cross_asr --cache "$CACHE/whisper" --out "$CACHE/alternative" \
+    "$CACHE/reports/reference-records.json" "$CACHE/reports/candidate-records.json"
+~~~
+
+识别只提供语种，纯英文指定英文，含汉字或只有数字的样本指定中文。每条独立贪心解码，不提供文稿提示。保留 Whisper 原文和繁转简文本。两个转写器各算一份指标，不能挑选更低的错误率作为最终结果。仪表盘按音频 SHA-256 校验第二份结果，可按两次转写的分歧程度排序。完成盲听后，再展开查看转写。带逐条结果的仪表盘、试听包、缓存和参考音只用于本地复核。

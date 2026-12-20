@@ -9,12 +9,70 @@ from pathlib import Path
 import random
 import secrets
 import shutil
+import tempfile
+import wave
 
 from .generate import digest
 
 
 def read(file):
     return json.loads(file.read_bytes())
+
+
+def concatenate(sources, media):
+    """Join unmodified mono PCM with a 350 ms gap. No loudness or timing edits."""
+    with tempfile.TemporaryDirectory(dir=media) as work:
+        file = Path(work) / "dialogue.wav"
+        rate = None
+        with wave.open(str(file), "wb") as writer:
+            for name in sources:
+                with wave.open(str(media.parent / name), "rb") as src:
+                    if (src.getnchannels(), src.getsampwidth(), src.getcomptype()) != (1, 2, "NONE"):
+                        raise ValueError("Expected uncompressed mono PCM16")
+                    if rate is None:
+                        rate = src.getframerate()
+                        writer.setparams((1, 2, rate, 0, "NONE", ""))
+                    elif rate != src.getframerate():
+                        raise ValueError("Do not combine different speech sample rates")
+                    else:
+                        writer.writeframesraw(bytes(2 * round(rate * 0.35)))
+                    audio = src.readframes(src.getnframes())
+                    if not audio or len(audio) != 2 * src.getnframes():
+                        raise ValueError("Truncated recording")
+                    writer.writeframesraw(audio)
+        target = media / (digest(file) + ".wav")
+        if not target.exists() or digest(target) != target.stem:
+            file.replace(target)
+        return target.relative_to(media.parent).as_posix()
+
+
+def dialogues(sequences, matches, group, media, rng):
+    rows = []
+    for key, items in sorted(matches.items()):
+        role, seed, cycle = key
+        for n, indices in enumerate(sequences):
+            if len(indices) < 2 or not all(type(i) is int and i in items for i in indices):
+                raise ValueError("Missing or invalid dialogue component")
+            parts = [items[i] for i in indices]
+            swap = rng.randrange(2)
+            audio = [concatenate([v["files"][i ^ v["swap"]] for v in parts], media) for i in (swap, 1 - swap)]
+            rows.append(
+                dict(
+                    id=f"{group}-{role}-{n:03d}-{seed}-{cycle:03d}",
+                    group=group,
+                    role=role,
+                    seed=seed,
+                    category="跨句音色",
+                    turns=len(parts),
+                    text="  /  ".join(v["text"] for v in parts),
+                    ref=parts[0]["ref"],
+                    files=audio,
+                    swap=swap,
+                    x=rng.randrange(2),
+                    flag=any(v["flag"] for v in parts),
+                )
+            )
+    return rows
 
 
 def build(root, voices, spec, out, seed, reports=None):
@@ -65,6 +123,10 @@ def build(root, voices, spec, out, seed, reports=None):
                         ):
                             flags.add(r["case"])
         matched = []
+        sequences = group.get("sequences")
+        members = {}
+        if sequences is not None and not sequences:
+            raise ValueError("Specify dialogue components")
         for file in sorted(left.glob("*-*-*-*.json")):
             other = right / file.name
             if not other.exists():
@@ -74,6 +136,10 @@ def build(root, voices, spec, out, seed, reports=None):
                 continue
             if any(x[v] != y[v] for v in ("role", "ix", "seed", "cycle", "text")):
                 raise ValueError(f"Case mismatch: {file.name}")
+            if sequences and all(x["ix"] not in seq for seq in sequences):
+                continue
+            if x.get("direction") != y.get("direction") or x.get("category") != y.get("category"):
+                raise ValueError("Different speaking instruction")
             speaker = refs[x["role"]]
             if [speaker["sha256"], speaker["prompt"]] != a["references"][x["role"]]:
                 raise ValueError("Incorrect voice")
@@ -97,6 +163,13 @@ def build(root, voices, spec, out, seed, reports=None):
                     flag=file.stem in flags,
                 )
             )
+            if sequences:
+                slot = members.setdefault((x["role"], x["seed"], x["cycle"]), {})
+                if x["ix"] in slot:
+                    raise ValueError("Duplicate dialogue component")
+                slot[x["ix"]] = matched[-1]
+        if sequences:
+            matched = dialogues(sequences, members, key, media, rng)
         if not matched:
             raise ValueError(f"No matching samples for {key}")
         rng.shuffle(matched)
@@ -106,7 +179,12 @@ def build(root, voices, spec, out, seed, reports=None):
     blob = json.dumps(data, ensure_ascii=False, separators=(",", ":"), allow_nan=False).replace("<", "\\u003c")
     version = hashlib.sha256(blob.encode()).hexdigest()[:16]
     html = Path(__file__).with_name("blind.html").read_text(encoding="utf-8")
-    page = html.replace("__FINGERPRINT__", version).replace("__DATA__", blob)
+    bookmarks = {hashlib.sha256(r["id"].encode()).hexdigest()[:24]: i for i, r in enumerate(pairs)}
+    page = (
+        html.replace("__FINGERPRINT__", version)
+        .replace("__BOOKMARKS__", json.dumps(bookmarks))
+        .replace("__DATA__", blob)
+    )
     tmp = out / "index.tmp"
     tmp.write_text(page, encoding="utf-8", newline="\n")
     tmp.replace(out / "index.html")

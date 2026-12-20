@@ -132,7 +132,7 @@ def measure(engine, voice, text, seed, options, wav):
     )
 
 
-def run(args):
+def run(args, *, experiment=None):
     if platform.system() != "Darwin" or platform.machine() != "arm64":
         raise RuntimeError("Run on Apple Silicon")
     import streamvox
@@ -144,6 +144,10 @@ def run(args):
     corpus = [
         line.split("\t", 1) for line in args.corpus.read_text(encoding="utf-8").splitlines() if line.strip()
     ]
+    if args.expression:
+        from .expression import conditions
+
+        corpus = conditions()
     fingerprints = {}
     for entry in voices:
         if not entry["id"].replace("-", "").replace("_", "").isalnum():
@@ -165,6 +169,20 @@ def run(args):
         requested_precision=args.precision,
         options=options,
     )
+    if args.expression:
+        from .expression import apply
+
+        model_name = json.loads((model / "manifest.json").read_bytes())["model"]
+        deliveries = [apply(model_name, k, text, options) for k, text in corpus]
+        config["corpus"] = hashlib.sha256(
+            json.dumps([corpus, deliveries], ensure_ascii=False, sort_keys=True).encode("utf-8")
+        ).hexdigest()
+    if args.moss_filter:
+        if json.loads((model / "manifest.json").read_bytes())["model"] != "moss-tts-nano-onnx":
+            raise ValueError("The resampler control is for MOSS only")
+        config["reference_filter"] = args.moss_filter
+    if experiment is not None:
+        config["experiment"] = experiment
     if (root / "settings.json").exists():
         if json.loads((root / "settings.json").read_text(encoding="utf-8")) != config:
             raise ValueError("refusing to mix different conditions")
@@ -224,9 +242,20 @@ def run(args):
                 if prior != voice:
                     t = CLOCK()
                     if voice not in engine.list_voices():
-                        engine.create_voice(
-                            voice, audio_path=v["reference"], prompt_text=v["prompt"], persist=True
-                        )
+                        if args.moss_filter:
+                            from .moss_frontend import audio
+
+                            engine.create_voice(
+                                voice,
+                                audio_data=audio(v["reference"], args.moss_filter),
+                                sample_rate=48000,
+                                prompt_text=v["prompt"],
+                                persist=True,
+                            )
+                        else:
+                            engine.create_voice(
+                                voice, audio_path=v["reference"], prompt_text=v["prompt"], persist=True
+                            )
                     engine.preload_voice(voice)
                     launch["prompt_s"].setdefault(voice, []).append(round(CLOCK() - t, 5))
                     prior = voice
@@ -244,7 +273,12 @@ def run(args):
                     unix=time.time(),
                 )
                 try:
-                    result = measure(engine, voice, text, seed, options, wav)
+                    if args.expression:
+                        spoken, controls = deliveries[i]
+                        base["direction"] = dict(spoken=spoken, options=controls)
+                    else:
+                        spoken, controls = text, options
+                    result = measure(engine, voice, spoken, seed, controls, wav)
                     print(
                         "RUN",
                         ordinal + 1,
@@ -282,11 +316,15 @@ def run(args):
                     return
 
 
-def main():
+def main(*, experiment=None):
     p = argparse.ArgumentParser(description=__doc__)
     for key in ("model", "output", "voices"):
         p.add_argument("--" + key, type=Path, required=True)
     p.add_argument("--corpus", type=Path, default=Path(__file__).with_name("corpus.tsv"))
+    p.add_argument(
+        "--expression", action="store_true", help="Use matched direction prompts instead of the main corpus"
+    )
+    p.add_argument("--moss-filter", choices=["torchaudio", "numpy"])
     p.add_argument("--seeds", default="42,1387,2026")
     p.add_argument("--sentences")
     p.add_argument("--speakers", default="0,1,2,3,4,5")
@@ -298,7 +336,7 @@ def main():
     p.add_argument("--options", default="{}")
     p.add_argument("--retry", action="store_true", help="regenerate even if present")
     p.add_argument("--strict", action="store_true", help="abort on first synthesis error")
-    run(p.parse_args())
+    run(p.parse_args(), experiment=experiment)
 
 
 if __name__ == "__main__":
