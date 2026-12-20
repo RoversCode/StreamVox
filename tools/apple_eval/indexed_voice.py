@@ -30,6 +30,42 @@ def words(projection):
     return decode(lo, hi, table, block=size)
 
 
+def verify_projection(stored, raw):
+    restored = words(stored)
+    if raw.dtype == np.float32:
+        restored = restored.astype(np.uint32) << 16
+        raw = raw.view(np.uint32)
+    if restored.dtype != raw.dtype or not np.array_equal(restored, raw):
+        raise ValueError("Indexed projection does not match the original bit patterns")
+    return raw.size
+
+
+def text_matrices(args, src):
+    from streamvox.backends.apple.checkpoint import load_component
+
+    state = load_component(
+        args.model / "ckpt/breeze_text.mlx.json",
+        "breeze_text",
+        {"special", "layers", "final_norm", "projection"},
+    )
+    layers = state["layers"]
+    if len(layers) != 26:
+        raise ValueError("Unexpected text encoder")
+    total = stored = 0
+    for i, layer in enumerate(layers):
+        for col, parts in [
+            (1, ("self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj")),
+            (4, ("self_attn.o_proj",)),
+            (7, ("mlp.gate_proj", "mlp.up_proj")),
+            (8, ("mlp.down_proj",)),
+        ]:
+            target = np.concatenate([src.raw(f"text_encoder.layers.{i}.{key}.weight") for key in parts])
+            data = tuple(np.asarray(v) for v in layer[col])
+            total += verify_projection(data, target)
+            stored += sum(x.nbytes for x in data)
+    return dict(exact_weights=total, original_bytes=2 * total, indexed_bytes=stored)
+
+
 def verify_stage(args, src, name):
     import mlx.core as mx
     from streamvox.backends.apple.voice_transformer import VoiceTransformer, _linear
@@ -39,10 +75,10 @@ def verify_stage(args, src, name):
     model = VoiceTransformer(args.model / "ckpt" / (name + ".mlx.json"))
     base, spec = _prototype(name, src)
     recorded, _, pos, subset = _read_inputs(args, name, src, base)
-    reference = recorded.astype(mx.bfloat16)
+    reference = recorded.astype(model.dtype)
     test = reference
-    if model.dtype != mx.bfloat16:
-        raise ValueError("Requires BF16 execution")
+    if model.dtype not in (mx.bfloat16, mx.float32):
+        raise ValueError("Expected BF16 or FP32 execution")
 
     def equal(a, b):
         if a is None or b is None:
@@ -52,14 +88,14 @@ def verify_stage(args, src, name):
         if a.shape != b.shape or a.dtype != b.dtype or not mx.array_equal(a, b).item():
             raise ValueError("Changed head, norm or embedding")
 
-    for key, tensor in heads(src, name, mx.bfloat16).items():
+    for key, tensor in heads(src, name, model.dtype).items():
         equal(tensor, getattr(model, key))
     blocks = Counter()
     total = storage = 0
     short = {str(m): dict(tested=0, different=0, max_abs=0.0) for m in (1, 2, 4)}
     stats = Observations()
     for i, stored in enumerate(model.layers):
-        raw = layer(src, name, i, mx.bfloat16, [0] * 4)
+        raw = layer(src, name, i, model.dtype, [0] * 4)
         for k in (0, 2, 3, 5):
             equal(raw[k], stored[k])
         vector = _rows(reference, pos[:4])
@@ -72,10 +108,8 @@ def verify_stage(args, src, name):
                 blocks["dense"] += 1
                 continue
             maps = tuple(np.asarray(v) for v in stored[k])
-            reconstructed = words(maps)
-            if not np.array_equal(reconstructed, np.asarray(tensor.view(mx.uint16))):
-                raise ValueError(f"Projection differs in {name} layer {i} matrix {k}")
-            total += tensor.size
+            reference_bits = tensor.view(mx.uint16) if model.dtype == mx.bfloat16 else tensor
+            total += verify_projection(maps, np.asarray(reference_bits))
             storage += sum(a.nbytes for a in maps)
             blocks[str(tensor.size // len(maps[2]))] += len(maps[2])
             # Exercise down and attention output widths as well as the model width.
@@ -88,7 +122,7 @@ def verify_stage(args, src, name):
                 target["tested"] += expected.size
                 target["different"] += int((expected != result).sum().item())
                 target["max_abs"] = max(target["max_abs"], float(change.max().item()))
-            del maps, reconstructed
+            del maps, reference_bits
         reference, _, _ = base._block(reference, raw, 0)
         test, _, _ = model._block(test, stored, 0)
         mx.eval(test, reference)
@@ -142,7 +176,7 @@ def main():
     metadata = json.loads(path.read_bytes())
     model = metadata["model"]
     validate_local_bundle(args.model, model, verify_model_sha256=True)
-    if metadata["apple"]["mode"] not in ("bf16-indexed", "bf16-indexed-depth"):
+    if metadata["apple"]["mode"] not in ("bf16-indexed", "bf16-indexed-depth", "bf16-indexed-fp32"):
         raise ValueError("Expected reversible BF16")
     upstream = source_for(model)["upstream"]
     if upstream != metadata["apple"]["sources"]["upstream"]:
@@ -153,6 +187,13 @@ def main():
         "breeze-tts-2-gguf": ("breeze_backbone", "breeze_depth"),
     }[model]
     report = dict(model=model, manifest=digest(path), revision=upstream["revision"], stages={})
+    if metadata["apple"]["mode"] == "bf16-indexed-fp32":
+        import os
+
+        if os.getenv("MLX_ENABLE_TF32") != "0":
+            raise ValueError("Run with MLX_ENABLE_TF32=0 for full precision control")
+        if model == "breeze-tts-2-gguf":
+            report["text"] = text_matrices(args, src)
     for stage in stages:
         report["stages"][stage] = verify_stage(args, src, stage)
         mx.clear_cache()
