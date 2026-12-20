@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 from pathlib import Path
+from weakref import finalize
 
 import mlx.core as mx
 import numpy as np
 from mlx import nn
 
 from .checkpoint import is_checkpoint, load_component
+from .inference_thread import MetalCache
 from .weights import read_weights
 
 _FRONTEND = "1af3fe7e8d69975fa2beaf5cdc7b14d591720c49e7e0424abe6491a0be0aa95d"
@@ -19,6 +21,22 @@ def valid_frames(frames: int) -> int:
     """一秒内三次步长为二的卷积向上取整，每个完整秒块固定十三帧。"""
     blocks, remainder = divmod(frames, 100)
     return 13 * blocks + (remainder + 7) // 8
+
+
+def mel_chunks(mel: np.ndarray) -> np.ndarray:
+    """Follow upstream pad_sequence. A single short block needs no padding.
+
+    For multiple blocks, pad only the last to the common length of 100.
+    Right-padding a lone short input changes intermediate convolution values
+    even if the final hidden states are trimmed to their valid frame count.
+    """
+    if mel.ndim != 2 or mel.shape[0] != 128 or mel.shape[1] < 1:
+        raise ValueError("ASR 输入必须为非空 128 通道梅尔谱")
+    frames = mel.shape[1]
+    if frames <= 100:
+        return mel[None]
+    padded = np.pad(mel, ((0, 0), (0, -frames % 100))) if frames % 100 else mel
+    return padded.reshape(128, -1, 100).transpose(1, 0, 2)
 
 
 class AppleQwenEncoder:
@@ -42,6 +60,10 @@ class AppleQwenEncoder:
         self.clear_prefix()
         self._front = mx.compile(self._frontend)
         self._back = mx.compile(self._backend)
+        # 分块宽度不同会产生不同大小的临时缓冲区。与 TTS 共用已有的
+        # 分配器预算，避免在只有识别器的进程里长期保留大块空闲内存。
+        self._release_cache = finalize(self, MetalCache().close)
+        self._release_cache.atexit = False
 
     def _from_onnx(self, frontend, backend):
         front, projections = read_weights(Path(frontend), _FRONTEND)
@@ -65,14 +87,16 @@ class AppleQwenEncoder:
         self.conv.clear()
         self.matrices.clear()
         self.weights.clear()
+        self._release_cache()
 
     def _frontend(self, mel):
         # 一次执行一批独立 1 秒块，卷积不会跨越原模型的块边界。
         x = mel[..., None]
         for kernel, bias in self.conv:
             x = nn.gelu(mx.conv2d(x, kernel, stride=2, padding=1) + bias)
-        x = x.transpose(0, 2, 3, 1).reshape(x.shape[0], 13, -1)
-        return x @ self.projection + self.position
+        steps = x.shape[2]
+        x = x.transpose(0, 2, 3, 1).reshape(x.shape[0], steps, -1)
+        return x @ self.projection + self.position[:, :steps]
 
     def _norm(self, x, name):
         return mx.fast.layer_norm(
@@ -122,11 +146,8 @@ class AppleQwenEncoder:
         return len(self._prefix[0]) if self._prefix is not None else 0
 
     def encode(self, mel: np.ndarray) -> np.ndarray:
-        if mel.ndim != 2 or mel.shape[0] != 128 or mel.shape[1] < 1:
-            raise ValueError("ASR 输入必须为非空 128 通道梅尔谱")
+        chunks = mel_chunks(mel)
         frames = mel.shape[1]
-        padded = np.pad(mel, ((0, 0), (0, -frames % 100))) if frames % 100 else mel
-        chunks = padded.reshape(128, -1, 100).transpose(1, 0, 2)
         # A later peak can change normalization of *all* earlier mel frames.
         # Compare actual values and dtype, not recording IDs or lengths.
         complete = frames // 100
