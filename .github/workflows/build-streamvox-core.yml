@@ -17,13 +17,40 @@ on:
         description: Build and verify the Windows Python distribution only
         type: boolean
         default: false
+      windows_run:
+        description: Previous successful Windows SDK run ID to attach to an existing draft
+        type: string
+        default: ""
+      release_tag:
+        description: Draft tag for windows_run, for example v3.0.0
+        type: string
+        default: ""
 
 permissions:
   contents: write
 
 jobs:
+  attach_windows:
+    if: github.event_name == 'workflow_dispatch' && (inputs.windows_run != '' || inputs.release_tag != '')
+    name: Verify and attach Windows binaries to a draft
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Match the build, release commit and file hashes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WINDOWS_RUN: ${{ inputs.windows_run }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: python3 tools/attach_windows_release.py
+
   windows_sdk:
-    if: github.event_name == 'workflow_dispatch' && inputs.windows_sdk
+    if: github.event_name == 'workflow_dispatch' && inputs.windows_sdk && inputs.windows_run == '' && inputs.release_tag == ''
     name: Package CPython 3.12 SDK for Windows x64
     permissions:
       contents: read
@@ -67,7 +94,7 @@ jobs:
           retention-days: 7
 
   build:
-    if: github.event_name != 'workflow_dispatch' || !inputs.windows_sdk
+    if: github.event_name != 'workflow_dispatch' || (!inputs.windows_sdk && inputs.windows_run == '' && inputs.release_tag == '')
     name: Build & Verify (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
     strategy:
