@@ -104,6 +104,8 @@ class MossTTSNanoRuntime:
         config: 可选注入的 ``MossTTSNanoConfig``。
     """
 
+    _second_chunk_frames: int | None = None
+
     def __init__(
         self,
         *,
@@ -203,11 +205,11 @@ class MossTTSNanoRuntime:
                 use_tf32=use_tf32,
             )
             make_encoder = partial(OrtGraphRunner, codec_dir / self.bundle.codec_meta["files"]["encode"], encode_cfg)
-            transient = self.gguf_assets is not None and self.precision is PrecisionPolicy.APPLE_MIXED
+            apple_gguf = self.gguf_assets is not None and self.precision is PrecisionPolicy.APPLE_MIXED
             encoder = MossAudioEncoder(
                 bundle=self.bundle,
-                codec_encode_runner=None if transient else make_encoder(),
-                codec_encode_factory=make_encoder if transient else None,
+                codec_encode_runner=None if apple_gguf else make_encoder(),
+                codec_encode_factory=make_encoder if apple_gguf else None,
             )
             self.prompt_builder = MossPromptBuilder(bundle=self.bundle, encoder=encoder)
 
@@ -238,6 +240,10 @@ class MossTTSNanoRuntime:
                 )
 
             warmup_sizes = (self.config.first_chunk_frames, self.config.steady_chunk_frames)
+            # 默认首包只覆盖 80 ms，第二包先交付两帧再恢复四帧，避免等待整块耗尽首包。
+            self._second_chunk_frames = 2 if apple_gguf and warmup_sizes == (1, 4) else None
+            if self._second_chunk_frames is not None:
+                warmup_sizes += (self._second_chunk_frames,)
             self.vocoder = MossStreamingVocoder(
                 bundle=self.bundle,
                 backend=codec_decode_backend,
@@ -467,6 +473,10 @@ class MossTTSNanoRuntime:
             chunk_policy = ChunkPolicy(
                 steady_frames=int(steady_chunk_frames or self.config.steady_chunk_frames),
                 first_chunk_frames=int(first_chunk_frames or self.config.first_chunk_frames),
+                second_chunk_frames=(
+                    self._second_chunk_frames
+                    if first_chunk_frames is None and steady_chunk_frames is None else None
+                ),
             )
 
             for seg_idx, segment in enumerate(preprocess_res.segments):

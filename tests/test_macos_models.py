@@ -37,6 +37,10 @@ def test_apple_stream_cancel_replay_and_close(tmp_path, monkeypatch, name, stage
     with TTSEngine(model=path) as engine:
         assert stage in engine.actual_backends.get("mlx", ())
         assert engine.runtime_info.metadata["precision"] == "apple_mixed"
+        if name.startswith("qwen3-"):
+            context = engine.runtime.talker.stage.context.config
+            assert context.n_ubatch == 128
+            assert context.n_ctx == engine.runtime.config.n_ctx
         engine.create_voice(
             "test", audio_path=os.environ["STREAMVOX_TEST_AUDIO"],
             prompt_text=os.environ["STREAMVOX_TEST_TRANSCRIPT"], persist=True,
@@ -115,7 +119,17 @@ def test_moss_gguf_defaults_to_metal(tmp_path, monkeypatch):
         assert "codec_encode" not in engine.actual_backends["onnx_sessions"]
         assert "codec_decode_step" in engine.actual_backends["onnx_sessions"]
         with closing(engine.stream("请帮我打开日历。", voice=voice, seed=42)) as stream:
-            pcm = np.concatenate(list(stream))
+            chunks = list(stream)
+        assert [x.size for x in chunks[:3]] == [3840, 7680, 15360]
+        pcm = np.concatenate(chunks)
+        with closing(engine.stream(
+            "请帮我打开日历。", voice=voice, seed=42, first_chunk_frames=1, steady_chunk_frames=4,
+        )) as stream:
+            explicit = list(stream)
+        assert [x.size for x in explicit[:3]] == [3840, 15360, 15360]
+        baseline = np.concatenate(explicit)
+        assert baseline.shape == pcm.shape
+        assert np.corrcoef(baseline, pcm)[0, 1] > 0.99999
         assert pcm.ndim == 1 and np.isfinite(pcm).all()
         assert np.max(np.abs(pcm)) > 1e-3
 

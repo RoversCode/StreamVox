@@ -180,6 +180,8 @@ class Qwen3Runtime:
         config_path: 可选 YAML 配置文件覆盖路径。
     """
 
+    _reference_paths: tuple[Path, Path] | None = None
+
     def __init__(
         self,
         *,
@@ -216,7 +218,6 @@ class Qwen3Runtime:
         self.tokenizer: Tokenizer | None = None
         self.assets: Qwen3Assets | None = None
         self.prompt_builder: Qwen3PromptBuilder | None = None
-        self._reference_paths: tuple[Path, Path] | None = None
         self.codec_encoder: Qwen3CodecEncoder | None = None
         self.speaker_encoder: Qwen3SpeakerEncoder | None = None
         self.talker_model: LlamaModel | None = None
@@ -345,7 +346,8 @@ class Qwen3Runtime:
         talker_ctx_cfg = LlamaContextConfig(
             n_ctx=self.config.n_ctx,
             n_batch=min(self.config.n_ctx, 512),
-            n_ubatch=min(self.config.n_ctx, 512),
+            # 统一内存中缩小 Metal 工作区，保持逻辑批大小和可用上下文不变。
+            n_ubatch=min(self.config.n_ctx, 128 if apple else 512),
             n_seq_max=1,
             embeddings=True,
             flash_attn=flash_attn,
