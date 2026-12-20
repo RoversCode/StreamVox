@@ -246,7 +246,7 @@ def compare(args):
             cases.append({k: sample[k] for k in sample.files})
     records = Observations()
     mx.set_cache_limit(128 << 20)
-    if manifest["apple"]["mode"] == "fp16-indexed-stream":
+    if manifest["apple"]["mode"] in {"fp16-indexed-stream", "bf16-indexed-stream", "bf16-indexed-stream32"}:
         binary = args.model / "ckpt" / "qwen_predictor.mlx.json"
     else:
         (binary,) = (args.model / "ckpt").glob("clone_*/qwen3_tts_predictor.f16.gguf")

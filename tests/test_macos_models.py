@@ -38,9 +38,16 @@ def test_apple_stream_cancel_replay_and_close(tmp_path, monkeypatch, name, stage
         assert stage in engine.actual_backends.get("mlx", ())
         assert engine.runtime_info.metadata["precision"] == "apple_mixed"
         if name.startswith("qwen3-"):
-            context = engine.runtime.talker.stage.context.config
-            assert context.n_ubatch == 128
-            assert context.n_ctx == engine.runtime.config.n_ctx
+            talker = engine.runtime.talker
+            if "talker" in engine.actual_backends["mlx"]:
+                assert "predictor" in engine.actual_backends["mlx"]
+                assert "llama" not in engine.actual_backends
+                assert "onnx" not in engine.actual_backends
+                assert talker.n_ctx == talker.stage.n_ctx == engine.runtime.config.n_ctx
+            else:
+                context = talker.stage.context.config
+                assert context.n_ubatch == 128
+                assert context.n_ctx == engine.runtime.config.n_ctx
         engine.create_voice(
             "test", audio_path=os.environ["STREAMVOX_TEST_AUDIO"],
             prompt_text=os.environ["STREAMVOX_TEST_TRANSCRIPT"], persist=True,

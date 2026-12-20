@@ -1,4 +1,4 @@
-"""GGUF LoRA support for the native five-layer Qwen3 predictor.
+"""GGUF LoRA support for the native Qwen3 Talker and code predictor.
 
 The predictor receives externally assembled embeddings. Only its projections
 and the selected output rows are evaluated. LoRA is applied in FP32 without
@@ -20,17 +20,29 @@ from ...assets.voice_bundle import compute_adapter_fingerprint
 from ..llama.lora import AdapterKey
 from .precise import product
 
-_SIZES = {
-    "attn_q": (2048, 1024),
-    "attn_k": (1024, 1024),
-    "attn_v": (1024, 1024),
-    "attn_output": (1024, 2048),
-    "ffn_gate": (3072, 1024),
-    "ffn_up": (3072, 1024),
-    "ffn_down": (1024, 3072),
-}
-_SHAPES = {f"blk.{i}.{k}": value for i in range(5) for k, value in _SIZES.items()}
-_SHAPES["output"] = (15 * 2048, 1024)
+
+def projections(width):
+    """Ordered output rows for QKV, attention output, gate/up and down."""
+    return (
+        (1, width, (("attn_q", 2048), ("attn_k", 1024), ("attn_v", 1024))),
+        (4, 2048, (("attn_output", width),)),
+        (6, width, (("ffn_gate", 3 * width), ("ffn_up", 3 * width))),
+        (7, 3 * width, (("ffn_down", width),)),
+    )
+
+
+def shapes(stage, width):
+    if stage not in {"predictor", "talker"} or width not in {1024, 2048}:
+        raise ValueError("Unsupported Qwen stage")
+    depth = 5 if stage == "predictor" else 28
+    result = {
+        f"blk.{i}.{name}": (n, k)
+        for i in range(depth)
+        for _, k, parts in projections(width)
+        for name, n in parts
+    }
+    result["output"] = (15 * 2048 if stage == "predictor" else 3072, width)
+    return result
 
 
 def _floats(t):
@@ -45,7 +57,7 @@ def _floats(t):
     return np.ascontiguousarray(y, dtype=np.float32)
 
 
-def _load(path):
+def _load(path, stage, expected):
     reader = gguf.GGUFReader(path)
 
     def metadata(key, default=None):
@@ -54,11 +66,11 @@ def _load(path):
 
     if (
         metadata("general.type") != "adapter"
-        or metadata("general.architecture") != "qwen3"
+        or metadata("general.architecture") != ("qwen3" if stage == "predictor" else "qwen3vl")
         or metadata("adapter.type") != "lora"
         or "adapter.alora.invocation_tokens" in reader.fields
     ):
-        raise ValueError("Expected a Qwen3 GGUF LoRA predictor adapter")
+        raise ValueError("Expected a matching Qwen3 GGUF LoRA adapter")
     alpha = float(metadata("adapter.lora.alpha", 0.0))
     if not math.isfinite(alpha):
         raise ValueError("Invalid LoRA alpha")
@@ -66,8 +78,8 @@ def _load(path):
     for t in reader.tensors:
         name, _, kind = t.name.partition(".weight.lora_")
         pair = tensors.setdefault(name, {})
-        if name not in _SHAPES or kind not in ("a", "b") or kind in pair:
-            raise ValueError(f"Unsupported predictor adapter target {t.name}")
+        if name not in expected or kind not in ("a", "b") or kind in pair:
+            raise ValueError(f"Unsupported Qwen adapter target {t.name}")
         pair[kind] = _floats(t)
     result = {}
     for key, pair in tensors.items():
@@ -75,7 +87,7 @@ def _load(path):
             raise ValueError(f"Incomplete LoRA pair {key}")
         a, b = pair["a"], pair["b"]
         rank = a.shape[0]
-        if rank <= 0 or b.shape[1] != rank or (b.shape[0], a.shape[1]) != _SHAPES[key]:
+        if rank <= 0 or b.shape[1] != rank or (b.shape[0], a.shape[1]) != expected[key]:
             raise ValueError(f"Wrong LoRA dimensions {key}")
         result[key] = mx.array(a.T.copy()), mx.array(b.T.copy()), alpha / rank if alpha else 1.0
     if not result:
@@ -83,10 +95,12 @@ def _load(path):
     return result
 
 
-class PredictorAdapters:
+class QwenAdapters:
     """Only manipulated inside Qwen's serialized request/adapter lifecycle."""
 
-    def __init__(self, max_bytes):
+    def __init__(self, max_bytes, *, stage="predictor", width=1024):
+        self.stage = stage
+        self.shapes = shapes(stage, width)
         self.limit = max_bytes
         self.total_bytes = 0
         self.items = OrderedDict()
@@ -97,12 +111,12 @@ class PredictorAdapters:
         return len(self.items)
 
     def get_or_load(self, key: AdapterKey, path: Path):
-        if key.stage_id != "predictor" or cached_sha256(path) != key.sha256:
-            raise ValueError("Predictor adapter ID or file digest mismatch")
+        if key.stage_id != self.stage or cached_sha256(path) != key.sha256:
+            raise ValueError("Qwen adapter ID or file digest mismatch")
         if key in self.items:
             self.items.move_to_end(key)
             return self.items[key][0]
-        loaded = _load(path)
+        loaded = _load(path, self.stage, self.shapes)
         size = sum(a.nbytes + b.nbytes for a, b, _ in loaded.values())
         if cached_sha256(path) != key.sha256:
             raise ValueError("Adapter changed while opening it")
@@ -114,7 +128,7 @@ class PredictorAdapters:
 
     def mount(self, mounts):
         selected = tuple(
-            m for m in mounts if m.stage_id == "predictor" and m.format == "gguf_lora" and round(m.scale, 4)
+            m for m in mounts if m.stage_id == self.stage and m.format == "gguf_lora" and round(m.scale, 4)
         )
         if not all(math.isfinite(m.scale) for m in selected):
             raise ValueError("Invalid LoRA scale")

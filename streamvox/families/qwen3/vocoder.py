@@ -136,7 +136,7 @@ class Qwen3Vocoder:
     def __init__(
         self,
         model_path: Path,
-        session_config: OrtSessionConfig,
+        session_config: OrtSessionConfig | None,
         *,
         cuda_stream: CudaStream | None = None,
         sample_rate: int = 24000,
@@ -148,6 +148,8 @@ class Qwen3Vocoder:
         self.sample_rate = int(sample_rate)
         self.chunk_size = max(1, int(chunk_size))
         self._cuda_stream = cuda_stream
+        if not use_mlx and session_config is None:
+            raise ValueError("ONNX decoder requires a session configuration")
         self._runner: OrtGraphRunner | _AppleDecoder | None = (
             _AppleDecoder(model_path, causal=causal) if use_mlx
             else OrtGraphRunner(model_path, session_config, stream=cuda_stream)

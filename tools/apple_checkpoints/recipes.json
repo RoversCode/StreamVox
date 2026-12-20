@@ -20,15 +20,15 @@
     "mode": "bf16"
   },
   "qwen3-tts-clone-0.6b-gguf": {
-    "expected_manifest_sha256": "5ec3926da15864339b22b09a2e742b903b5709e888ba339994b9d6148c20c215",
+    "expected_manifest_sha256": "25bc6d91e1aab40ca2d82fca0ab0a877ff98b6aa5c308612843e2fade395d103",
     "mimi": true,
-    "mode": "fp16-indexed-stream",
+    "mode": "bf16-indexed-stream",
     "speaker": true
   },
   "qwen3-tts-clone-1.7b-gguf": {
-    "expected_manifest_sha256": "de123aecd2d437bd1206013738e670ea45e7c1997f38e5d96f1ac09839f77b74",
+    "expected_manifest_sha256": "c1ad77aeabf921a69097aa230374eb56e10e1f501b0dd9688902e7744acf47de",
     "mimi": true,
-    "mode": "fp16-indexed-stream",
+    "mode": "bf16-indexed-stream",
     "speaker": true
   },
   "s2-pro-4b-gguf": {

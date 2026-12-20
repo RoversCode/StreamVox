@@ -100,10 +100,10 @@ def test_native_adapter_rank_scale_and_replacement_without_stale_values(tmp_path
     if not mx.metal.is_available():
         pytest.skip("requires Metal")
     from dataclasses import replace
-    from streamvox.backends.apple.qwen_lora import PredictorAdapters
+    from streamvox.backends.apple.qwen_lora import QwenAdapters
     from streamvox.backends.llama.lora import AdapterKey
 
-    mounts = PredictorAdapters(1)
+    mounts = QwenAdapters(1)
     first = _adapter(tmp_path / "first.gguf")
     index = AdapterKey("predictor", first.adapter_id, first.sha256)
     mounts.mount([first])
@@ -133,11 +133,55 @@ def test_native_predictor_lora_rejects_incomplete_and_wrong_weight_shapes(tmp_pa
     mx = pytest.importorskip("mlx.core")
     if not mx.metal.is_available():
         pytest.skip("requires Metal")
-    from streamvox.backends.apple.qwen_lora import PredictorAdapters
+    from streamvox.backends.apple.qwen_lora import QwenAdapters
 
-    mounts = PredictorAdapters(2048)
+    mounts = QwenAdapters(2048)
     with pytest.raises(ValueError):
         mounts.mount([_adapter(tmp_path / "incomplete.gguf", complete=False)])
     with pytest.raises(ValueError):
         mounts.mount([_adapter(tmp_path / "bad.gguf", field="blk.4.ffn_gate.weight")])
     assert mounts.fingerprint == "base"
+
+
+def _bfloat_block():
+    rng = np.random.default_rng(232)
+    table = rng.uniform(-0.05, 0.05, 3900).astype("<f4").view("<u4")
+    bits = rng.choice((table >> 16).astype("u2"), (1024, 1024))
+    # Values that lose information when narrowed to FP16.
+    bits[:, :3] = np.array([0x31C0, 0x381F, 0x8000], "u2")
+    return bits
+
+
+def test_dictionary_roundtrips_original_bfloat_without_half_cast():
+    from tools.apple_checkpoints.qwen_indexed import encode, decode
+
+    raw = _bfloat_block()
+    packed = encode(raw)
+    assert packed[2].dtype == np.uint16
+    np.testing.assert_array_equal(raw, decode(*packed))
+    raw[0, 0] = 0x7F81
+    with pytest.raises(ValueError):
+        encode(raw)
+
+
+def test_metal_bfloat_gemv_and_tiled_prefill_do_not_change_weights():
+    mx = pytest.importorskip("mlx.core")
+    if not mx.metal.is_available():
+        pytest.skip("requires Metal")
+    from tools.apple_checkpoints.qwen_indexed import encode
+    from streamvox.backends.apple.qwen_indexed import project
+    from streamvox.backends.apple.precise import project_half
+
+    bits = _bfloat_block()
+    dense = (bits.astype("u4") << 16).view("f")
+    weights = tuple(mx.array(t) for t in encode(bits))
+    rng = np.random.default_rng(292)
+    for n in (1, 2, 3, 8, 9, 15, 17, 31, 35, 65, 129):
+        source = rng.normal(size=(1, n, 1024)).astype("f")
+        x = mx.array(source)
+        y = project(x, weights)
+        if n < 3:
+            oracle = project_half(x, mx.array(bits).view(mx.bfloat16))
+            np.testing.assert_array_equal(np.asarray(y), np.asarray(oracle))
+        else:
+            np.testing.assert_allclose(np.asarray(y), source @ dense.T, rtol=0.0001, atol=0.000006)

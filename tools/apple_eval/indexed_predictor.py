@@ -13,20 +13,20 @@ from .generate import digest, write
 from .qwen_probe import predictor_layers
 
 
-def synthetic(path):
+def synthetic(path, stage="predictor", width=1024):
     import gguf
     from streamvox.assets.voice_bundle import MountedAdapter
 
-    writer = gguf.GGUFWriter(path, "qwen3")
+    writer = gguf.GGUFWriter(path, "qwen3" if stage == "predictor" else "qwen3vl")
     writer.add_type("adapter")
     writer.add_string("adapter.type", "lora")
     writer.add_float32("adapter.lora.alpha", 8.0)
     rng = np.random.default_rng(89)
     for name, n, k in (
-        ("blk.0.attn_q", 2048, 1024),
-        ("blk.1.ffn_up", 3072, 1024),
-        ("blk.3.ffn_down", 1024, 3072),
-        ("output", 30720, 1024),
+        ("blk.0.attn_q", 2048, width),
+        ("blk.1.ffn_up", 3 * width, width),
+        ("blk.3.ffn_down", width, 3 * width),
+        ("output", 30720 if stage == "predictor" else 3072, width),
     ):
         writer.add_tensor(name + ".weight.lora_a", rng.normal(size=(8, k), scale=0.03).astype("f2"))
         writer.add_tensor(name + ".weight.lora_b", rng.normal(size=(n, 8), scale=0.05).astype("f2"))
@@ -34,7 +34,7 @@ def synthetic(path):
     writer.write_kv_data_to_file()
     writer.write_tensors_to_file()
     writer.close()
-    return MountedAdapter("test:predictor", "predictor", "gguf_lora", path, digest(path), 1.0)
+    return MountedAdapter("test:" + stage, stage, "gguf_lora", path, digest(path), 1.0)
 
 
 def exercise(model):
@@ -47,7 +47,7 @@ def exercise(model):
         TTSEngine(model=model, device="gpu", voice_store_dir=Path(root) / "voices") as engine,
     ):
         net = engine.runtime
-        if net.runtime_info.metadata["predictor_mode"] != "mlx_indexed_f16":
+        if net.runtime_info.metadata["predictor_mode"] not in {"mlx_indexed_f16", "mlx_indexed_bf16"}:
             raise ValueError("Use a dictionary model")
         mount = synthetic(Path(root) / "test.gguf")
         hidden = np.random.default_rng(39).normal(size=(4, net.assets.hidden_dim)).astype("f")

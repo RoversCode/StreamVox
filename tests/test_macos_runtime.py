@@ -322,3 +322,58 @@ def test_command_line_defaults_to_auto_without_overriding_engine_policy(tmp_path
         synthesize.main()
     assert seen["device"] == "auto"
     assert seen.get("precision") is None and seen["llama_backend"] is None
+
+
+def test_native_breeze_does_not_report_an_unused_onnx_backend():
+    from streamvox.families.breeze.runtime import BreezeRuntime
+
+    runtime = SimpleNamespace(
+        _apple_worker=object(),
+        _native={"mimi_encoder": object()},
+        _vocoder=None,
+        _text_encoder=None,
+        _audio_encoder_providers=(),
+        _audio_embedding_fallback=None,
+        _depth_conditioner_fallback=None,
+        onnx_backend="cpu",
+        gguf_backend="metal",
+    )
+    status = BreezeRuntime._build_backend_status(runtime).to_public_dict()
+    assert "onnx" not in status and "llama" not in status
+    assert "audio_encoder" in status["mlx"]
+    # A legacy bundle with a real fallback session should still report it.
+    runtime._audio_encoder_providers = ("CPUExecutionProvider",)
+    runtime._native = {}
+    assert BreezeRuntime._build_backend_status(runtime).to_public_dict()["onnx"] == "cpu"
+
+
+def test_native_qwen_requires_no_gguf_or_onnx_backend_selection(tmp_path, monkeypatch):
+    from streamvox.families.qwen3 import runtime as module
+
+    def unused(*args, **kwargs):
+        pytest.fail("GGUF and ONNX stages are absent")
+
+    monkeypatch.setattr(module, "select_llama_backend", unused)
+    monkeypatch.setattr(module, "select_onnx_backend", unused)
+    monkeypatch.setattr(
+        module,
+        "apple_components",
+        lambda bundle, root, *names, enabled: {n: root / (n + ".mlx.json") for n in names},
+    )
+    model = SimpleNamespace(
+        model_name="qwen3-tts-clone-0.6b-gguf",
+        model_dir=tmp_path,
+        precision=module.PrecisionPolicy.APPLE_MIXED,
+        execution_plan={},
+        model_spec=SimpleNamespace(core_subdir="clone_0.6B"),
+        config=SimpleNamespace(
+            paths=SimpleNamespace(tokenizer_filename="tokenizer.json"),
+            llama_cpu_threads=1,
+            llama_cpu_threads_batch=1,
+        ),
+    )
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text(json.dumps({"apple": {"mode": "bf16-indexed-stream"}}))
+    validation = SimpleNamespace(manifest_path=manifest, asset_paths=())
+    with pytest.raises(FileNotFoundError, match="tokenizer"):
+        module.Qwen3Runtime._init_components(model, validation)

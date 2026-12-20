@@ -19,7 +19,7 @@ from .assets import CODEBOOK_VOCAB_SIZE, NUM_CODEBOOKS, PredictorSplitHeadAssets
 
 if TYPE_CHECKING:
     from ...backends.apple.qwen_indexed import IndexedDepth
-    from ...backends.apple.qwen_lora import PredictorAdapters
+    from ...backends.apple.qwen_lora import QwenAdapters
 
 
 def build_predictor_sampling_params(
@@ -77,7 +77,7 @@ class Qwen3CodePredictor:
         model: LlamaModel | IndexedDepth,
         assets: Qwen3Assets,
         context_config: LlamaContextConfig,
-        adapter_pool: GgufAdapterPool | PredictorAdapters | None = None,
+        adapter_pool: GgufAdapterPool | QwenAdapters | None = None,
         split_head_assets: PredictorSplitHeadAssets | None = None,
         gpu_ops: GpuLinearOps | None = None,
         native_core: NativeCoreBridge | None = None,

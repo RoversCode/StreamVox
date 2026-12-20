@@ -408,7 +408,7 @@ class BreezeRuntime:
             compat_fingerprint=compat_fp,
             metadata={
                 "gguf_backend": self.backend_status.llama_backend or "mlx",
-                "onnx_backend": self.onnx_backend,
+                "onnx_backend": self.backend_status.onnx_backend or "none",
                 "precision_policy": self.precision.value,
                 "precision": self.precision.value,
                 "mlx_stages": ",".join(self.backend_status.mlx_stages),
@@ -898,13 +898,14 @@ class BreezeRuntime:
             sessions["audio_embedding"] = self._audio_embedding_fallback.providers
         if self._depth_conditioner_fallback is not None:
             sessions["depth_conditioner"] = self._depth_conditioner_fallback.providers
+        has_onnx = self._apple_worker is None or bool(sessions)
         return BackendStatus(
             llama_backend=self.gguf_backend if self._apple_worker is None else None,
             llama_device_id=self.llama_device_id if self.gguf_backend != "cpu" and self._apple_worker is None else None,
             mlx_stages=(("text_encoder", "backbone", "depth", "vocoder")
                         + (("audio_encoder",) if "mimi_encoder" in self._native else ())) if self._apple_worker is not None else (),
-            onnx_backend=self.onnx_backend,
-            onnx_device_id=self.onnx_device_id if self.onnx_backend != "cpu" else None,
+            onnx_backend=self.onnx_backend if has_onnx else None,
+            onnx_device_id=self.onnx_device_id if has_onnx and self.onnx_backend != "cpu" else None,
             onnx_sessions=sessions,
         )
 

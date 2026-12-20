@@ -1,4 +1,4 @@
-"""Direct Metal execution of the lossless FP16 dictionary format.
+"""Direct Metal execution of the lossless FP16 and BF16 dictionaries.
 
 The 12-bit fields are addresses, not approximations of the weight. Each
 simdgroup follows project_half's reduction order, including its 4-wide
@@ -13,7 +13,7 @@ import mlx.core as mx
 
 from .checkpoint import load_component
 from .qwen_depth import QwenDepth
-from .qwen_lora import PredictorAdapters
+from .qwen_lora import QwenAdapters, projections
 from .voice_transformer import VoiceTransformer, _swiglu
 from ...assets.bfloat import BFloatTable
 
@@ -38,7 +38,13 @@ def _lookup():
                 uint4 low=(uint4(p)>>uint4(0,8,16,24)) & 255u;
                 uint4 high=(uint4(q)>>uint4(0,4,8,12)) & 15u;
                 uint4 idx=(low|(high<<8))+((pos>>16)<<12);
-                const float4 weight(table[idx.x],table[idx.y],table[idx.z],table[idx.w]);
+                float4 weight;
+                if constexpr (RAW) {
+                    uint4 bits=uint4(table[idx.x],table[idx.y],table[idx.z],table[idx.w]);
+                    weight=as_type<float4>(bits<<16);
+                } else {
+                    weight=float4(table[idx.x],table[idx.y],table[idx.z],table[idx.w]);
+                }
                 for (uint m=0;m<M;++m)
                     accum[m][r]+=dot(rows[m],weight);
             }
@@ -62,7 +68,8 @@ def validate(weights, n, k):
         or low.shape != (n, k // 4)
         or high.shape != low.shape
         or table.shape != (n * k >> 18, 4096)
-        or (low.dtype, high.dtype, table.dtype) != (mx.uint32, mx.uint16, mx.float16)
+        or (low.dtype, high.dtype) != (mx.uint32, mx.uint16)
+        or table.dtype not in (mx.float16, mx.uint16)
     ):
         raise ValueError("Invalid Qwen predictor dictionary")
 
@@ -72,11 +79,13 @@ def project(x, weights):
     m = x.size // k
     n = weights[0].shape[0]
     validate(weights, n, k)
+    if m > 2 and x.dtype == mx.float32 and weights[2].dtype == mx.uint16:
+        return _prefill(x, weights)
     if m not in (1, 2) or x.dtype != mx.float32:
         raise ValueError("Expected one or two FP32 inputs")
     return _lookup()(
         inputs=[x, *weights],
-        template=[("K", k), ("N", n), ("M", m)],
+        template=[("K", k), ("N", n), ("M", m), ("RAW", int(weights[2].dtype == mx.uint16))],
         grid=(32, n // 2, 1),
         threadgroup=(32, 4, 1),
         output_shapes=[(*x.shape[:-1], n)],
@@ -87,10 +96,13 @@ def project(x, weights):
 def embedding_view(t):
     """Map only the stored NPY payload. Each selected row is converted inside the frame graph."""
     data = t.raw if isinstance(t, BFloatTable) else t
-    dtype = mx.bfloat16 if isinstance(t, BFloatTable) else mx.float16
+    dtype = (
+        mx.bfloat16 if isinstance(t, BFloatTable) else (mx.float32 if data.dtype == np.float32 else mx.float16)
+    )
     if (
         data.shape != (2048, 1024)
-        or data.dtype != (np.uint16 if dtype == mx.bfloat16 else np.float16)
+        or data.dtype
+        != (np.uint16 if dtype == mx.bfloat16 else (np.float32 if dtype == mx.float32 else np.float16))
         or not isinstance(data, np.memmap)
         or not data.flags.c_contiguous
     ):
@@ -106,47 +118,39 @@ def embedding_view(t):
     return base[start:].view(dtype).reshape(data.shape)
 
 
-class IndexedDepth(QwenDepth):
-    """Native F16 predictor and adaptor binding. No duplicate llama.cpp model or KV context."""
-
-    n_layer = 5
-    n_embd = n_embd_inp = n_embd_out = 1024
-
-    def __init__(self, path: Path, assets, *, max_bytes):
-        state = load_component(path, "qwen_predictor", {"layers", "norm", "output"})
+class IndexedProjections:
+    def _configure(self, state, stage, max_bytes):
         self.layers = state["layers"]
         self.norm = state["norm"]
         self.output = state["output"]
+        head = 3072 if stage == "talker" else 15 * 2048
+        self.raw = isinstance(self.output, (tuple, list))
+        if self.raw:
+            validate(self.output, head, self.width)
+            if self.output[2].dtype != mx.uint16:
+                raise ValueError("Expected original BF16 outputs")
+        elif stage != "predictor" or self.output.shape != (head, self.width) or self.output.dtype != mx.float16:
+            raise ValueError("Unexpected Qwen output projection")
         if (
             len(self.layers) != self.n_layer
-            or self.norm.shape != (1024,)
+            or self.norm.shape != (self.width,)
             or self.norm.dtype != mx.float32
-            or self.output.shape != (15 * 2048, 1024)
-            or self.output.dtype != mx.float16
         ):
-            raise ValueError("Unexpected Qwen predictor geometry")
-        self.embedding = [embedding_view(row) for row in assets.emb_tables_1024[1:]]
-        if len(self.embedding) != 15:
-            raise ValueError("Expected fifteen projected embedding tables")
+            raise ValueError("Unexpected Qwen layer count or model width")
         self.parts = {}
         for i, layer in enumerate(self.layers):
             if len(layer) != 8 or any(
-                layer[idx].shape != (width,) or layer[idx].dtype != mx.float32
-                for idx, width in ((0, 1024), (2, 128), (3, 128), (5, 1024))
+                layer[j].shape != (d,) or layer[j].dtype != mx.float32
+                for j, d in ((0, self.width), (2, 128), (3, 128), (5, self.width))
             ):
-                raise ValueError("Invalid Qwen predictor norms")
-            for j, k, spans in (
-                (1, 1024, (("attn_q", 2048), ("attn_k", 1024), ("attn_v", 1024))),
-                (4, 2048, (("attn_output", 1024),)),
-                (6, 1024, (("ffn_gate", 3072), ("ffn_up", 3072))),
-                (7, 3072, (("ffn_down", 1024),)),
-            ):
-                validate(layer[j], sum(s for _, s in spans), k)
+                raise ValueError("Invalid Qwen normalization")
+            for j, k, spans in projections(self.width):
+                validate(layer[j], sum(n for _, n in spans), k)
+                if self.raw != (layer[j][2].dtype == mx.uint16):
+                    raise ValueError("Different Qwen layer and output precision")
                 self.parts[id(layer[j])] = [(f"blk.{i}.{name}", width) for name, width in spans]
-        self.adapters = PredictorAdapters(max_bytes)
+        self.adapters = QwenAdapters(max_bytes, stage=stage, width=self.width)
         self.activation = mx.compile(_swiglu)
-        self._params = self._compiled = None
-        mx.eval(self.embedding)
 
     def _project(self, x, w):
         y = project(x, w)
@@ -165,30 +169,114 @@ class IndexedDepth(QwenDepth):
     def _block(self, *args, **kwargs):
         return VoiceTransformer._block(self, *args, **kwargs, project=self._project)
 
-    def _scores(self, hidden, j):
-        return self.adapters.apply("output", hidden, super()._scores(hidden, j), start=j * 2048)
-
-    def _next_embedding(self, j, code):
-        row = self.embedding[j][code].reshape(1, 1, 1024)
-        # Match the F16 predictor export even for subnormal BF16 values.
-        return row.astype(mx.float16).astype(mx.float32)
-
     @property
     def adapter_fingerprint(self):
         return self.adapters.fingerprint
 
-    def mount_adapters(self, mounts):
-        if self.adapters.mount(mounts):
-            self._params = self._compiled = None
-
     def unmount_adapters(self):
         self.mount_adapters(())
-
-    def reset_frame(self):
-        # The full cache is local to each call of the compiled frame.
-        pass
 
     def close(self):
         self.parts.clear()
         self.adapters.clear()
         super().close()
+
+
+class IndexedDepth(IndexedProjections, QwenDepth):
+    """Native five-layer predictor with no duplicate GGUF model or KV context."""
+
+    n_layer = 5
+    n_embd = n_embd_inp = n_embd_out = 1024
+
+    def __init__(self, path: Path, assets, *, max_bytes):
+        state = load_component(path, "qwen_predictor", {"layers", "norm", "output"})
+        self._configure(state, "predictor", max_bytes)
+        self.embedding = [embedding_view(t) for t in assets.emb_tables_1024[1:]]
+        if len(self.embedding) != 15:
+            raise ValueError("Expected fifteen projected embedding tables")
+        self._params = self._compiled = None
+        mx.eval(self.embedding)
+
+    def _scores(self, hidden, j):
+        if self.raw:
+            low, high, book = self.output
+            at = j * 2048
+            # Each codebook has eight independent 262144-value blocks.
+            values = project(hidden, (low[at : at + 2048], high[at : at + 2048], book[8 * j : 8 * j + 8]))
+        else:
+            values = super()._scores(hidden, j)
+        return self.adapters.apply("output", hidden, values, start=j * 2048)
+
+    def _next_embedding(self, j, code):
+        row = self.embedding[j][code].reshape(1, 1, 1024)
+        if not self.raw:
+            row = row.astype(mx.float16)
+        return row.astype(mx.float32)
+
+    def mount_adapters(self, mounts):
+        if self.adapters.mount(mounts):
+            self._params = self._compiled = None
+
+    def reset_frame(self):
+        # The complete history belongs to one compiled frame.
+        pass
+
+
+@lru_cache(maxsize=1)
+def _tile():
+    return mx.fast.metal_kernel(
+        name="streamvox_prefill_dictionary",
+        input_names=["x", "lo", "hi", "book"],
+        output_names=["y"],
+        header="#include <metal_simdgroup_matrix>\n",
+        source="""
+        // Each SIMD group computes eight output channels. A lane owns
+        // two adjacent values of an 8 by 8 Apple matrix fragment.
+        const uint col=thread_position_in_grid.x/32*8;
+        const uint row=thread_position_in_grid.y*8*T;
+        const uint lane=thread_index_in_simdgroup;
+        const uint out=col+((lane>>1)&3)+((lane>>2)&4);
+        const uint ki=((lane>>1)&4)+2*(lane&1);
+        simdgroup_float8x8 sums[T];
+        for (uint t=0; t<T; ++t)
+            sums[t]=make_filled_simdgroup_matrix<float,8,8>(0.f);
+        for (uint k=0; k<K; k+=8) {
+            const uint at=(out*K+k+ki)>>2;
+            uint low=lo[at]>>((ki&2)*8), upper=hi[at]>>((ki&2)*4);
+            const uint base=(at>>16)<<12;
+            uint a=book[base+(low&255)+((upper&15)<<8)];
+            uint b=book[base+((low>>8)&255)+((upper&240)<<4)];
+            simdgroup_float8x8 w;
+            w.thread_elements()[0]=as_type<float>(a<<16);
+            w.thread_elements()[1]=as_type<float>(b<<16);
+            for (uint t=0;t<T;t++){
+                simdgroup_float8x8 input;
+                simdgroup_load(input,x+(row+8*t)*K+k,K,ulong2(0,0),true);
+                simdgroup_multiply_accumulate(sums[t],w,input,sums[t]);
+            }
+        }
+        for(uint t=0;t<T;t++)
+            simdgroup_store(sums[t],y+(row+8*t)*N+col,N,ulong2(0,0),true);
+        """,
+    )
+
+
+def _prefill(x, weights):
+    n = weights[0].shape[0]
+    k = x.shape[-1]
+    m = x.size // k
+    t = 1 if m <= 8 else (2 if m <= 16 else (4 if m <= 32 else 8))
+    count = (m + t * 8 - 1) // (t * 8)
+    rows = count * t * 8
+    a = x.reshape(m, k)
+    if rows != m:
+        a = mx.pad(a, [(0, rows - m), (0, 0)])
+    result = _tile()(
+        inputs=[a, *weights],
+        template=[("N", n), ("K", k), ("T", t)],
+        grid=(4 * n, count, 1),
+        threadgroup=(64, 1, 1),
+        output_shapes=[(rows, n)],
+        output_dtypes=[mx.float32],
+    )[0]
+    return result[:m].reshape(*x.shape[:-1], n)

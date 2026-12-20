@@ -78,12 +78,13 @@ def _read_env_positive_int(name: str) -> int:
 
 if TYPE_CHECKING:
     from ...backends.apple.qwen_indexed import IndexedDepth
-    from ...backends.apple.qwen_lora import PredictorAdapters
+    from ...backends.apple.qwen_talker import IndexedTalker
+    from ...backends.apple.qwen_lora import QwenAdapters
 
 
 def _compute_compat_fingerprint(
     model_name: str,
-    talker_model: LlamaModel,
+    talker_model: LlamaModel | IndexedTalker,
     predictor_model: LlamaModel | IndexedDepth,
 ) -> str:
     """基于 Talker/Predictor 架构维度计算确定性底座兼容性指纹（兼容离线拆头变体）。"""
@@ -225,10 +226,10 @@ class Qwen3Runtime:
         self.prompt_builder: Qwen3PromptBuilder | None = None
         self.codec_encoder: Qwen3CodecEncoder | None = None
         self.speaker_encoder: Qwen3SpeakerEncoder | None = None
-        self.talker_model: LlamaModel | None = None
+        self.talker_model: LlamaModel | IndexedTalker | None = None
         self.predictor_model: LlamaModel | IndexedDepth | None = None
-        self.talker_adapter_pool: GgufAdapterPool | None = None
-        self.predictor_adapter_pool: GgufAdapterPool | PredictorAdapters | None = None
+        self.talker_adapter_pool: GgufAdapterPool | QwenAdapters | None = None
+        self.predictor_adapter_pool: GgufAdapterPool | QwenAdapters | None = None
         self.talker: Qwen3Talker | None = None
         self.predictor: Qwen3CodePredictor | None = None
         self._cuda_stream: CudaStream | None = None
@@ -255,22 +256,34 @@ class Qwen3Runtime:
 
     def _init_components(self, validation: BundleValidationResult) -> None:
         """按设备决议、资产、GGUF 模型/Stage、ONNX Vocoder 与流水线的顺序初始化全部组件。"""
+        ckpt_dir = self.model_dir / "ckpt"
+        apple = self.precision is PrecisionPolicy.APPLE_MIXED
+        native = apple_components(validation, ckpt_dir, "qwen_decoder", enabled=apple)
+        mode = json.loads(validation.manifest_path.read_bytes())["apple"]["mode"] if native else ""
+        native_talker = mode in {"bf16-indexed-stream", "bf16-indexed-stream32"}
         llama_target = self.execution_plan.get("llama") or ExecutionTarget(family="llama", mode="auto")
         onnx_target = self.execution_plan.get("onnx") or ExecutionTarget(family="onnx", mode="auto")
 
-        llama_res = select_llama_backend(
-            target=llama_target,
-            model_label=self.model_name,
-            strict_explicit=True,
+        llama_res = (
+            None
+            if native_talker
+            else select_llama_backend(
+                target=llama_target,
+                model_label=self.model_name,
+                strict_explicit=True,
+            )
         )
-        onnx_res = select_onnx_backend(
-            target=onnx_target,
-            model_label=self.model_name,
+        onnx_res = (
+            None
+            if apple
+            else select_onnx_backend(
+                target=onnx_target,
+                model_label=self.model_name,
+            )
         )
 
-        is_llama_gpu = llama_res.backend != "cpu"
-        llama_dev_id = 0 if llama_res.gpu_index is None else int(llama_res.gpu_index)
-        onnx_dev_id = 0 if onnx_res.device_index is None else int(onnx_res.device_index)
+        is_llama_gpu = llama_res is None or llama_res.backend != "cpu"
+        llama_dev_id = 0 if llama_res is None or llama_res.gpu_index is None else int(llama_res.gpu_index)
 
         thread_plan = resolve_cpu_thread_plan(
             is_gpu=is_llama_gpu,
@@ -278,7 +291,6 @@ class Qwen3Runtime:
             configured_threads_batch=self.config.llama_cpu_threads_batch,
         )
 
-        ckpt_dir = self.model_dir / "ckpt"
         core_dir = ckpt_dir / self.model_spec.core_subdir
         paths = self.config.paths
 
@@ -287,24 +299,20 @@ class Qwen3Runtime:
             raise FileNotFoundError(f"缺失 Qwen3 tokenizer 文件：{tokenizer_path}")
         self.tokenizer = Tokenizer.from_file(str(tokenizer_path))
 
-        ops_backend = "cuda" if llama_res.backend == "cuda" else "cpu"
+        ops_backend = "cuda" if llama_res and llama_res.backend == "cuda" else "cpu"
         self.gpu_ops = GpuLinearOps(
             backend=ops_backend,
             device_id=llama_dev_id,
             use_tf32=False,
         )
-        apple = self.precision is PrecisionPolicy.APPLE_MIXED
-        native = apple_components(validation, ckpt_dir, "qwen_decoder", enabled=apple)
         talker_path = core_dir / paths.talker_filename
         predictor_path = core_dir / paths.predictor_filename
         precomputed = False
         fused = False
         indexed = False
-        mode = ""
         self._causal_prompt = None
         if native:
-            mode = json.loads(validation.manifest_path.read_bytes()).get("apple", {}).get("mode", "")
-            indexed = mode == "fp16-indexed-stream"
+            indexed = native_talker or mode == "fp16-indexed-stream"
             fused = indexed or mode in {
                 "fp16-mlx",
                 "q8-mlx",
@@ -315,7 +323,16 @@ class Qwen3Runtime:
             }
             declared = set(validation.asset_paths)
             choices = [ext for ext in ("f16", "q8_0") if core_dir / f"qwen3_tts_talker.{ext}.gguf" in declared]
-            if choices:
+            if native_talker:
+                matrices = apple_components(
+                    validation, ckpt_dir, "qwen_talker", "qwen_predictor", enabled=apple
+                )
+                if not matrices or choices:
+                    raise ValueError("Incomplete or mixed Qwen Talker formats")
+                talker_path = matrices["qwen_talker"]
+                predictor_path = matrices["qwen_predictor"]
+                precomputed = True
+            elif choices:
                 dtype = choices[0]
                 talker_path = core_dir / f"qwen3_tts_talker.{dtype}.gguf"
                 pred_dtype = "f16" if fused else dtype
@@ -354,10 +371,10 @@ class Qwen3Runtime:
                 self.speaker_encoder = Qwen3SpeakerEncoder(spk_enc_path, sample_rate=self.sample_rate)
 
         if not talker_path.is_file():
-            raise FileNotFoundError(f"缺失 Qwen3 Talker GGUF：{talker_path}")
+            raise FileNotFoundError(f"缺失 Qwen3 Talker 权重：{talker_path}")
 
         # 自动探测可选 Phase 2 纯 C-ABI 原生核心；缺失时为 None，零开销回退现有 Python/cuBLAS 路径。
-        self.native_core = load_native_core()
+        self.native_core = None if native_talker else load_native_core()
 
         # 先探测 *_split_heads 精简变体，兼容移除原版 30,720 词表 GGUF 的 ModelBundle v2 目录。
         split_head_assets = (
@@ -370,26 +387,37 @@ class Qwen3Runtime:
             )
         )
         if split_head_assets is None and not predictor_path.is_file():
-            raise FileNotFoundError(f"缺失 Qwen3 Predictor GGUF：{predictor_path}")
+            raise FileNotFoundError(f"缺失 Qwen3 Predictor 权重：{predictor_path}")
         effective_predictor_path = (
             split_head_assets.slim_gguf_path if split_head_assets is not None else predictor_path
         )
 
-        self.talker_model = LlamaModel(
-            talker_path,
-            backend=llama_res.backend,
-            device_id=llama_dev_id,
-            n_gpu_layers=self.config.talker_n_gpu_layers,
-        )
         pool_bytes = self.config.adapter_pool_mb * 1024 * 1024
-        self.talker_adapter_pool = GgufAdapterPool(self.talker_model, max_bytes=pool_bytes)
+        if native_talker:
+            from ...backends.apple.qwen_talker import IndexedTalker as Talker
+
+            self.talker_model = Talker(
+                talker_path, self.assets.hidden_dim, max_bytes=pool_bytes, n_ctx=self.config.n_ctx
+            )
+            self.talker_adapter_pool = self.talker_model.adapters
+        else:
+            assert llama_res is not None
+            self.talker_model = LlamaModel(
+                talker_path,
+                backend=llama_res.backend,
+                device_id=llama_dev_id,
+                n_gpu_layers=self.config.talker_n_gpu_layers,
+            )
+            self.talker_adapter_pool = GgufAdapterPool(self.talker_model, max_bytes=pool_bytes)
         if indexed:
             from ...backends.apple.qwen_indexed import IndexedDepth as Predictor
 
             self.predictor_model = Predictor(predictor_path, self.assets, max_bytes=pool_bytes)
             self.predictor_adapter_pool = self.predictor_model.adapters
-            self.native_core = bind_native_core_for_model(self.native_core, self.talker_model)
+            if not native_talker:
+                self.native_core = bind_native_core_for_model(self.native_core, self.talker_model)
         else:
+            assert llama_res is not None
             self.predictor_model = LlamaModel(
                 effective_predictor_path,
                 backend=llama_res.backend,
@@ -421,6 +449,7 @@ class Qwen3Runtime:
             assets=self.assets,
             context_config=talker_ctx_cfg,
             adapter_pool=self.talker_adapter_pool,
+            indexed=native_talker,
             max_prefix_host_bytes=self.config.prefix_cache_host_mb * 1024 * 1024,
         )
 
@@ -450,28 +479,32 @@ class Qwen3Runtime:
 
         raw_decoder_path = native.get("qwen_decoder", ckpt_dir / paths.decoder_filename)
         if not raw_decoder_path.is_file():
-            raise FileNotFoundError(f"缺失 Qwen3 Decoder ONNX：{raw_decoder_path}")
-        decoder_path = OrtSessionFactory.select_variant_path(
-            raw_decoder_path,
-            backend=onnx_res.backend,
-            precision=self.precision,
-        )
+            raise FileNotFoundError(f"缺失 Qwen3 Decoder 权重：{raw_decoder_path}")
+        decoder_path = raw_decoder_path
+        vocoder_cfg = None
+        if onnx_res is not None:
+            onnx_dev_id = 0 if onnx_res.device_index is None else int(onnx_res.device_index)
+            decoder_path = OrtSessionFactory.select_variant_path(
+                raw_decoder_path,
+                backend=onnx_res.backend,
+                precision=self.precision,
+            )
 
-        if onnx_res.backend == "cuda":
-            self._cuda_stream = CudaStream(device_id=onnx_dev_id)
+            if onnx_res.backend == "cuda":
+                self._cuda_stream = CudaStream(device_id=onnx_dev_id)
 
-        decoder_intra_threads = _read_env_positive_int("STREAMVOX_DECODER_ORT_INTRA_THREADS")
-        decoder_inter_threads = _read_env_positive_int("STREAMVOX_DECODER_ORT_INTER_THREADS") or 1
-        vocoder_cfg = OrtSessionConfig(
-            backend=onnx_res.backend,
-            device_id=onnx_dev_id,
-            intra_op_threads=decoder_intra_threads,
-            inter_op_threads=decoder_inter_threads,
-            allow_spinning=False,
-            deterministic_compute=strict_fp32,
-            use_tf32=False,
-            enable_cuda_graph=False,
-        )
+            decoder_intra_threads = _read_env_positive_int("STREAMVOX_DECODER_ORT_INTRA_THREADS")
+            decoder_inter_threads = _read_env_positive_int("STREAMVOX_DECODER_ORT_INTER_THREADS") or 1
+            vocoder_cfg = OrtSessionConfig(
+                backend=onnx_res.backend,
+                device_id=onnx_dev_id,
+                intra_op_threads=decoder_intra_threads,
+                inter_op_threads=decoder_inter_threads,
+                allow_spinning=False,
+                deterministic_compute=strict_fp32,
+                use_tf32=False,
+                enable_cuda_graph=False,
+            )
         self.vocoder = Qwen3Vocoder(
             decoder_path,
             vocoder_cfg,
@@ -495,12 +528,13 @@ class Qwen3Runtime:
             onnx_sessions["speaker_encoder"] = self.speaker_encoder.providers
 
         self.backend_status = BackendStatus(
-            llama_backend=llama_res.backend,
-            llama_device_id=llama_res.gpu_index,
-            onnx_backend=onnx_res.backend,
-            onnx_device_id=onnx_res.device_index,
+            llama_backend=None if llama_res is None else llama_res.backend,
+            llama_device_id=None if llama_res is None else llama_res.gpu_index,
+            onnx_backend=None if onnx_res is None else onnx_res.backend,
+            onnx_device_id=None if onnx_res is None else onnx_res.device_index,
             onnx_sessions=onnx_sessions,
-            mlx_stages=(("predictor", "codec_decoder") if fused else (("codec_decoder",) if apple else ()))
+            mlx_stages=(("talker",) if native_talker else ())
+            + (("predictor", "codec_decoder") if fused else (("codec_decoder",) if apple else ()))
             + (("codec_encoder",) if encoder else ())
             + (("speaker_encoder",) if speaker else ()),
         )
@@ -520,7 +554,9 @@ class Qwen3Runtime:
                 "n_ctx": str(self.config.n_ctx),
                 "chunk_size": str(self.config.chunk_size),
                 "mlx_stages": ",".join(self.backend_status.mlx_stages),
-                "predictor_mode": "mlx_indexed_f16"
+                "predictor_mode": "mlx_indexed_bf16"
+                if native_talker
+                else "mlx_indexed_f16"
                 if indexed
                 else "mlx_f16"
                 if fused
@@ -532,8 +568,8 @@ class Qwen3Runtime:
         logger.info(
             "[qwen3] 运行时初始化完成：model=%s llama=%s onnx=%s predictor=%s n_ctx=%s",
             self.model_name,
-            llama_res.backend,
-            onnx_res.backend,
+            self.backend_status.llama_backend,
+            self.backend_status.onnx_backend,
             self.runtime_info.metadata["predictor_mode"],
             self.config.n_ctx,
         )

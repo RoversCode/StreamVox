@@ -226,3 +226,23 @@ python -m tools.apple_eval.indexed_predictor --dense "$DENSE" --indexed "$INDEXE
 ~~~
 
 上面的工具需要 qwen_probe 的 capture 结果。它从每段实际输入抽取多个位置，逐字节比较所有中间层、15 个码本的完整输出以及真实输入。工具还会在临时目录生成一个只用于验证挂载的 LoRA，执行预加载、挂载、卸载、重新挂载和驱逐，检查恢复结果。合成测试用适配器只验证隔离行为，不能代替个人 LoRA 的听感验证。
+
+### 从原始 BF16 验证两个 Qwen 生成网络
+
+正式候选使用 `bf16-indexed-stream`，高精度对照使用 `bf16-indexed-stream32`。两者都传入 `--mimi --speaker`。后者在离线阶段保留 FP32 文本投影结果和 FP32 波形解码器。分开验证下列问题。
+
+1. 把磁盘上每个 12 位地址还原为原始 BF16 位模式，核对 Talker 和预测器的全部投影、归一化参数及输出头。遇到无法表示的块，转换失败。不能把 12 位地址当作 12 位近似数值。
+2. 让两个计算后端读取同一批真实隐藏向量和历史，检查分层相对误差、KL 散度、总变差及最大概率码的变化。比较固定历史时不让离散采样偏差传到下一帧。
+3. 完整合成时允许轨迹分叉，评估语音结果及多个种子。上一项不能证明这一项。额外做短句打断、更换参考前缀、越过缓存分配边界、切回原音色和 LoRA 卸载回放。
+
+~~~sh
+python -m tools.apple_eval.qwen_original --model "$OUT/qwen06" \
+    --original "$ORIGINAL/qwen06" --out "$CACHE/qwen06-bf16.json"
+for part in capture compare; do
+    python -m tools.apple_eval.qwen_probe "$part" --model "$OUT/qwen06" \
+        --original "$ORIGINAL/qwen06" --voices "$DATA/voices.json" \
+        --out "$CACHE/qwen06-probe" --frames 24 --depth-frames 6
+done
+~~~
+
+1.7B 使用单独的检查点、原始权重与缓存目录。`qwen_original` 的字节统计只包含两阶段投影和输出头，整个检查点还包含参考音网络、文本表、解码器等。Metal 的多行矩阵实现参考了 [MLX 对 Apple GPU 片段的布局](https://github.com/ml-explore/mlx/blob/v0.33.0/mlx/backend/metal/kernels/steel/gemm/mma.h)。

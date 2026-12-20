@@ -44,3 +44,31 @@ def test_preprojected_codec_uses_no_runtime_reprojection(tmp_path, monkeypatch):
     np.testing.assert_array_equal(obj.get_codec_embedding(1, 3), np.ones(2048))
     np.testing.assert_array_equal(obj.get_codec_embedding_1024(2, 1), np.full(1024, 6))
     obj.close()
+
+
+def test_reference_text_table_retains_fp32_projection_before_any_rounding(tmp_path):
+    from tools.apple_checkpoints.qwen import _tables
+
+    class Source:
+        names = ()
+
+        def raw(self, name):
+            return np.zeros((3, 4), np.uint16)
+
+        def numpy(self, name, segment=None):
+            if "weight" in name and "linear_fc" in name:
+                return np.eye(4, dtype=np.float32)
+            if "bias" in name:
+                return np.zeros(4, np.float32)
+            return np.ones((3, 4), np.float32)
+
+    reference = tmp_path / "control"
+    candidate = tmp_path / "packed"
+    _tables(Source(), reference, full_text=True)
+    _tables(Source(), candidate)
+    path = "embeddings/text_embedding_projected.npy"
+    base, packed = np.load(reference / path), np.load(candidate / path)
+    assert base.dtype == np.float32 and packed.dtype == np.float16
+    np.testing.assert_allclose(base, 1 / (1 + np.exp(-1)), atol=1e-7)
+    np.testing.assert_array_equal(packed, base.astype("f2"))
+    assert np.all(packed != base)
