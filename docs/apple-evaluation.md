@@ -366,6 +366,24 @@ for dtype in float32 bfloat16; do
 done
 ~~~
 
+在同一版本的 PyTorch 环境里，继续做两次单因素检查。先固定行序，只改变右侧补齐。再固定补齐方式，只改变行序。两种检查都验证缓存摘要和实际执行形状。
+
+~~~sh
+for dtype in float32 bfloat16; do
+    for shift in 0 11; do
+        PYTORCH_ENABLE_MPS_FALLBACK=0 python -m tools.apple_eval.s2_reference teacher \
+            --original "$ORIGINAL/s2" --code "$FISH_SOURCE" --traces "$TRACES" \
+            --dtype "$dtype" --align 128 --shift "$shift" --output "$CACHE/aligned-$dtype-$shift"
+    done
+    python -m tools.apple_eval.s2_reference padding --original "$CACHE/official-$dtype" \
+        --padded "$CACHE/aligned-$dtype-0" --output "$CACHE/padding-$dtype.json"
+    python -m tools.apple_eval.s2_reference order --original "$CACHE/aligned-$dtype-0" \
+        --rotated "$CACHE/aligned-$dtype-11" --output "$CACHE/order-aligned-$dtype.json"
+done
+~~~
+
+在 M5 上用 PyTorch 2.12.1 执行 24 条历史，慢模型宽度 275 补到 288，快模型宽度 10 补到 16。补齐后 BF16 两种行序在慢模型 576 个和快模型 1,296 个计分位置的全部记录层及输出分数完全相同。FP32 固定行序时，两种宽度在这批输入的最高分词元一致。仅在参考实验中补齐，不改变用户侧的实际解码。
+
 ### 双层 24 kHz 模型的上游整句对照
 
 单独建立 PyTorch 2.12.1 环境，避免改变其他模型的评测依赖。`BREEZE_CODE` 指向[固定的未修改源码](https://github.com/breezeblue-ai/breeze-tts/tree/daa6cb2efe5471f09369229f322d20bb956cb3c3)，`QWEN_CODE` 指向上文的 12 Hz 语音分词器。要求原始分片、分词器、配置和解码器都在本地。MPS 上按段独立执行文本编码，避免拼成不同长度的填充批次时目标文本向量发生异常。生成部分使用上游 BF16 模型和原生采样，整句音频使用同一来源的 FP32 解码器。

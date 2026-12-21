@@ -260,10 +260,24 @@ def replay(args):
 
 def order_effect(original, rotated):
     """Check the effect of batch position with no changes to weights or precision."""
-    folders = original, rotated
+    return _execution_effect(original, rotated, padding=False)
+
+
+def padding_effect(original, padded):
+    """Compare right padding while keeping batch order and all scored positions fixed."""
+    return _execution_effect(original, padded, padding=True)
+
+
+def _execution_effect(original, other, *, padding):
+    folders = original, other
     infos = [json.loads((f / "teacher.json").read_bytes()) for f in folders]
     stage_data = [t.pop("stages") for t in infos]
     shifts = [t.pop("batch_shift", 0) for t in infos]
+    alignments = [t.pop("row_alignment", 1) for t in infos]
+    if padding and shifts[0] != shifts[1]:
+        raise ValueError("Padding study must use the same batch shift")
+    if (padding and alignments != [1, 128]) or (not padding and alignments[0] != alignments[1]):
+        raise ValueError("Unexpected row alignment for the selected control")
     reference = infos[0]
     if (
         reference != infos[1]
@@ -276,16 +290,25 @@ def order_effect(original, rotated):
         torch=reference["torch"],
         precision=reference["precision"],
         shifts=shifts,
+        alignments=alignments,
         traces_sha256=reference["traces_sha256"],
         stages={},
     )
     for stage in STAGES:
         files = [folder / (stage + ".npz") for folder in folders]
         meta = [t[stage].copy() for t in stage_data]
+        for spec, alignment in zip(meta, alignments, strict=True):
+            n, width, hidden = spec["shape"]
+            if alignment not in (1, 128) or min(n, width, hidden) < 1:
+                raise ValueError("Invalid recorded execution dimensions")
+            step = alignment // math.gcd(n, alignment)
+            expected = [n, width + (-width % step), hidden]
+            if spec.pop("execution_shape", spec["shape"]) != expected:
+                raise ValueError("Mismatched execution dimensions")
         if any(m.pop("sha256") != digest(f) for m, f in zip(meta, files, strict=True)) or meta[0] != meta[1]:
             raise ValueError("Incomplete or mismatched teacher cache")
         spec = meta[0]
-        if (shifts[0] - shifts[1]) % spec["shape"][0] == 0:
+        if not padding and (shifts[0] - shifts[1]) % spec["shape"][0] == 0:
             raise ValueError("Use a nontrivial shift for each stage")
         rows = output["stages"][stage] = {}
         with np.load(files[0], allow_pickle=False) as a, np.load(files[1], allow_pickle=False) as b:
@@ -337,7 +360,13 @@ def main():
     p = modes.add_parser("order")
     for name in ("original", "rotated", "output"):
         p.add_argument("--" + name, type=Path, required=True)
+    p = modes.add_parser("padding")
+    for name in ("original", "padded", "output"):
+        p.add_argument("--" + name, type=Path, required=True)
     args = parser.parse_args()
+    if args.action == "padding":
+        write(args.output, padding_effect(args.original, args.padded))
+        return
     if args.action == "order":
         write(args.output, order_effect(args.original, args.rotated))
         return

@@ -90,6 +90,18 @@ def write(path, data):
     stage.replace(path)
 
 
+def power_monitor(executable, target):
+    if __package__:
+        from .power import Monitor
+    else:
+        # An isolated driver may be exercising an older, installed wheel.
+        # Do not put the new SDK checkout ahead of that wheel on sys.path.
+        import runpy
+
+        Monitor = runpy.run_path(str(Path(__file__).with_name("power.py")))["Monitor"]
+    return Monitor(executable, target)
+
+
 def measure(engine, voice, text, seed, options, wav):
     times = []
     samples = 0
@@ -193,11 +205,7 @@ def run(args, *, experiment=None):
 
     monitor = nullcontext()
     if args.macmon:
-        if __package__:
-            from .power import Monitor
-        else:
-            from power import Monitor
-        monitor = Monitor(args.macmon, root / f"power-{serial}.jsonl")
+        monitor = power_monitor(args.macmon, root / f"power-{serial}.jsonl")
     with monitor, Memory() as memory:
         started = CLOCK()
         with streamvox.TTSEngine(

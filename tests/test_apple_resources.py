@@ -63,3 +63,17 @@ def test_no_duplicate_samples_across_restart_and_timing_windows(tmp_path):
     assert output["rtf_total"] == pytest.approx(0.4)
     assert output["power"] is None
     assert output["peak"]["mlx_peak_mib"] == 211 and output["peak"]["peak_mib"] == 129
+
+
+def test_power_monitor_is_available_when_an_isolated_legacy_wheel_runs_the_driver():
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    script = Path(__file__).resolve().parents[1] / "tools" / "apple_eval" / "generate.py"
+    command = (
+        "import runpy,sys; ns = runpy.run_path(sys.argv[1]); "
+        "watch = ns['power_monitor'](None, None); "
+        "assert type(watch).__name__ == 'Monitor' and 'streamvox' not in sys.modules"
+    )
+    subprocess.run([sys.executable, "-I", "-c", command, str(script)], check=True)

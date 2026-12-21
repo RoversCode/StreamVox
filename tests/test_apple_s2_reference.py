@@ -116,6 +116,24 @@ def test_rotation_check_requires_the_same_reference_and_distinct_positions(tmp_p
     assert metrics["logits"]["kl"]["mean"] > 0
     with pytest.raises(ValueError, match="shift"):
         comparison.order_effect(original, snapshot("unchanged", 2, 0))
+    padded = snapshot("padded", 0, 0)
+    file = padded / "teacher.json"
+    meta = json.loads(file.read_bytes())
+    meta["row_alignment"] = 128
+    for layer in meta["stages"].values():
+        layer["execution_shape"] = [2, 64, 2]
+    file.write_text(json.dumps(meta))
+    padding = comparison.padding_effect(original, padded)
+    assert padding["alignments"] == [1, 128]
+    assert padding["stages"]["s2_slow"]["logits"]["exact"] == 2
+    with pytest.raises(ValueError, match="alignment"):
+        comparison.order_effect(original, padded)
+    with pytest.raises(ValueError, match="shift"):
+        comparison.padding_effect(moved, padded)
+    meta["stages"]["s2_fast"]["execution_shape"] = [2, 66, 2]
+    file.write_text(json.dumps(meta))
+    with pytest.raises(ValueError, match="execution"):
+        comparison.padding_effect(original, padded)
     with pytest.raises(ValueError, match="cache"):
         (moved / "s2_fast.npz").write_bytes(b"incomplete")
         comparison.order_effect(original, moved)

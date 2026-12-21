@@ -25,7 +25,8 @@ PROFILES = {
 }
 
 
-def _panel(file, folder):
+def review_panel(file, folder):
+    """Validate a paired recording collection and return the review data and source paths."""
     if folder.name not in PROFILES:
         raise ValueError("Unknown evaluation collection")
     name, language, source, method = PROFILES[folder.name]
@@ -112,7 +113,7 @@ def build(inputs, out):
     panels = []
     sources = {}
     for file, folder in inputs:
-        row, files = _panel(file, folder)
+        row, files = review_panel(file, folder)
         if row["name"] in [r["name"] for r in panels] or sources.keys() & files.keys():
             raise ValueError("Overlapping evaluation collections")
         panels.append(row)
