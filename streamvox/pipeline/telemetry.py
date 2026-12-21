@@ -20,6 +20,7 @@ class StreamTelemetry:
         vocoder_ms: 声码器线程累计解码耗时（毫秒）。
         prefix_cache_hit: 本次请求是否命中了 KV 前缀缓存。
         active_adapters: 本次请求实际激活的适配器标识元组。
+        packet_schedule_ms: 已知的计划分包时长，最后一项重复到句尾。空元组表示未知。
     """
 
     prefill_ms: float = 0.0
@@ -32,6 +33,7 @@ class StreamTelemetry:
     vocoder_ms: float = 0.0
     prefix_cache_hit: bool = False
     active_adapters: tuple[str, ...] = ()
+    packet_schedule_ms: tuple[float, ...] = ()
 
     @property
     def rtf(self) -> float:
@@ -54,4 +56,5 @@ class StreamTelemetry:
             "vocoder_ms": self.vocoder_ms,
             "prefix_cache_hit": self.prefix_cache_hit,
             "active_adapters": list(self.active_adapters),
+            "packet_schedule_ms": list(self.packet_schedule_ms),
         }

@@ -1547,3 +1547,23 @@ def test_first_chunk_can_be_released_before_steady_lookahead():
                 assert generated == [0, 1, 2, 3, 4]
         finally:
             pipe.close()
+
+
+def test_causal_opening_preserves_frames_flush_and_reset():
+    """分包只改变交付时机。短尾部、取消后重用不能漏帧或复用上一句的打包状态。"""
+    from streamvox.pipeline.chunking import ChunkPolicy, ChunkScheduler
+
+    policy = ChunkPolicy(steady_frames=4, first_chunk_frames=2, second_chunk_frames=2, second_chunk_count=5)
+    scheduler = ChunkScheduler(policy)
+    for frames in (17, 1, 9, 21):
+        scheduler.reset()
+        chunks = [c for i in range(frames) if (c := scheduler.push_frame(np.array([i]))) is not None]
+        if (last := scheduler.flush()) is not None:
+            chunks.append(last)
+        assert scheduler.flush() is None
+        np.testing.assert_array_equal(np.concatenate(chunks).ravel(), np.arange(frames))
+        if frames == 17:
+            assert [len(c) for c in chunks] == [2, 2, 2, 2, 2, 2, 4, 1]
+    for bad in (0, -1, 1.5, True, None):
+        with pytest.raises(ValueError):
+            ChunkPolicy(steady_frames=4, second_chunk_frames=2, second_chunk_count=bad)

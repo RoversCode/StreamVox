@@ -1148,10 +1148,15 @@ def test_early_close_cancellation_and_reverse_order_shutdown(tmp_path: Path) -> 
     }
 
     # 提前取首块后立刻关闭生成器，确认取消排空与 PrefixKVCache 状态安全收口。
-    gen = family.synthesize(rt, text="提前中止测试", voice=voice, mode="ref", seed=1)
+    timing = StreamTelemetry()
+    gen = family.synthesize(rt, text="提前中止测试", voice=voice, mode="ref", seed=1, telemetry=timing)
     first_chunk = next(gen)
     assert first_chunk.dtype == np.float32 and first_chunk.size > 0
+    # 播放端在第一包就需要扣除预填充，关闭生成器以后才提供就太迟了。
+    initial = (timing.prefill_ms, timing.first_chunk_ms)
     gen.close()
+    assert 0 < initial[0] <= initial[1]
+    assert initial == (timing.prefill_ms, timing.first_chunk_ms)
 
     # 随后发起新请求必须正常运行，证明未卡死在 _in_request 或 _request_lock。
     refs["stop_counter"]["calls"] = 3
