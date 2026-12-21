@@ -11,11 +11,12 @@ import argparse
 from itertools import combinations
 import json
 from pathlib import Path
+import re
 
 import numpy as np
 
 from .generate import write
-from .report import stats
+from .report import Store, stats
 
 FIELDS = (
     "cer",
@@ -52,6 +53,37 @@ def index(rows):
             raise ValueError("Failed or duplicated trial in paired grid")
         result[key] = row
     return result
+
+
+def paired_subset(baseline, candidate, cache):
+    """Compare a smaller complete panel to the same cells in a larger one.
+
+    This is an opt-in for an independently specified, nested benchmark. Never
+    take the intersection of two incomplete runs or reuse group metrics from
+    the larger experiment.
+    """
+    panels = [index(rows) for rows in (baseline, candidate)]
+    keys = [set(rows) for rows in panels]
+    for group in keys:
+        if not group or len(group) != np.prod([len({item[i] for item in group}) for i in range(4)]):
+            raise ValueError("Expected two complete panels")
+    if not (keys[0] < keys[1] or keys[1] < keys[0]):
+        raise ValueError("One complete panel must be a proper subset of the other")
+    selected = sorted(min(keys, key=len))
+    store = Store(cache)
+    result = []
+    for panel in panels:
+        rows = [dict(panel[k]) for k in selected]
+        for row in rows:
+            key = row.get("sha256")
+            if "speaker" not in row or not isinstance(key, str) or not re.fullmatch(r"[a-f0-9]{64}", key):
+                raise ValueError("Need a valid fingerprint and voice metrics for every recording")
+            store.open(key)
+            if key not in store.voices:
+                raise ValueError("Missing speaker embedding for matched subset")
+        store.group_metrics(rows)
+        result.append(rows)
+    return tuple(result)
 
 
 CHARACTER_RATES = (
@@ -149,6 +181,11 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--out", type=Path, required=True)
     p.add_argument(
+        "--subset-cache",
+        type=Path,
+        help="Opt into a complete nested panel, reloading voice features from this cache",
+    )
+    p.add_argument(
         "--moss-control",
         choices=("end_guard", "max_length"),
         help="A single policy change on the same MOSS checkpoint. Excluded from precision comparisons.",
@@ -171,7 +208,12 @@ def main():
     if ref["model"] != test["model"] or any(cfg[0][k] != cfg[1][k] for k in ("references", "corpus")):
         raise ValueError("Mismatched model, voices, corpus or sampling controls")
     policy = validate_policy(ref["model"], cfg, args.moss_control)
+    sizes = [len(a), len(b)]
+    if args.subset_cache:
+        a, b = paired_subset(a, b, args.subset_cache)
     report = crossed(a, b)
+    if args.subset_cache:
+        report["subset"] = dict(original_counts=sizes, recomputed_group_metrics=True)
     if policy:
         report["policy_change"] = policy
     if not all(key in report and report[key]["delta"]["n"] == len(a) for key in ("speaker", "utmos", "cer")):

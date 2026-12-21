@@ -149,3 +149,35 @@ def test_language_constrained_pass_keeps_automatic_results_separate(tmp_path):
     write(tmp_path / (sha + ".json"), dict(sha256="b" * 64, text=sentence))
     with pytest.raises(ValueError):
         force_reader(recordings, scores, tmp_path)
+
+
+def test_subset_recomputes_per_voice_metrics_and_binds_each_audio_file(tmp_path):
+    import numpy as np
+    from tools.apple_eval.evidence import paired_subset, crossed
+
+    folder = tmp_path / "features"
+    folder.mkdir()
+    for i, v in enumerate([[1, 0], [0, 1], [1, 0]]):
+        name = f"{i:064x}"
+        np.savez(folder / (name + ".npz"), voice=np.array(v, float), pitch=[], parts=[])
+        (folder / (name + ".json")).write_text("{}")
+    large = [dict(r, role_similarity=0.75, sha256=f'{r["ix"]:064x}') for r in sample()]
+    small = [r for r in large if r["ix"] != 2]
+    for x, y in [(large, small), (small, large)]:
+        left, right = paired_subset(x, y, tmp_path)
+        report = crossed(left, right)
+        assert report["n"] == 12
+        assert report["role_similarity"]["reference"]["mean"] == 0
+        assert report["role_similarity"]["candidate"]["mean"] == 0
+    assert all(r["role_similarity"] == 0.75 for r in large)
+    broken = [dict(small[0], sha256="f" * 64), *small[1:]]
+    for x, y in [
+        (large, large),
+        (large, small[:-1]),
+        (large[:-1], small),
+        (large, [dict(r, ix=9) if r["ix"] == 0 else r for r in small]),
+        (large, broken),
+        (large, [dict(small[0], sha256="../x"), *small[1:]]),
+    ]:
+        with pytest.raises(ValueError):
+            paired_subset(x, y, tmp_path)
