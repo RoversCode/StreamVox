@@ -21,7 +21,7 @@ StreamVox 自有代码采用 Apache-2.0。安装包（wheel）提供代码和原
 
 ## Apple Silicon 模型变体
 
-Apple 专用变体使用[固定清单](../streamvox/assets/apple-models.json)中的独立仓库。下文的 GGUF 配套说明适用于通用包。Apple 变体的转换改动保存在模型目录的 NOTICE 和 manifest.json。S2-Pro 和 StreamVox 24k Dual Apple 均只供研究与非商业使用。
+Apple 专用变体使用[固定清单](../streamvox/assets/apple-models.json)中的独立仓库。下文的 GGUF 配套说明适用于通用包。Apple 变体的转换改动保存在模型目录的 NOTICE 和 manifest.json。StreamVox 44k Dual Apple 和 StreamVox 24k Dual Apple 均只供研究与非商业使用。
 
 **Built with Fish Audio**。参见 [S2-Pro 模型许可副本](../third_party/licenses/s2-pro-model.txt)。
 
@@ -29,9 +29,11 @@ Apple 专用变体使用[固定清单](../streamvox/assets/apple-models.json)中
 
 ## Breeze TTS 2
 
-该模型采用固定检查点 `3e28c5151381a722f1d8661b4118c298caa77aa4`，转换实现参考源码提交 `daa6cb2efe5471f09369229f322d20bb956cb3c3`。主干和深度解码器保存为 Q8_0 GGUF，其余组件保存为 FP32 ONNX。[检查点](https://huggingface.co/BreezeBlue/breeze-tts-2/tree/3e28c5151381a722f1d8661b4118c298caa77aa4) · [参考源码](https://github.com/breezeblue-ai/breeze-tts/tree/daa6cb2efe5471f09369229f322d20bb956cb3c3)
+该模型采用固定检查点 `3e28c5151381a722f1d8661b4118c298caa77aa4`，转换实现参考源码提交 `daa6cb2efe5471f09369229f322d20bb956cb3c3`。通用包的主干和深度解码器保存为 Q8_0 GGUF，其余组件保存为 FP32 ONNX。Apple 专用包保留 BF16 主干和深度权重，参考音编解码使用 FP32。[检查点](https://huggingface.co/BreezeBlue/breeze-tts-2/tree/3e28c5151381a722f1d8661b4118c298caa77aa4) · [参考源码](https://github.com/breezeblue-ai/breeze-tts/tree/daa6cb2efe5471f09369229f322d20bb956cb3c3)
 
-该检查点把源码许可与模型许可分开。`LICENSE` 保存源码的 Apache-2.0 条款，`MODEL_LICENSE` 保存模型权重、衍生模型和自托管输出的研究与非商业使用条款，`NOTICE` 保存归属说明。FP32、BF16 和 Q8_0 描述的是数值存储方式，这些转换后的模型继续适用同一模型许可。再分发时保留对应的法律文件。
+通用包把源码许可与模型许可分开。`LICENSE` 保存源码的 Apache-2.0 条款，`MODEL_LICENSE` 保存模型权重、衍生模型和自托管输出的研究与非商业使用条款，`NOTICE` 保存归属说明。FP32、BF16 和 Q8_0 描述的是数值存储方式，这些转换后的模型继续适用同一模型许可。再分发时保留对应的法律文件。
+
+Apple 包同样随附模型许可及归属说明。SDK 提供本机研究和个人非商业评测所需的加载接口，模型许可第 1.7、3、4、5 节分别说明商业用途、分发和使用限制。产品部署、对外提供应用或 API 服务、商业内容制作等场景需先取得权利方书面授权。参考音需要具备充分的权利和许可，模仿真人音色还需取得本人明确有效的同意。请阅读[许可全文](../third_party/licenses/24k-dual-model.txt)。
 
 ## S2-Pro
 

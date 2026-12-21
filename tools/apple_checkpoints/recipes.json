@@ -1,6 +1,7 @@
 {
   "breeze-tts-2-gguf": {
-    "expected_manifest_sha256": "9413c97a0562486dec56da76e14f371ce406751d5f757876d670a72b065843d4",
+    "expected_manifest_sha256": "d92f479dcc18de20af334fa6c31738dadf8a45584f3255a694c19c59fe1f1287",
+    "fp32_dac": true,
     "license": {
       "LICENSE": "f158b88cd51473925e1ce8c39f4c7c9e419304ad71371896c4ff18fa1351dca2"
     },
@@ -16,15 +17,15 @@
     "mode": "bf16"
   },
   "qwen3-tts-clone-0.6b-gguf": {
-    "expected_manifest_sha256": "25bc6d91e1aab40ca2d82fca0ab0a877ff98b6aa5c308612843e2fade395d103",
+    "expected_manifest_sha256": "cadc3eeb1e63182efedc5907ad2f68609c269c36b49e54e09fcc3fa96370dc0c",
     "mimi": true,
-    "mode": "bf16-indexed-stream",
+    "mode": "bf16-indexed-stream32",
     "speaker": true
   },
   "qwen3-tts-clone-1.7b-gguf": {
-    "expected_manifest_sha256": "c1ad77aeabf921a69097aa230374eb56e10e1f501b0dd9688902e7744acf47de",
+    "expected_manifest_sha256": "68e289736a796fcdf4d29b0359e0b7e3841a338761db8d38cdebf3c504959dd6",
     "mimi": true,
-    "mode": "bf16-indexed-stream",
+    "mode": "bf16-indexed-stream32",
     "speaker": true
   },
   "s2-pro-4b-gguf": {
@@ -40,7 +41,8 @@
     "mode": "q8"
   },
   "voxcpm2-gguf": {
-    "expected_manifest_sha256": "7ede2613cffcbd49c2b0cac01898fb56592357b2941cc4b0c4e6fecb92a0b49d",
+    "expected_manifest_sha256": "7236c542a98a4e99456fc2d7848638373441dc33fa017802d8d89f12f5c73e7f",
+    "fp32_dac": true,
     "mode": "q8-reference"
   }
 }

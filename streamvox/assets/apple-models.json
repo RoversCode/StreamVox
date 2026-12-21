@@ -57,10 +57,217 @@
       ]
     },
     {
+      "model_id": "breeze-tts-2-gguf",
+      "repository": "ChengHee/StreamVox-24k-Dual-Apple",
+      "revision": "0e2e10568f56788db84b92cd6217266bdc0aec34",
+      "manifest_sha256": "d92f479dcc18de20af334fa6c31738dadf8a45584f3255a694c19c59fe1f1287",
+      "min_memory_mib": 12288,
+      "min_working_mib": 6800,
+      "requires": [
+        "bfloat-simd"
+      ],
+      "format": "streamvox.apple.1",
+      "precision": "BF16 MLX, reversible depth weights + FP32 Mimi and decoder",
+      "min_sdk": "3.1.0",
+      "size_bytes": 6291335238,
+      "files": [
+        {
+          "path": "MODEL_LICENSE",
+          "size_bytes": 18719,
+          "sha256": "f158b88cd51473925e1ce8c39f4c7c9e419304ad71371896c4ff18fa1351dca2"
+        },
+        {
+          "path": "NOTICE",
+          "size_bytes": 1045,
+          "sha256": "ba1c395035827fada4cb4a0ef93d0adf75a596095991ca7bfdb3d5d517a89957"
+        },
+        {
+          "path": "ckpt/breeze_audio.npy",
+          "size_bytes": 134414464,
+          "sha256": "04148031222db7bf3a295e606f595b9ef8b8967e21cc7ed1815aa71b0f270055"
+        },
+        {
+          "path": "ckpt/breeze_backbone-0000.safetensors",
+          "size_bytes": 234929504,
+          "sha256": "092e11d11212c2e97c62f8fcaf21d01b421d4ea54133038bcd4914600e845b04"
+        },
+        {
+          "path": "ckpt/breeze_backbone-0001.safetensors",
+          "size_bytes": 251677032,
+          "sha256": "e6d2face72abd2253834130299b721b36febfd651b0f4919a45a18cf204864cc"
+        },
+        {
+          "path": "ckpt/breeze_backbone-0002.safetensors",
+          "size_bytes": 251686192,
+          "sha256": "9b2f6bf1abd8e7f7f56674407f9c9fc47c0d58c5862870d58a008fca5ddf0ac7"
+        },
+        {
+          "path": "ckpt/breeze_backbone-0003.safetensors",
+          "size_bytes": 251677032,
+          "sha256": "b46756c6d90cb71dc8600c5f985f8ffa1fd166346e58cc187d6a9a2177c32791"
+        },
+        {
+          "path": "ckpt/breeze_backbone-0004.safetensors",
+          "size_bytes": 251686168,
+          "sha256": "bf22447e39723b41cc7f69bfcc02e943b479d3022b0a1949e563219b9a2ad6f2"
+        },
+        {
+          "path": "ckpt/breeze_backbone-0005.safetensors",
+          "size_bytes": 251677056,
+          "sha256": "75558f80672521025b7eefdc90272c3b533eab3e0b3bd46ce0e05e31560b8476"
+        },
+        {
+          "path": "ckpt/breeze_backbone-0006.safetensors",
+          "size_bytes": 251686216,
+          "sha256": "66e1c797b0a1f028851ff0d3d9f2be5023d1ffc5ff6c5f8c29fc3eda0516012e"
+        },
+        {
+          "path": "ckpt/breeze_backbone-0007.safetensors",
+          "size_bytes": 251677056,
+          "sha256": "6253fc78d99bb108c0127b8faa1e987a4e99586ece0802547a41ae0bf5923a33"
+        },
+        {
+          "path": "ckpt/breeze_backbone-0008.safetensors",
+          "size_bytes": 251686216,
+          "sha256": "035e0f2861789f1103b7d2260238c5b1c6a1eb0a011b79f65a8abd32a59c9567"
+        },
+        {
+          "path": "ckpt/breeze_backbone-0009.safetensors",
+          "size_bytes": 251677056,
+          "sha256": "125afa3e7bc05a260103038bbca76779d9260d7152894a0a748ca1ffae69a7f6"
+        },
+        {
+          "path": "ckpt/breeze_backbone-0010.safetensors",
+          "size_bytes": 251686216,
+          "sha256": "3b57500938b4448ba5a5f9b43cf3eec24bd10f3ebbb8e51ed4b58a52532d3c19"
+        },
+        {
+          "path": "ckpt/breeze_backbone-0011.safetensors",
+          "size_bytes": 75497712,
+          "sha256": "cbe6753c7efc4e77fffe179d584ab43f29102bbf87ad354693a81dc56d0eb49a"
+        },
+        {
+          "path": "ckpt/breeze_backbone.mlx.json",
+          "size_bytes": 5356,
+          "sha256": "21b901525aeb239779b72f2c3fe518e3e86c3813cf5de76d8eb70fc7036ab9ed"
+        },
+        {
+          "path": "ckpt/breeze_conditioner.npy",
+          "size_bytes": 8388736,
+          "sha256": "b8d48401d7e492bb59a10967711db558d6f7e635e8495cd8f52fbc66e002c912"
+        },
+        {
+          "path": "ckpt/breeze_decoder-0000.safetensors",
+          "size_bytes": 267401400,
+          "sha256": "2328d29845cf6f334f5b972b8162c5208bab1fea47e3c5f1c2d2d84a7aa6d07c"
+        },
+        {
+          "path": "ckpt/breeze_decoder-0001.safetensors",
+          "size_bytes": 188729508,
+          "sha256": "2a975e11b48360fa1c6f40d37972a6d046c865a0a956e252fb260df2a699c00e"
+        },
+        {
+          "path": "ckpt/breeze_decoder.mlx.json",
+          "size_bytes": 7884,
+          "sha256": "34aa5b6d4ed17166b718aa39817673423d1cd8d8a8cea80a42bf2fc9b42ffb52"
+        },
+        {
+          "path": "ckpt/breeze_depth-0000.safetensors",
+          "size_bytes": 257698160,
+          "sha256": "93558c839c4f2a20eb6500804304b56efdd3e20486fcc838f7a05fb112f7e9e9"
+        },
+        {
+          "path": "ckpt/breeze_depth-0001.safetensors",
+          "size_bytes": 255326648,
+          "sha256": "19decd4f1216fc9caaa5f2e42bff587d14868b4292c95e71a692f3b4ecbc4f07"
+        },
+        {
+          "path": "ckpt/breeze_depth-0002.safetensors",
+          "size_bytes": 123644568,
+          "sha256": "81c6bd95b41429635cd37fbb7cda73c09ce78cfd8e7c7c2d8855a835ceaea71f"
+        },
+        {
+          "path": "ckpt/breeze_depth.mlx.json",
+          "size_bytes": 2772,
+          "sha256": "267655d9916b71d776f07f653ceb42c290c17ebddd0aa7922b5fbeebc1e06c86"
+        },
+        {
+          "path": "ckpt/breeze_lookup.npy",
+          "size_bytes": 604012160,
+          "sha256": "f3e3658aea85c9e5224c7b3afa93589e61f3f9afa75e4c70f727ad9c9912e53d"
+        },
+        {
+          "path": "ckpt/breeze_text-0000.safetensors",
+          "size_bytes": 252550608,
+          "sha256": "9805d2c1f150ca4de5c98ee238d432b44f6d88eb06461558e52e29f31bcce684"
+        },
+        {
+          "path": "ckpt/breeze_text-0001.safetensors",
+          "size_bytes": 236625376,
+          "sha256": "db8071ed07dd5945d6a493d181c94a7f5019a57d6350ec0e51ce0cda02fe3da3"
+        },
+        {
+          "path": "ckpt/breeze_text-0002.safetensors",
+          "size_bytes": 266107272,
+          "sha256": "bf3c9d16eabb21df1e4b328ac4b651d659442e5c1ba996fe53a2c0ca106e6e97"
+        },
+        {
+          "path": "ckpt/breeze_text-0003.safetensors",
+          "size_bytes": 264934800,
+          "sha256": "54bae17692fbb340c3c3e7dc2dc6e624494ff7bfeba9c8faa263c737fa238fde"
+        },
+        {
+          "path": "ckpt/breeze_text-0004.safetensors",
+          "size_bytes": 252541320,
+          "sha256": "26a874e5180ba9bfb8fde7ce75b37a7792ff6a0c6f94f2d7ba9efee050e9e357"
+        },
+        {
+          "path": "ckpt/breeze_text-0005.safetensors",
+          "size_bytes": 128043792,
+          "sha256": "3953f3cd76ce479a6b4aace439c1982b9d5c758719898804f612be7f51b14b56"
+        },
+        {
+          "path": "ckpt/breeze_text.mlx.json",
+          "size_bytes": 3685,
+          "sha256": "e9b93b1022d60526335ce27b0e5ee54c13bf3b429c2d793a728ff1cbad585b18"
+        },
+        {
+          "path": "ckpt/codec_metadata.json",
+          "size_bytes": 5496,
+          "sha256": "49ff4e5f41b3f3c3d044bef0ae80a3a3257268d702d474d06026f755d906ee74"
+        },
+        {
+          "path": "ckpt/config.json",
+          "size_bytes": 10149,
+          "sha256": "d33a1f6d18212cad919b2f5d98c9648d69dac7aa95eb3ec0987de116fefd71cb"
+        },
+        {
+          "path": "ckpt/mimi_encoder-0000.safetensors",
+          "size_bytes": 190213752,
+          "sha256": "f1c7a679ba7b732502146c3a8d0a6714609aefd96e978f293df56f3ddb50790b"
+        },
+        {
+          "path": "ckpt/mimi_encoder.mlx.json",
+          "size_bytes": 7026,
+          "sha256": "8a3571f0d844c2d07ef63f664c1e11846a0a27eee460476486ac943a7b0842d9"
+        },
+        {
+          "path": "ckpt/tokenizer.json",
+          "size_bytes": 33386945,
+          "sha256": "d3ec9ac3eb2392389b9f5112e85d8b43316494addb587ba7b7a9d61eac23af96"
+        },
+        {
+          "path": "third_party/Qwen/LICENSE",
+          "size_bytes": 10141,
+          "sha256": "c8858a5a76440bbca484e134cf7df46385d090dd18b2c58e650f939258802e5b"
+        }
+      ]
+    },
+    {
       "model_id": "moss-tts-nano-onnx",
       "repository": "ChengHee/StreamVox-MOSS-TTS-Nano-Apple",
-      "revision": "77946dc1d28e1a7e8ea7efe7c39fe4df197de1f7",
-      "manifest_sha256": "9f776f13c141e9c3b07bc5b7c3ebf60f76c5034eff8ac4680126f86af8eefd20",
+      "revision": "a74c4d258c150678e60b537dc95d77ded065ae6f",
+      "manifest_sha256": "dd88597d49090a4ca2b3e57a860b5fed174de0257339ccd38299b4c2c961be99",
       "min_memory_mib": 8192,
       "min_working_mib": 1250,
       "requires": [
@@ -69,7 +276,7 @@
       "format": "streamvox.apple.1",
       "precision": "BF16 / FP32 Metal",
       "min_sdk": "3.1.0",
-      "size_bytes": 323741556,
+      "size_bytes": 323741689,
       "files": [
         {
           "path": "LICENSE",
@@ -78,8 +285,8 @@
         },
         {
           "path": "NOTICE",
-          "size_bytes": 891,
-          "sha256": "7968fcdb4cae737320f0c033b44b916ca657e633663ec86087d898120d88d9e9"
+          "size_bytes": 1015,
+          "sha256": "c02952b7bb44dd70f5f2cdf685c7c6061bf7d50e2115baf4c9afe1240216424f"
         },
         {
           "path": "ckpt/MOSS-Audio-Tokenizer-Nano-ONNX/codec_browser_onnx_meta.json",
@@ -88,8 +295,8 @@
         },
         {
           "path": "ckpt/MOSS-TTS-Nano-100M-ONNX/browser_poc_manifest.json",
-          "size_bytes": 470720,
-          "sha256": "803716e58b71fe2a770af1495ca74797d38c181b41cfeeaf9e524adc15910a20"
+          "size_bytes": 470729,
+          "sha256": "18bfd166f375d99724670d288690ec0f4305ed1cad342a860f96e9ac37b6f8d3"
         },
         {
           "path": "ckpt/MOSS-TTS-Nano-100M-ONNX/tokenizer.model",
@@ -126,15 +333,15 @@
     {
       "model_id": "qwen3-tts-clone-0.6b-gguf",
       "repository": "ChengHee/StreamVox-Qwen3-TTS-0.6B-Apple",
-      "revision": "be3aeefd8d13a37ba692e2fd9a53a9a67887494a",
-      "manifest_sha256": "5976ef4b13f4edf3ff28cd0e6f9f08c2d9900f0a9dd9ea686129cc935dd93154",
+      "revision": "3603b1aa9a2c2fdc3880e1e5c41cd0c915f8643d",
+      "manifest_sha256": "cadc3eeb1e63182efedc5907ad2f68609c269c36b49e54e09fcc3fa96370dc0c",
       "min_memory_mib": 8192,
-      "min_working_mib": 2500,
+      "min_working_mib": 3100,
       "requires": [],
       "format": "streamvox.apple.1",
-      "precision": "F16 GGUF + FP32 Metal predictor + causal MLX",
+      "precision": "BF16 indexed losslessly + FP32 projections and decoder",
       "min_sdk": "3.1.0",
-      "size_bytes": 1929596058,
+      "size_bytes": 2215186323,
       "files": [
         {
           "path": "LICENSE",
@@ -143,8 +350,8 @@
         },
         {
           "path": "NOTICE",
-          "size_bytes": 886,
-          "sha256": "c0b69271970ad0354da699026cc2b438aea4b4da5e55cc439517eb5697ef22ca"
+          "size_bytes": 1070,
+          "sha256": "66df42ae25b78b947603af0347b9cea8ffb62e9b48a5f774dfffe98845bccf72"
         },
         {
           "path": "ckpt/clone_0.6B/embeddings/codec_embedding_0.npy",
@@ -228,38 +435,73 @@
         },
         {
           "path": "ckpt/clone_0.6B/embeddings/text_embedding_projected.npy",
-          "size_bytes": 311165056,
-          "sha256": "b4ad124980adcfb2d6dcf34d8daea47e81575f4bb67074be21d109cf86372f32"
+          "size_bytes": 622329984,
+          "sha256": "1f0a0fc962359950a1bf88a4bae998c962cdd32670dc122bc9df0c178faa1475"
         },
         {
-          "path": "ckpt/clone_0.6B/qwen3_tts_predictor.f16.gguf",
-          "size_bytes": 283834720,
-          "sha256": "bd07bb8e5aaea35fb56e0f4063d3ad5982634c8a08084289e3c896c8da5ab75b"
+          "path": "ckpt/mimi_encoder-0000.safetensors",
+          "size_bytes": 190213752,
+          "sha256": "f1c7a679ba7b732502146c3a8d0a6714609aefd96e978f293df56f3ddb50790b"
         },
         {
-          "path": "ckpt/clone_0.6B/qwen3_tts_speaker_encoder.fp16.onnx",
-          "size_bytes": 18152822,
-          "sha256": "1539186fc7b581ab02e9870fbe3f50d754f99740ccf811a0fa228592df05c598"
-        },
-        {
-          "path": "ckpt/clone_0.6B/qwen3_tts_talker.f16.gguf",
-          "size_bytes": 893732032,
-          "sha256": "a337a66b2cc5ce7be077c84f2494cf7452ebc41f56e9086e26b953accbe31ba7"
-        },
-        {
-          "path": "ckpt/qwen3_tts_codec_encoder.fp16.onnx",
-          "size_bytes": 113984170,
-          "sha256": "6bc038660d6b076e76c9ccecc0147c67e40b86c0ff81f5fb96ac558c3fe05ecd"
+          "path": "ckpt/mimi_encoder.mlx.json",
+          "size_bytes": 7027,
+          "sha256": "0743c2242bbe0fa809913e77781e3521cfeab9ef86d77c83dcbf36ef6e4bfb99"
         },
         {
           "path": "ckpt/qwen_decoder-0000.safetensors",
-          "size_bytes": 228075626,
-          "sha256": "f633b7742b2d12cd8319e204f112cbd9bbfb2efb74d2841c33e9140a2a9031c0"
+          "size_bytes": 267383364,
+          "sha256": "34e7b7032311a7f7a049b353e1863c62c5841f9e323615730193c40e1be25f2e"
+        },
+        {
+          "path": "ckpt/qwen_decoder-0001.safetensors",
+          "size_bytes": 188748760,
+          "sha256": "a157a6c221fbb09c117b8cf99019c6c3cd57c58d05e70cff1939f98a67d1be2b"
         },
         {
           "path": "ckpt/qwen_decoder.mlx.json",
-          "size_bytes": 7386,
-          "sha256": "fed1e8e729b3f772e1baa0fac6d794d6c586bb677f8e49dbc24b9a3769b555f7"
+          "size_bytes": 7520,
+          "sha256": "4ae4fb520fc8ff335defacb49e8dec265becf6d937c0bef858c1c6c0d3366b8c"
+        },
+        {
+          "path": "ckpt/qwen_predictor-0000.safetensors",
+          "size_bytes": 168647928,
+          "sha256": "0083b0484977ce8d5801bcdf174d456f770aa391732e2b2995b0ba4cac88fcc8"
+        },
+        {
+          "path": "ckpt/qwen_predictor.mlx.json",
+          "size_bytes": 1143,
+          "sha256": "d9f8e9f8830a53e4a51fce522529b2c90e378abe34a4e9bc23647716560b11d7"
+        },
+        {
+          "path": "ckpt/qwen_talker-0000.safetensors",
+          "size_bytes": 265052472,
+          "sha256": "f07bcf20ab6875a4fd31db496366cab70cdf9daec10d247095a3aa2470892dd3"
+        },
+        {
+          "path": "ckpt/qwen_talker-0001.safetensors",
+          "size_bytes": 265044272,
+          "sha256": "acef864c3b2ea8626d0d0369ee68150fda3bb541fa468a7c6ae260ef0dda9e9e"
+        },
+        {
+          "path": "ckpt/qwen_talker-0002.safetensors",
+          "size_bytes": 149382552,
+          "sha256": "98853e32d66d913b0e50ee1c4a5f7b0d5b4a1c8a577e551001f9f71b1053b269"
+        },
+        {
+          "path": "ckpt/qwen_talker.mlx.json",
+          "size_bytes": 5343,
+          "sha256": "cb4aee5d6aa93345f0bb60017458bdaec336dd19790cbd4918f3bfbdb5dad4b0"
+        },
+        {
+          "path": "ckpt/speaker_encoder-0000.safetensors",
+          "size_bytes": 17714152,
+          "sha256": "918649d09185393a62087d31fe0a5e7daf5c9e73cc1537010ada6f821261f04c"
+        },
+        {
+          "path": "ckpt/speaker_encoder.mlx.json",
+          "size_bytes": 3624,
+          "sha256": "b453130fbeacfc3315afd918b9ccde63e54cf83c8d5c6ab7ee099f0514d4a841"
         },
         {
           "path": "ckpt/tokenizer.json",
@@ -271,15 +513,15 @@
     {
       "model_id": "qwen3-tts-clone-1.7b-gguf",
       "repository": "ChengHee/StreamVox-Qwen3-TTS-1.7B-Apple",
-      "revision": "4f268282fe72a5bf5a89e9bc1043151b121de2b1",
-      "manifest_sha256": "7ecf039ffd8e367fca0ed7b8430d7f61a9979332ae1cbded03537ed6231098b1",
+      "revision": "03c3792bb5a005f6e1f2edfa2d3f4500bd43eaf7",
+      "manifest_sha256": "68e289736a796fcdf4d29b0359e0b7e3841a338761db8d38cdebf3c504959dd6",
       "min_memory_mib": 12288,
-      "min_working_mib": 4450,
+      "min_working_mib": 5050,
       "requires": [],
       "format": "streamvox.apple.1",
-      "precision": "F16 GGUF + FP32 Metal predictor + causal MLX",
+      "precision": "BF16 indexed losslessly + FP32 projections and decoder",
       "min_sdk": "3.1.0",
-      "size_bytes": 4287818103,
+      "size_bytes": 4548478513,
       "files": [
         {
           "path": "LICENSE",
@@ -288,8 +530,8 @@
         },
         {
           "path": "NOTICE",
-          "size_bytes": 886,
-          "sha256": "d6967fba4ff7cb9e7d8d58e084c22f6b3c0431792992f0d0fb7254f0b8c41e41"
+          "size_bytes": 1070,
+          "sha256": "c361c90393cb5c830c8853e709897d1b7f323a461af2699e7e8a56e5512b6653"
         },
         {
           "path": "ckpt/clone_1.7B/embeddings/codec_embedding_0.npy",
@@ -377,6 +619,81 @@
           "sha256": "6c53ae3585ab8ae95373761d234a7c72a7bf0cd026f2163e04098c639dbe65b2"
         },
         {
+          "path": "ckpt/clone_1.7B/embeddings/predictor_embedding_1.npy",
+          "size_bytes": 8388736,
+          "sha256": "bf9bb36879e934b0e38af495b9eb9ea6ab1285ce3286d324664cb97132c93c19"
+        },
+        {
+          "path": "ckpt/clone_1.7B/embeddings/predictor_embedding_10.npy",
+          "size_bytes": 8388736,
+          "sha256": "8eb247aafc9df5a1bd4554b13e3ec2e993c98020d8cdad61f9793d57d9aeecb4"
+        },
+        {
+          "path": "ckpt/clone_1.7B/embeddings/predictor_embedding_11.npy",
+          "size_bytes": 8388736,
+          "sha256": "bec0952e3944d512663f519d3c8599b9a67603e3db03c0c56fd4be19a58fd26c"
+        },
+        {
+          "path": "ckpt/clone_1.7B/embeddings/predictor_embedding_12.npy",
+          "size_bytes": 8388736,
+          "sha256": "5f5ba2dc3d78bb427ce96251f4b4893ba18512329d16514ef83775cc6538b966"
+        },
+        {
+          "path": "ckpt/clone_1.7B/embeddings/predictor_embedding_13.npy",
+          "size_bytes": 8388736,
+          "sha256": "e226639e2b60742aed832ab259d1e2fa28abee94d0db79bd4a9932a6a2b67690"
+        },
+        {
+          "path": "ckpt/clone_1.7B/embeddings/predictor_embedding_14.npy",
+          "size_bytes": 8388736,
+          "sha256": "c5b17bc92971373a7d1bd0d0b885b09ae979b85ecb5323404c9085cffceb91a1"
+        },
+        {
+          "path": "ckpt/clone_1.7B/embeddings/predictor_embedding_15.npy",
+          "size_bytes": 8388736,
+          "sha256": "d420e1143014ab2c001993b3c1f03b69499485819b207a00347b7bed8f0c1fc1"
+        },
+        {
+          "path": "ckpt/clone_1.7B/embeddings/predictor_embedding_2.npy",
+          "size_bytes": 8388736,
+          "sha256": "3006b356acb005b5a27fd98b457c6fd2ecdc3ad8043486cd97577ad746539259"
+        },
+        {
+          "path": "ckpt/clone_1.7B/embeddings/predictor_embedding_3.npy",
+          "size_bytes": 8388736,
+          "sha256": "d559a0c5baa0e8b4917b2881b7799abe848c97219276dd4ffac306b372302f77"
+        },
+        {
+          "path": "ckpt/clone_1.7B/embeddings/predictor_embedding_4.npy",
+          "size_bytes": 8388736,
+          "sha256": "23762a85a316a113f62f9391cec717385e787dd001cc1b02111da98894463ed8"
+        },
+        {
+          "path": "ckpt/clone_1.7B/embeddings/predictor_embedding_5.npy",
+          "size_bytes": 8388736,
+          "sha256": "13c3c75f52350b13d378aadc35d1b2e39b0718da72e0e54e22c69abdbaa1b0b9"
+        },
+        {
+          "path": "ckpt/clone_1.7B/embeddings/predictor_embedding_6.npy",
+          "size_bytes": 8388736,
+          "sha256": "c8335f5379dc8ca208b11bdc9a7461a30a0cbe125eddb55a013a1910dd00c955"
+        },
+        {
+          "path": "ckpt/clone_1.7B/embeddings/predictor_embedding_7.npy",
+          "size_bytes": 8388736,
+          "sha256": "1670ffe96dd7082e2a7c93d0e3bbdcff680001e436398e6d4146f2a2b316e1d2"
+        },
+        {
+          "path": "ckpt/clone_1.7B/embeddings/predictor_embedding_8.npy",
+          "size_bytes": 8388736,
+          "sha256": "104d094887b0e20e9b8ae41df334afca4cbe722551b401035f8b2c0da4c5a8fc"
+        },
+        {
+          "path": "ckpt/clone_1.7B/embeddings/predictor_embedding_9.npy",
+          "size_bytes": 8388736,
+          "sha256": "f23955bd4520f38566cacf4e520f56a993122c66bb72e3211d2d253b2414778f"
+        },
+        {
           "path": "ckpt/clone_1.7B/embeddings/proj_bias.npy",
           "size_bytes": 4224,
           "sha256": "6c9534469070a22f1a46cedfbe13ded62f2f97a6d8715b7a505ddbd20023421a"
@@ -388,38 +705,103 @@
         },
         {
           "path": "ckpt/clone_1.7B/embeddings/text_embedding_projected.npy",
-          "size_bytes": 622329984,
-          "sha256": "e77cdc117a8cc0ce7f16c30ff13b60fa18fd9a83ca8005b1d4cecb1eca7506c6"
+          "size_bytes": 1244659840,
+          "sha256": "7e9d2e03533b4787916b26550e918dab87d409f14859d3025b79abd9977000ae"
         },
         {
-          "path": "ckpt/clone_1.7B/qwen3_tts_predictor.f16.gguf",
-          "size_bytes": 283834720,
-          "sha256": "0e1607baf489bf126cf55f6d02fd547ef20821b3c8951a5369d1ad1bfc19d15e"
+          "path": "ckpt/mimi_encoder-0000.safetensors",
+          "size_bytes": 190213752,
+          "sha256": "f1c7a679ba7b732502146c3a8d0a6714609aefd96e978f293df56f3ddb50790b"
         },
         {
-          "path": "ckpt/clone_1.7B/qwen3_tts_speaker_encoder.fp16.onnx",
-          "size_bytes": 24443091,
-          "sha256": "d373c09cfb8d2dce58421a13ff288e77cc31c9b1061f0fcce89e1614f232d288"
-        },
-        {
-          "path": "ckpt/clone_1.7B/qwen3_tts_talker.f16.gguf",
-          "size_bytes": 2844316864,
-          "sha256": "1ff077ffbc7573be3cdd0a9e7074cbb34000d106ca33ee052b936ad7ab8396a1"
-        },
-        {
-          "path": "ckpt/qwen3_tts_codec_encoder.fp16.onnx",
-          "size_bytes": 113984170,
-          "sha256": "6bc038660d6b076e76c9ccecc0147c67e40b86c0ff81f5fb96ac558c3fe05ecd"
+          "path": "ckpt/mimi_encoder.mlx.json",
+          "size_bytes": 7027,
+          "sha256": "0743c2242bbe0fa809913e77781e3521cfeab9ef86d77c83dcbf36ef6e4bfb99"
         },
         {
           "path": "ckpt/qwen_decoder-0000.safetensors",
-          "size_bytes": 228075626,
-          "sha256": "f633b7742b2d12cd8319e204f112cbd9bbfb2efb74d2841c33e9140a2a9031c0"
+          "size_bytes": 267383364,
+          "sha256": "34e7b7032311a7f7a049b353e1863c62c5841f9e323615730193c40e1be25f2e"
+        },
+        {
+          "path": "ckpt/qwen_decoder-0001.safetensors",
+          "size_bytes": 188748760,
+          "sha256": "a157a6c221fbb09c117b8cf99019c6c3cd57c58d05e70cff1939f98a67d1be2b"
         },
         {
           "path": "ckpt/qwen_decoder.mlx.json",
-          "size_bytes": 7386,
-          "sha256": "fed1e8e729b3f772e1baa0fac6d794d6c586bb677f8e49dbc24b9a3769b555f7"
+          "size_bytes": 7520,
+          "sha256": "4ae4fb520fc8ff335defacb49e8dec265becf6d937c0bef858c1c6c0d3366b8c"
+        },
+        {
+          "path": "ckpt/qwen_predictor-0000.safetensors",
+          "size_bytes": 168647928,
+          "sha256": "db31481dd9b72c11442e278353098d74169f1851436341116e8db909b9791081"
+        },
+        {
+          "path": "ckpt/qwen_predictor.mlx.json",
+          "size_bytes": 1143,
+          "sha256": "5d50c18c95bbff39300c9681f0bab0241f39c751af7ef35d22d5647466245e5b"
+        },
+        {
+          "path": "ckpt/qwen_talker-0000.safetensors",
+          "size_bytes": 250560960,
+          "sha256": "c108d3871eeebcec5e715bee3ad24aa1f0e0a4ec7a0aa1373812822a1b39ad6b"
+        },
+        {
+          "path": "ckpt/qwen_talker-0001.safetensors",
+          "size_bytes": 256432864,
+          "sha256": "a0fb436b8036e4e2de3aee15b4b9f922276ffbb32807c8dcd696bdff96880374"
+        },
+        {
+          "path": "ckpt/qwen_talker-0002.safetensors",
+          "size_bytes": 263912608,
+          "sha256": "6f0bf55d12c02d2d908551bd76c37b67accb62ee5288b3d07f4e01fd8ba57b07"
+        },
+        {
+          "path": "ckpt/qwen_talker-0003.safetensors",
+          "size_bytes": 250544504,
+          "sha256": "ccd4a977be373c17675b7e44425cb3465eaddfdad6895358aad6b73e792fcf83"
+        },
+        {
+          "path": "ckpt/qwen_talker-0004.safetensors",
+          "size_bytes": 256432920,
+          "sha256": "78a3e0a15e6482f7eb6c32023e0b10931f535a58f0268032e768b6ca6797b9d0"
+        },
+        {
+          "path": "ckpt/qwen_talker-0005.safetensors",
+          "size_bytes": 263912608,
+          "sha256": "083797887496913f17a171c444442dd700f8ea13912351673d037926cf070ccc"
+        },
+        {
+          "path": "ckpt/qwen_talker-0006.safetensors",
+          "size_bytes": 250544504,
+          "sha256": "7c1f36c272251e1629763a2b185d9fb1d1d1d4882b517b9d614bc38ab60e0dc5"
+        },
+        {
+          "path": "ckpt/qwen_talker-0007.safetensors",
+          "size_bytes": 256432920,
+          "sha256": "876d90fd662a64ed855eb598121880395e616d712cc62ba8e78ee3745cd4290e"
+        },
+        {
+          "path": "ckpt/qwen_talker-0008.safetensors",
+          "size_bytes": 119360384,
+          "sha256": "2524729bcc2b15eb27045ba3b088730c45ce51ca5db232ba9173a558d9cbfb73"
+        },
+        {
+          "path": "ckpt/qwen_talker.mlx.json",
+          "size_bytes": 6141,
+          "sha256": "4b4076a21452d0cbfd1ba55d2f240b6ba345ccd9192ad6823cca78cc85b694af"
+        },
+        {
+          "path": "ckpt/speaker_encoder-0000.safetensors",
+          "size_bytes": 24007656,
+          "sha256": "96756421b2695d4b5d5739c81e290276a803693e6a49e7d9b2330c51d5b71c7c"
+        },
+        {
+          "path": "ckpt/speaker_encoder.mlx.json",
+          "size_bytes": 3624,
+          "sha256": "40cd44c32cba6282b452589c7988784c7594c51ebe58d635a7f31df0598bbe4c"
         },
         {
           "path": "ckpt/tokenizer.json",
@@ -429,19 +811,234 @@
       ]
     },
     {
+      "model_id": "s2-pro-4b-gguf",
+      "repository": "ChengHee/StreamVox-44k-Dual-Apple",
+      "revision": "c3413c5ef09366efa338b507a514461701c46fd5",
+      "manifest_sha256": "eee0e691a5b924564e18510f9dbc57dc926440dc5110f098c97aece7b2eb5979",
+      "min_memory_mib": 16384,
+      "min_working_mib": 7900,
+      "requires": [],
+      "format": "streamvox.apple.1",
+      "precision": "calibrated 8-bit MLX, FP16 heads, FP32 DAC",
+      "min_sdk": "3.1.0",
+      "size_bytes": 7275915051,
+      "files": [
+        {
+          "path": "LICENSE",
+          "size_bytes": 10360,
+          "sha256": "aa7d9206e9d710590987a3636934f643529c00cd490323594e6206aaa0c32d80"
+        },
+        {
+          "path": "NOTICE",
+          "size_bytes": 762,
+          "sha256": "3b4524af1b9ea16536ff55c0eda2a1657a50cf649bfe21560e99757f36a432ce"
+        },
+        {
+          "path": "ckpt/codec_true_streaming_meta.json",
+          "size_bytes": 3785,
+          "sha256": "513da3a6dd8ef1686693dba62d413dbe08a5c943abb7f8ec0161ac23fb5eff35"
+        },
+        {
+          "path": "ckpt/embeddings/codebook_embeddings.npy",
+          "size_bytes": 209715328,
+          "sha256": "7fb9a50283294d38490753c0a281b22f67109b02a5aae35945ec01eb85d58150"
+        },
+        {
+          "path": "ckpt/embeddings/fast_embeddings.npy",
+          "size_bytes": 20971648,
+          "sha256": "729031e44ef9811ab88f0d437b15499f92a1c102b520347e057c1951a94189ad"
+        },
+        {
+          "path": "ckpt/embeddings/text_embeddings.npy",
+          "size_bytes": 797573248,
+          "sha256": "d8cf7f162da161c9a2f064b844fec0879061059d4f27672b5432f7309f36ee27"
+        },
+        {
+          "path": "ckpt/s2_decoder-0000.safetensors",
+          "size_bytes": 260048792,
+          "sha256": "4a12dd733e3fd040f9abe87658da0fc7264ba5da30d78b0ef91e200e1a9793a2"
+        },
+        {
+          "path": "ckpt/s2_decoder-0001.safetensors",
+          "size_bytes": 243271272,
+          "sha256": "582c94f81624c7084ecd75676113a4d1895ba34524573fb81611cc0c7e84722e"
+        },
+        {
+          "path": "ckpt/s2_decoder-0002.safetensors",
+          "size_bytes": 260105744,
+          "sha256": "d6bcccad05b33e101708a0c5fcb8834316cbb37e416f6c1eec3d21b85e5f8c4d"
+        },
+        {
+          "path": "ckpt/s2_decoder-0003.safetensors",
+          "size_bytes": 58003764,
+          "sha256": "9a1e5b96be0377615ff7cb40c9f3619c4180835dcbc8fe0764dbdd8dec3264e9"
+        },
+        {
+          "path": "ckpt/s2_decoder.mlx.json",
+          "size_bytes": 9335,
+          "sha256": "73f6ebd9e958c8375584b5f92d954631d462b5787494c39f89946c2f598a98f7"
+        },
+        {
+          "path": "ckpt/s2_encoder-0000.safetensors",
+          "size_bytes": 268437320,
+          "sha256": "16da6ac55d3227910b3f101ad78b3a29d5c9688330d88821246a9a07c7ff3972"
+        },
+        {
+          "path": "ckpt/s2_encoder-0001.safetensors",
+          "size_bytes": 264243104,
+          "sha256": "33e80e14e990f188a89560125d20b5e31cecd6e6960e341af115960a35add0ee"
+        },
+        {
+          "path": "ckpt/s2_encoder-0002.safetensors",
+          "size_bytes": 265608520,
+          "sha256": "f5a4453e2197732f0c0178a4043e5b465a20c10ce05d2677e0b5cfdde42cd8a1"
+        },
+        {
+          "path": "ckpt/s2_encoder-0003.safetensors",
+          "size_bytes": 30727792,
+          "sha256": "8b3602ed6035509d9be1750da6f0b3326580d0ee256953d393011fcef4eb94d5"
+        },
+        {
+          "path": "ckpt/s2_encoder.mlx.json",
+          "size_bytes": 13359,
+          "sha256": "9f36226bfa3709abd10a49bb98084655a4f01c15dc48cd3ceae4ffc91737b744"
+        },
+        {
+          "path": "ckpt/s2_fast-0000.safetensors",
+          "size_bytes": 265781888,
+          "sha256": "f8fe017c021569dbf4135a4d976891931fa1df0a6401f64af337195a678750ce"
+        },
+        {
+          "path": "ckpt/s2_fast-0001.safetensors",
+          "size_bytes": 209404808,
+          "sha256": "e3fe25b52db281dcf00f287f90e2f463a2245f0cddc6a81d4103ed4f70359703"
+        },
+        {
+          "path": "ckpt/s2_fast.mlx.json",
+          "size_bytes": 1188,
+          "sha256": "f1c4920606909357963de8a16bb68afd28a45b35cf850c1bec56ceed92678051"
+        },
+        {
+          "path": "ckpt/s2_slow-0000.safetensors",
+          "size_bytes": 265788976,
+          "sha256": "7d07d8e863be3251a2de95bd68fe44debe29fedd151be3ae2281cfb270d8b1e9"
+        },
+        {
+          "path": "ckpt/s2_slow-0001.safetensors",
+          "size_bytes": 238908184,
+          "sha256": "3174e1d3126834d9e7ba2404a13073fd80537e4dbb4908db02313874f830d978"
+        },
+        {
+          "path": "ckpt/s2_slow-0002.safetensors",
+          "size_bytes": 227106280,
+          "sha256": "0498e0cb1c2be1e0796e41fca2894475a0a1ad46a747325c431522a0d077b2a7"
+        },
+        {
+          "path": "ckpt/s2_slow-0003.safetensors",
+          "size_bytes": 227106304,
+          "sha256": "ec6f3c47b72a87ce84481b04fe645f0330ce5bf5b20897cf0b031686f576be5f"
+        },
+        {
+          "path": "ckpt/s2_slow-0004.safetensors",
+          "size_bytes": 227106304,
+          "sha256": "8d32fc4b0b8084029ec2b473fd4ba884588b7e87e132b74076413abf428d3654"
+        },
+        {
+          "path": "ckpt/s2_slow-0005.safetensors",
+          "size_bytes": 227106304,
+          "sha256": "dd17724053a77d0dc461ee603f9469394e9def2f825c368b246fd79ca99a79d2"
+        },
+        {
+          "path": "ckpt/s2_slow-0006.safetensors",
+          "size_bytes": 227106304,
+          "sha256": "c5971b7410c2a306c7837beb06d1d149629846105ee650fa68e7171b193a4a87"
+        },
+        {
+          "path": "ckpt/s2_slow-0007.safetensors",
+          "size_bytes": 227106304,
+          "sha256": "1a8ef5670af4f4f935bec5ea2ca06129e709717887a240bb46039e1246e640a0"
+        },
+        {
+          "path": "ckpt/s2_slow-0008.safetensors",
+          "size_bytes": 227106304,
+          "sha256": "1ce9dff2537b2d3494e8b789134a5738bcc37e28f49a3cd1b810a76cfd0ec389"
+        },
+        {
+          "path": "ckpt/s2_slow-0009.safetensors",
+          "size_bytes": 227106304,
+          "sha256": "3aafd8df35f4d18b2dc8ed961370f4adcccbe45707c6591133cbd36447a30f45"
+        },
+        {
+          "path": "ckpt/s2_slow-0010.safetensors",
+          "size_bytes": 227106304,
+          "sha256": "c281cef13c3d5944e199e5483cedeeb3422a9c9f6d4aeaef16992588bde53c2d"
+        },
+        {
+          "path": "ckpt/s2_slow-0011.safetensors",
+          "size_bytes": 227106304,
+          "sha256": "5be1aeb1071417896f3fccb3fd472de53b2778c29b0d17a2ad5ff7c793cb0d0b"
+        },
+        {
+          "path": "ckpt/s2_slow-0012.safetensors",
+          "size_bytes": 227106304,
+          "sha256": "e47ac46a6e9788b1e153b114395898cd5dedc19b8fa5058cb5f3e5186087c0ff"
+        },
+        {
+          "path": "ckpt/s2_slow-0013.safetensors",
+          "size_bytes": 227106304,
+          "sha256": "3bb098f14dfae1ff01a267d249ff972b4d2f8d2adf2130cf6cc292d8ab874f02"
+        },
+        {
+          "path": "ckpt/s2_slow-0014.safetensors",
+          "size_bytes": 227106304,
+          "sha256": "9e00c0e512d1eaede101e83b7cefa1ebc207067b459ba82d3ddaa5641b72683e"
+        },
+        {
+          "path": "ckpt/s2_slow-0015.safetensors",
+          "size_bytes": 227106304,
+          "sha256": "1e5c5b22c7cbec89b5b2535835da4ac4e93ecd7e647043e4623ed4d9c8ddcb0d"
+        },
+        {
+          "path": "ckpt/s2_slow-0016.safetensors",
+          "size_bytes": 227106304,
+          "sha256": "67190332ae49b38b27398a4d16fba950cfc868ea235f117cc134d3adc9b952a5"
+        },
+        {
+          "path": "ckpt/s2_slow-0017.safetensors",
+          "size_bytes": 197603584,
+          "sha256": "287b1ebc70f315a5c1eaee8abef37073b554e59a588c7e2ce59ca84b399d4090"
+        },
+        {
+          "path": "ckpt/s2_slow.mlx.json",
+          "size_bytes": 9050,
+          "sha256": "0a525b6ee84d09806f03a4905842f4d99f2a8d0996a2579107d4894cebc310ca"
+        },
+        {
+          "path": "ckpt/tokenizer/tokenizer.json",
+          "size_bytes": 12217872,
+          "sha256": "f24e08099d45a8adf3f52f5f0b03276e433bb9d689bb15fcbcc48ce58744588b"
+        },
+        {
+          "path": "ckpt/tokenizer/tokenizer_config.json",
+          "size_bytes": 860832,
+          "sha256": "b8d149343ae425b0da67e6708686aceb51be7815d9792f265fc12ff04d5e9856"
+        }
+      ]
+    },
+    {
       "model_id": "voxcpm2-gguf",
       "repository": "ChengHee/StreamVox-VoxCPM2-Apple",
-      "revision": "aedc479dd67b1ef4c9260259c8dce65aa3ce5485",
-      "manifest_sha256": "39cc3ac44a77dffc3d9ac7abcb991e5493da562e600bb78ca16c0f3ab5407441",
+      "revision": "220084c30192f741c32652412f991b3a8f283a68",
+      "manifest_sha256": "7236c542a98a4e99456fc2d7848638373441dc33fa017802d8d89f12f5c73e7f",
       "min_memory_mib": 8192,
-      "min_working_mib": 3200,
+      "min_working_mib": 3456,
       "requires": [
         "bfloat-simd"
       ],
       "format": "streamvox.apple.1",
-      "precision": "Q8_0 GGUF + BF16/FP32 MLX",
+      "precision": "Q8_0 GGUF + FP32 AudioVAE + BF16/FP32 MLX",
       "min_sdk": "3.1.0",
-      "size_bytes": 3458473920,
+      "size_bytes": 3645940664,
       "files": [
         {
           "path": "LICENSE",
@@ -450,8 +1047,8 @@
         },
         {
           "path": "NOTICE",
-          "size_bytes": 792,
-          "sha256": "76b8a8d8fade5118dc7653505cd88070ec0ed5cb393795affb0f23472099d6b4"
+          "size_bytes": 967,
+          "sha256": "597fb4770d6fb2c4be57a9c92e30b44d7bdf43dd235b58c4a05598fad8712778"
         },
         {
           "path": "ckpt/asset/enc_to_lm_proj.bias.npy",
@@ -565,23 +1162,23 @@
         },
         {
           "path": "ckpt/vox_decoder-0000.safetensors",
-          "size_bytes": 91515394,
-          "sha256": "39fbe0a2d570a6eeddac8653fc8387e303443df0585cbb5b65a7556de715d12c"
+          "size_bytes": 182956260,
+          "sha256": "2f0d6737c2ef999fc5a6388c16c284bc547634d14ed110d4c786789a68b06eeb"
         },
         {
           "path": "ckpt/vox_decoder.mlx.json",
-          "size_bytes": 5715,
-          "sha256": "d69b04551a6cae35c3b9051ae3900b25555df53223d16196f6a31062524e677b"
+          "size_bytes": 5740,
+          "sha256": "c60f1ed72a4df2d84eb2021a63846f379abc7cf0b2df7ff6e772aee8ce92f5c0"
         },
         {
           "path": "ckpt/vox_encoder-0000.safetensors",
-          "size_bytes": 96085424,
-          "sha256": "c213cbc837063f12a4edfe24da7abb63fb3c3ff6667a49e72a4803bd3bf9a774"
+          "size_bytes": 192111088,
+          "sha256": "6e510d16b17ea6001536e457cfb41cc285d0a1cd6b4821aa7ccfb0a979510427"
         },
         {
           "path": "ckpt/vox_encoder.mlx.json",
-          "size_bytes": 3533,
-          "sha256": "898bb5295637cc25357d56a337ad4266d09b793d4f2d3d60075c2c44a991d92f"
+          "size_bytes": 3547,
+          "sha256": "bbd21e6ebe4f262edbcfecd90a3dc760f3637b0579d183c98f145a653cca1e4c"
         },
         {
           "path": "ckpt/vox_locdit-0000.safetensors",

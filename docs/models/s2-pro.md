@@ -6,7 +6,7 @@ S2-Pro 是一款 4B 级别的多说话人语音模型，输出 44.1 kHz 单声�
 
 > **许可提醒**：权重适用 **Fish Audio Research License（2026-03-07）**，研究与非商业使用按原条款执行，**商业用途需另行获得 Fish Audio 书面许可**。Built with Fish Audio。完整条款见 [模型许可与来源](../model-licenses.md#s2-pro)。
 
-在符合条件的 Apple Silicon 设备上，3.1 首次按名称安装会选择 [S2-Pro Apple 权重](https://www.modelscope.cn/models/ChengHee/StreamVox-S2-Pro-Apple)。MLX 在 GPU 上运行两级生成网络和流式声码器，保留全部十个码本。16 GB M5 可以较早收到第一段 PCM，持续生成仍慢于播放。长句建议预合成。已有通用目录的处理与 LoRA 支持范围见 [macOS 指南](../macos.md)。
+在符合条件的 Apple Silicon 设备上，3.1 首次按名称安装会选择 [StreamVox 44k Dual Apple](https://www.modelscope.cn/models/ChengHee/StreamVox-44k-Dual-Apple)。MLX 在 GPU 上运行两级生成网络和流式声码器，保留全部十个码本。16 GB M5 可以较早收到第一段 PCM，持续生成仍慢于播放。长句建议预合成。已有通用目录的处理与 LoRA 支持范围见 [macOS 指南](../macos.md)。
 
 ## 1. 支持语言与内联控制
 
