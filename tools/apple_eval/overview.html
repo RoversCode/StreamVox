@@ -56,9 +56,9 @@ time:{
  extra:[["samples_hot","热请求数",0],["load_s","新进程加载",2,"秒"],["first_request_ms","首次请求首包",0,"ms"],["play_p95_ms","起播 P95",0,"ms"],["play_p99_ms","起播 P99",0,"ms"],["late80","缓冲后有缺口",0,"句"],["onset_ms","预计首响中位",0,"ms"],["onset_p95_ms","首响 P95",0,"ms"],["onset_p99_ms","首响 P99",0,"ms"],["post_gate_late80","静音处理后有缺口",0,"句"],["silent","未检测到声音",0,"句"]]
 },
 resource:{
- intro:"MLX 峰值和进程内存可能重叠，请勿相加。GPU 利用率和功耗来自全机采样，包含同时运行的其他应用。单位音频能耗表示合成一秒语音期间 GPU 消耗的能量。",
+ intro:"各项内存可能重叠，请勿相加。GPU 在用内存、活跃率和功耗来自全机采样，包含其他应用。采样间隔内可能有更高峰值。单位音频能耗表示合成一秒语音期间 GPU 消耗的能量。",
  fields:[["size_bytes","权重包",2,"GiB",1/1073741824],["mlx_mib","MLX 峰值",2,"GiB",1/1024],["gpu_active","GPU 活跃",1,"%",100],["gpu_w","GPU 平均",2,"W"],["gpu_j_per_audio_s","每秒音频",2,"J"]],
- extra:[["physical_mib","进程物理占用",0,"MiB"],["rss_mib","进程 RSS",0,"MiB"],["coverage","功耗采样覆盖",1,"%",100]]
+ extra:[["physical_mib","进程物理占用",0,"MiB"],["rss_mib","进程 RSS",0,"MiB"],["device_gpu_median_mib","全机 GPU 在用中位",0,"MiB"],["device_gpu_peak_mib","全机 GPU 在用最高",0,"MiB"],["system_w","整机平均",2,"W"],["coverage","功耗采样覆盖",1,"%",100]]
 }};
 function metric(parent,row,field,bar){
  const [key,label,decimals,units,factor=1]=field;

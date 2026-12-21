@@ -129,3 +129,30 @@ def test_earliest_audible_frame_is_not_the_first_chunk_or_start_of_buffer(tmp_pa
         p.write_text(json.dumps(data))
         with pytest.raises(ValueError):
             export_row(tmp_path, tmp_path / "site", row)
+
+
+def test_observed_gpu_memory_is_device_wide_and_independent_of_mlx(tmp_path):
+    from tools.apple_eval.overview import export_row
+
+    row = fake(tmp_path)["experiments"][0]
+    row.pop("listen")
+    p = tmp_path / "resources" / "run.json"
+    data = json.loads(p.read_bytes())
+
+    def exported():
+        return export_row(tmp_path, tmp_path / "site", row)
+
+    assert exported()["device_gpu_peak_mib"] is None
+    memory = dict(p50=1280 << 20, max=2100 << 20)
+    data["power"] = dict(gpu_mem_in_use=memory, sys_power=dict(time_mean=11.5))
+    p.write_text(json.dumps(data))
+    report = exported()
+    assert report["device_gpu_peak_mib"] == 2100
+    assert report["device_gpu_median_mib"] == 1280
+    assert report["mlx_mib"] == 1200 and report["physical_mib"] == 1250
+    assert report["system_w"] == 11.5
+    for value in [-1, 1100 << 20, "1e9", float("inf")]:
+        memory["max"] = value
+        p.write_text(json.dumps(data))
+        with pytest.raises(ValueError):
+            exported()

@@ -50,6 +50,17 @@ def _onset(summary, n):
     return onset, late, silent
 
 
+def _device_memory(power):
+    """Whole-GPU samples during synthesis, separate from process and MLX counters."""
+    memory = power.get("gpu_mem_in_use")
+    if not memory:
+        return None, None
+    values = memory.get("p50"), memory.get("max")
+    if not all(type(x) in (int, float) and math.isfinite(x) for x in values) or not 0 <= values[0] <= values[1]:
+        raise ValueError("Malformed GPU memory samples")
+    return values[0] / 2**20, values[1] / 2**20
+
+
 def export_row(cache, root, spec):
     key = safe(spec["run"])
     model = safe(spec["model"])
@@ -83,6 +94,7 @@ def export_row(cache, root, spec):
     timing = measurements["hot"]["first_ms"]
     peak = measurements["peak"]
     power = measurements.get("power") or {}
+    typical, maximum = _device_memory(power)
     gpu = power.get("gpu_power") or {}
     activity = power.get("gpu_active_ratio") or {}
     return dict(
@@ -116,6 +128,9 @@ def export_row(cache, root, spec):
         physical_mib=peak.get("peak_mib"),
         mlx_mib=peak.get("mlx_peak_mib"),
         rss_mib=peak.get("peak_rss_mib"),
+        device_gpu_median_mib=typical,
+        device_gpu_peak_mib=maximum,
+        system_w=(power.get("sys_power") or {}).get("time_mean"),
         gpu_w=gpu.get("time_mean"),
         gpu_j_per_audio_s=gpu.get("measured_j_per_audio_s"),
         gpu_active=activity.get("time_mean"),
