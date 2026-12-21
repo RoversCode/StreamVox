@@ -10,6 +10,8 @@ import argparse
 import importlib.util
 import json
 import math
+import re
+import tempfile
 from pathlib import Path
 
 import numpy as np
@@ -61,6 +63,44 @@ def official(code, source):
     return model.float().eval().to("mps")
 
 
+def save_pair(folder, key, original, stream):
+    """Keep both reconstructions on the evaluation machine for offline listening."""
+    import soundfile as sf
+
+    if (
+        not re.fullmatch(r"[0-9a-f]{64}", key)
+        or stream.shape != original.shape
+        or stream.ndim != 1
+        or not stream.size
+        or stream.size % 7680
+        or not np.isfinite(original).all()
+        or not np.isfinite(stream).all()
+    ):
+        raise ValueError("Invalid VoxCPM2 listening pair")
+    files = {}
+    for name, signal in (("original", original), ("stream", stream)):
+        target = folder / name / (key + ".wav")
+        target.parent.mkdir(exist_ok=True, parents=True)
+        if target.parent.is_symlink():
+            raise ValueError("Expected a local audio folder")
+        pcm = np.clip(np.rint(signal * 32768), -32768, 32767).astype("<i2")
+        with tempfile.TemporaryDirectory(dir=target.parent) as staging:
+            temporary = Path(staging) / target.name
+            sf.write(temporary, pcm, 48000, subtype="PCM_16")
+            temporary.replace(target)
+        files[name] = digest(target)
+    return files
+
+
+def verify_pair(folder, key, files):
+    if not re.fullmatch(r"[0-9a-f]{64}", key) or not isinstance(files, dict):
+        raise ValueError("Invalid VoxCPM2 listening pair")
+    for name in ("original", "stream"):
+        path = folder / name / (key + ".wav")
+        if path.is_symlink() or not path.is_file() or digest(path) != files.get(name):
+            raise ValueError("Missing or changed listening pair")
+
+
 def run(args):
     import mlx.core as mx
     import soundfile as sf
@@ -95,6 +135,8 @@ def run(args):
                     row = json.loads(log.read_bytes())
                     if row["setup"] != meta or row["sha256"] != key:
                         raise ValueError("Refusing to compare different conditions")
+                    if args.listen:
+                        verify_pair(args.output, key, row.get("audio", {}))
                 else:
                     x, hz = sf.read(file, dtype="float32", always_2d=True)
                     g = math.gcd(hz, 16000)
@@ -119,6 +161,8 @@ def run(args):
                         encoder=score(patches.ravel(), candidate.ravel()),
                         **scores(y, z),
                     )
+                    if args.listen:
+                        row["audio"] = save_pair(args.output, key, y, z)
                     write(log, row)
                     del ref, y
                     if i % 5 == 4:
@@ -149,4 +193,5 @@ if __name__ == "__main__":
         p.add_argument("--" + key, type=Path, required=True)
     p.add_argument("--speech", type=Path, nargs="+", required=True)
     p.add_argument("--limit", type=int, default=240)
+    p.add_argument("--listen", action="store_true", help="Save private 48 kHz pairs in the output folder")
     run(p.parse_args())

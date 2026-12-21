@@ -474,6 +474,19 @@ python -m tools.apple_eval.codec_listen --cache "$CACHE/reconstruction" \
 
 本地盲听页在每项打分时记录是否播放过相应音轨。先评分后播放的记录只作笔记，重新盲评后方可计入汇总。网页无法确认听者是否听完每条音轨。导出的评分包含答案，请与未完成的听者分开保存。
 
+### VoxCPM2 的 48 kHz 重建对照
+
+准备 [VoxCPM2 的 AudioVAE 代码](https://github.com/OpenBMB/VoxCPM/blob/300e4260b509066151d623dc9c0aa922cf82232b/src/voxcpm/modules/audiovae/audio_vae_v2.py) 和已有授权的测试录音。VOX_VAE 指向该源文件，VOX 指向导出的原生包。测试按两个目录中的文件名排序，中英交替，默认各取 120 条。只在自己的设备中保留音频。
+
+~~~sh
+python -m tools.apple_eval.vox_codec --model "$VOX" --code "$VOX_VAE" --original "$ORIGINAL/vox" \
+    --speech "$RUN/asr-balanced" "$RUN/asr-librispeech" --limit 240 --listen --output "$CACHE/vox-audio"
+python -m tools.apple_eval.vox_listen --cache "$CACHE/vox-audio" \
+    --speech "$RUN/asr-balanced" "$RUN/asr-librispeech" --out "$LOCAL/vox-audio"
+~~~
+
+参考按钮播放输入原件。计算时将其重采样至 16 kHz，末尾补到完整的 160 毫秒声学块。上游 FP32 编码一次，分别执行上游整段解码及 MLX 流式解码。指标直接比较浮点波形，接缝窗口取边界前后各 256 个采样点。试听页校验原始录音和每段输出的 SHA-256、48 kHz 采样率与长度，两侧统一另存为 PCM16。浮点差异可能小于播放器中一个量化单位。此组不反映语言模型量化、参考音建模或扩散解码的变化。
+
 ### 隔离抽样随机数的影响
 
 PyTorch MPS 和 SDK 接受同一个种子时，抽到的数字仍然可能不同。为诊断跨框架差异，可复现 [PyTorch 2.12.1 单次多项式抽样的实现](https://github.com/pytorch/pytorch/blob/v2.12.1/aten/src/ATen/native/mps/operations/Distributions.mm)。沿完整词表依次生成独立指数随机数，将每个候选的概率除以相应随机数后取最大值。先用上游模型运行固定的两个种子，记录实际概率和选择，逐项验证随机数流，再把验证后的随机数交给开发版 MLX 对照。MLX 独立计算分数和语音，重放时无须访问上游生成结果。
