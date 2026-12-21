@@ -8,6 +8,7 @@ import mlx.core as mx
 import numpy as np
 
 from .precise import product
+from .voxcpm_attention import local_attention
 from .voxcpm_linear import linear, pack, supports_packed_weights
 from .checkpoint import is_checkpoint, load_component
 from .weights import read_weights
@@ -79,26 +80,11 @@ class _LocalTransformer:
             )
 
     def _transform(self, x):
-        batch, length, _ = x.shape
+        length = x.shape[1]
         cos, sin = self.cos[:length], self.sin[:length]
-
-        def rotate(h):
-            a, b = mx.split(h, 2, axis=-1)
-            return h * cos + mx.concatenate([-b, a], axis=-1) * sin
-
         for ln, qkv, out, post_ln, gate_up, down in self.layers:
             y = linear(mx.fast.rms_norm(x, ln, 1e-5), qkv)
-            heads = y.reshape(batch, length, 20, 128).transpose(0, 2, 1, 3)
-            q, k, v = mx.split(heads, [16, 18], axis=1)
-            # 局部注意力只有 5 或 11 个位置。显式保留 FP32 规约，避免短序列
-            # 回退至 TF32 矩阵乘法时影响声码和扩散轨迹。
-            q = rotate(q).reshape(batch, 2, 8, length, 128)
-            k = rotate(k)
-            score = mx.sum(q[..., None, :] * k[:, :, None, None, :, :], axis=-1) * (128**-0.5)
-            probabilities = mx.softmax(score, axis=-1, precise=True)
-            y = mx.sum(probabilities[..., None] * v[:, :, None, None, :, :], axis=-2)
-            y = y.reshape(batch, 16, length, 128)
-            x = x + linear(y.transpose(0, 2, 1, 3).reshape(batch, length, 2048), out)
+            x = x + linear(local_attention(y, cos, sin), out)
             gate, up = mx.split(linear(mx.fast.rms_norm(x, post_ln, 1e-5), gate_up), 2, axis=-1)
             x = x + linear(gate * mx.sigmoid(gate) * up, down)
         return mx.fast.rms_norm(x, self.norm, 1e-5)

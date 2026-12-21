@@ -568,3 +568,14 @@ python -m tools.apple_eval.asr_review \
 ~~~
 
 用浏览器打开本机的 `$PRIVATE/asr/index.html`。此目录含受语料使用条件约束的录音和转写，不能随 SDK 或聚合报告分发。短应答采集命令另附的无声测试行没有对应的语料原声，因此单独在分块测试报告里核验。
+
+### VoxCPM2 局部注意力融合
+
+该试验只需要已有的 BF16 语音历史和一个原生包。检查语言模型隐藏向量、扩散前缀与噪声种子相同的单步求解。每个历史取第一、中间及最后一个位置，取值重复时仅测一次。交替运行两种注意力，保持 10 步 CFM、引导 2.0 与全精度计算。比较每个声学块、停止分数及反馈嵌入的全部元素，遇到数值差异就中止。计时包含扩散、停止头、局部编码及投影。临时内存是该步 MLX 峰值减去启动时的活跃分配。
+
+~~~sh
+python -m tools.apple_eval.vox_probe capture --model "$VOX_BF16" --voices "$DATA/voices.json" --out "$CACHE/vox-lm"
+python -m tools.apple_eval.vox_attention --model "$VOX" --traces "$CACHE/vox-lm" --out "$CACHE/vox-attention.json"
+~~~
+
+局部网络的注意力长度只有 5 和 11。固定形状下一个 SIMD 组计算一行查询，直接从 QKV 投影读出旋转位置编码所需的两个半向量。每个线程只保存当前行，不再物化全头的五维乘积。累加顺序与固定版本 MLX 的 [FP32 softmax](https://github.com/ml-explore/mlx/blob/v0.33.0/mlx/backend/metal/kernels/softmax.h) 和[短列求和](https://github.com/ml-explore/mlx/blob/v0.33.0/mlx/backend/metal/kernels/reduction/reduce_col.h) 对齐。更新 MLX 和编译工具链后应重新运行单元测试和这个短对照。
