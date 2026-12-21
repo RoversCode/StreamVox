@@ -115,6 +115,10 @@ def measure(engine, voice, text, seed, options, wav):
                 continue
             if not times:
                 first = now
+                first_telemetry = getattr(engine, "last_telemetry", None)
+                prefill_at_first = getattr(first_telemetry, "prefill_ms", 0.0)
+                packet_ms = getattr(first_telemetry, "first_chunk_ms", 0.0)
+                schedule = tuple(getattr(first_telemetry, "packet_schedule_ms", ()))
             excess = max(excess, now - first - samples * 1000 / engine.sample_rate)
             samples += block.size
             times.append([round(now, 3), int(block.size)])
@@ -138,6 +142,8 @@ def measure(engine, voice, text, seed, options, wav):
         deficit_ms=round(excess, 2),
         clipped=float(np.mean(np.abs(x) >= 1)),
         prefill_ms=round(engine.last_telemetry.prefill_ms, 3),
+        packet_schedule_ms=list(schedule),
+        initial_decode_ms=round(max(0.0, packet_ms - prefill_at_first), 3),
         frames=int(engine.last_telemetry.frames_generated),
         chunks=times,
         sha256=digest(wav),

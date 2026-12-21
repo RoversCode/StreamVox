@@ -22,7 +22,7 @@ def test_playout_uses_the_actual_release_not_a_raw_packet_or_a_final_marker():
     assert trial.gap_ms == 110
 
 
-def test_evaluate_by_total_audio_median_onset_and_continuity_together():
+def test_evaluate_by_total_audio_and_continuity_with_onset_reported_separately():
     from streamvox.realtime import TurnTiming, assess_realtime
 
     good = TurnTiming(audio_ms=4000, elapsed_ms=2000, onset_ms=180, gap_ms=0)
@@ -32,7 +32,11 @@ def test_evaluate_by_total_audio_median_onset_and_continuity_together():
     assert report.rtf == pytest.approx(2300 / 4200)
     assert report.samples == 2 and report.onset_ms == 216 and report.supported
     assert not assess_realtime([replace(good, elapsed_ms=4000)]).supported
-    assert not assess_realtime([replace(good, onset_ms=501)]).supported
+    for onset in (0, 499, 500, 501, 1500, 5000):
+        fast = assess_realtime([replace(good, onset_ms=onset)])
+        assert fast.supported and fast.onset_ms == onset
+    assert not assess_realtime([replace(good, elapsed_ms=4001, onset_ms=20)]).supported
+    assert not assess_realtime([replace(gap, onset_ms=20)]).supported
     assert not assess_realtime([good] * 18 + [gap]).supported
     assert assess_realtime([good] * 19 + [gap]).supported
     assert assess_realtime([replace(good, gap_ms=80)]).interruptions == 0

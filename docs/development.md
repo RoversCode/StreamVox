@@ -4,7 +4,7 @@
 
 本页覆盖 StreamVox 从源码开发、分层测试、离线资产转换门禁到 Windows 发行归档的完整流程。开发环境运行 SDK 源码与单测，离线导出环境承载需要 Torch 的上游参考转换，发行环境从确定的源码提交构建归档，三者依赖边界相互独立。
 
-StreamVox 3.1.1 的 [Apple Silicon 构建](macos.md) 使用 Metal 和 MLX。以下 Windows 发行流程面向 **Windows x64 / CPython 3.12**，Python 模块以可读源码分发，平台标签固定为 **`cp312-none-win_amd64`**（`none` 表示无 CPython 扩展 ABI 依赖，`win_amd64` 对应随包分发的原生动态库）。源码归档（sdist）携带同一套 DLL，可在同类环境中直接重建 wheel。Linux x86_64 直接从仓库源码与 Linux `.so` 共享库运行。
+StreamVox 3.1.2 的 [Apple Silicon 构建](macos.md) 使用 Metal 和 MLX。以下 Windows 发行流程面向 **Windows x64 / CPython 3.12**，Python 模块以可读源码分发，平台标签固定为 **`cp312-none-win_amd64`**（`none` 表示无 CPython 扩展 ABI 依赖，`win_amd64` 对应随包分发的原生动态库）。源码归档（sdist）携带同一套 DLL，可在同类环境中直接重建 wheel。Linux x86_64 直接从仓库源码与 Linux `.so` 共享库运行。
 
 ## 仓库结构与分支策略
 
@@ -172,12 +172,12 @@ uv run --no-sync python -m streamvox.package_release --project-root . --python .
 uv run --no-sync python -m streamvox.release_matrix --project-root . --python .venv/Scripts/python.exe --source-commit <公开仓库40位提交> --native-cache .artifacts/native/b8683
 ```
 
-`package_release` 会核对解释器平台、要求 `--source-commit` 精确等于 `HEAD` 且无已跟踪未提交修改、经 `git archive` 导出干净源码至暂存目录、恢复固定原生 DLL 后执行 `python -m build --sdist --wheel --no-isolation`，并审计 Python 源码摘要、三种 llama 后端、许可材料与平台标签，最终产出 `streamvox-3.1.1-cp312-none-win_amd64.whl` 与 `streamvox-3.1.1.tar.gz`。
+`package_release` 会核对解释器平台、要求 `--source-commit` 精确等于 `HEAD` 且无已跟踪未提交修改、经 `git archive` 导出干净源码至暂存目录、恢复固定原生 DLL 后执行 `python -m build --sdist --wheel --no-isolation`，并审计 Python 源码摘要、三种 llama 后端、许可材料与平台标签，最终产出 `streamvox-3.1.2-cp312-none-win_amd64.whl` 与 `streamvox-3.1.2.tar.gz`。
 
 发布前检查与干净环境验收：
 
 ```powershell
-uv run --no-sync python -m twine check dist/windows-py312/3.1.1/artifacts/*
+uv run --no-sync python -m twine check dist/windows-py312/3.1.2/artifacts/*
 ```
 
 1. 在干净 Windows x64 CPython 3.12 环境中安装最终 wheel 及选定 ONNX 依赖组，核对导入路径、原生 DLL、依赖边界与示例入口；

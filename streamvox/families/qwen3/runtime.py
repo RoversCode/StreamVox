@@ -62,7 +62,7 @@ from .spec import (
     preprocess_qwen3_text,
 )
 from .talker import Qwen3Talker, TalkerPenaltyWindow, build_talker_sampling_params
-from .vocoder import Qwen3Vocoder, extract_vocoder_state_from_prompt_arrays
+from .vocoder import SAMPLES_PER_FRAME, Qwen3Vocoder, extract_vocoder_state_from_prompt_arrays
 
 
 def _read_env_positive_int(name: str) -> int:
@@ -896,7 +896,8 @@ class Qwen3Runtime:
 
         apple = self.precision is PrecisionPolicy.APPLE_MIXED
         causal = apple and getattr(self.vocoder, "causal", False)
-        if causal and first_chunk_frames is None:
+        short_opening = causal and first_chunk_frames is None
+        if short_opening:
             first_chunk_frames = 2
         if apple and first_chunk_frames is None:
             # 4 帧为预读区，另积累 3 帧用于首包播放。
@@ -904,8 +905,17 @@ class Qwen3Runtime:
         chunk_policy = ChunkPolicy(
             steady_frames=4 if apple else self.config.chunk_size,
             second_chunk_frames=2 if causal else None,
+            # 开头约一秒连续交付 160 ms，避免刚起播就等待第一个 320 ms 长包。
+            second_chunk_count=5 if short_opening else 1,
             first_chunk_frames=None if first_chunk_frames is None else int(first_chunk_frames),
         )
+        if causal and telemetry is not None and chunk_policy.second_chunk_frames is not None:
+            ms = 1000.0 * SAMPLES_PER_FRAME / self.sample_rate
+            telemetry.packet_schedule_ms = (
+                (chunk_policy.first_trigger_frames * ms,)
+                + (chunk_policy.second_chunk_frames * ms,) * chunk_policy.second_chunk_count
+                + (chunk_policy.steady_frames * ms,)
+            )
 
         # 非阻塞占用非重入请求锁，覆盖文本分词与多段生成全生命周期，防止关机竞态、并发重入与中途篡改 LoRA。
         self._acquire_request_lock("synthesize_stream")

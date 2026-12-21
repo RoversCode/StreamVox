@@ -947,6 +947,10 @@ class VoxCPM2GGUFRuntime:
                         if not first_chunk_recorded:
                             first_chunk_recorded = True
                             first_chunk_ms = (time.perf_counter() - request_started) * 1000.0
+                            # 让起播端在收到首包时就能从耗时中扣除一次性的提示预填充。
+                            if telemetry is not None:
+                                telemetry.first_chunk_ms = first_chunk_ms
+                                telemetry.prefill_ms = total_prefill_ms + float(seg_metrics["prefill_ms"])
                         yield audio_chunk
                 finally:
                     stream_iter.close()

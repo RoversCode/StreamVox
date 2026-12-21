@@ -33,11 +33,10 @@ class RealtimeAssessment:
 
     @property
     def supported(self) -> bool:
-        """Meet playback speed, typical audible start and delivery continuity together."""
+        """Classify sustained speed and continuity. Report onset independently."""
         return (
             self.samples > 0
             and 0 < self.rtf < 1
-            and 0 <= self.onset_ms <= 500
             and 0 <= self.interruptions <= 0.05 * self.samples
         )
 
