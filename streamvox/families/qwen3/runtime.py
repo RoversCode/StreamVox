@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 import hashlib
 import json
@@ -235,6 +236,7 @@ class Qwen3Runtime:
         self._cuda_stream: CudaStream | None = None
         self.vocoder: Qwen3Vocoder | None = None
         self.pipeline: UnifiedStreamingPipeline | None = None
+        self._frame_worker: ThreadPoolExecutor | None = None
 
         try:
             validation = validate_local_bundle(
@@ -515,10 +517,15 @@ class Qwen3Runtime:
             causal=mode.endswith(("-stream", "-stream32")),
             full_decoder=mode.endswith("-stream32"),
         )
+        if apple and native_talker and self.vocoder.causal:
+            # 所有帧在同一线程推进。先放行首包，再将下一帧与当前包的声码器计算重叠。
+            self._frame_worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="streamvox-qwen3-frames")
         self.pipeline = UnifiedStreamingPipeline(
             self.vocoder,
             max_inflight_chunks=1 if apple else 2,
             thread_name_prefix="streamvox-qwen3-vocoder",
+            frame_executor=self._frame_worker,
+            prefetch_first_chunk=False,
         )
 
         onnx_sessions: dict[str, tuple[str, ...]] = {} if apple else {"decoder": self.vocoder.providers}
@@ -809,6 +816,32 @@ class Qwen3Runtime:
         finally:
             self._request_lock.release()
 
+    def _reference_state_locked(self, voice: VoiceProfile) -> dict[str, np.ndarray] | None:
+        """旧音色从参考码本恢复因果解码历史。最多缓存一个参考，不改写音色文件。"""
+        state = extract_vocoder_state_from_prompt_arrays(voice.prompt_arrays)
+        if self.precision is not PrecisionPolicy.APPLE_MIXED or not getattr(self.vocoder, "causal", False):
+            return state
+        prompt = voice.prompt_arrays.get("prompt_codes")
+        if (state and "apple_frame_position" in state) or prompt is None or not np.asarray(prompt).size:
+            self._causal_prompt = None
+            return state
+        codes = np.ascontiguousarray(prompt, dtype=np.int64)
+        key = hashlib.sha256(memoryview(codes).cast("B")).digest()
+        if self._causal_prompt is None or self._causal_prompt[0] != key:
+            assert self.pipeline is not None
+            _, state = self.pipeline.prewarm_vocoder(codes, initial_state=None, is_final=True)
+            self._causal_prompt = (key, state)
+        return self._causal_prompt[1]
+
+    def prepare_reference(self, voice: VoiceProfile) -> None:
+        """预加载旧版音色的解码状态，避免第一次合成阻塞在参考音解码上。"""
+        self._acquire_request_lock("prepare_reference")
+        try:
+            self._require_open()
+            self._reference_state_locked(voice)
+        finally:
+            self._request_lock.release()
+
     def synthesize_stream(
         self,
         *,
@@ -853,7 +886,6 @@ class Qwen3Runtime:
             )
 
         effective_mounts = _merge_mounts(voice.adapters, adapters)
-        initial_vocoder_state = extract_vocoder_state_from_prompt_arrays(voice.prompt_arrays)
         prompt_codes = voice.prompt_arrays.get("prompt_codes")
         prompt_text = voice.prompt_meta.get("prompt_text") if isinstance(voice.prompt_meta, dict) else None
         if prompt_text is not None and not isinstance(prompt_text, str):
@@ -863,7 +895,7 @@ class Qwen3Runtime:
             raise ValueError("启用 icl=True 需要音色资产提供非空 prompt_codes。")
 
         apple = self.precision is PrecisionPolicy.APPLE_MIXED
-        causal=apple and getattr(self.vocoder,"causal",False)
+        causal = apple and getattr(self.vocoder, "causal", False)
         if causal and first_chunk_frames is None:
             first_chunk_frames = 2
         if apple and first_chunk_frames is None:
@@ -914,16 +946,7 @@ class Qwen3Runtime:
             self._mount_adapters_locked(effective_mounts)
             spk_emb, spk_id = self._resolve_speaker_anchor(voice, effective_mounts)
 
-            if causal and prompt_codes is not None and np.asarray(prompt_codes).size and (
-                    not initial_vocoder_state or "apple_frame_position" not in initial_vocoder_state):
-                # Old voices include the original codes. Rebuild only their small causal
-                # histories, at most once per switch. Never rewrite the enrolled voice.
-                codes=np.ascontiguousarray(prompt_codes,dtype=np.int64)
-                key=hashlib.sha256(codes.tobytes()).digest()
-                if self._causal_prompt is None or self._causal_prompt[0]!=key:
-                    _,state=self.pipeline.prewarm_vocoder(codes,initial_state=None,is_final=True)
-                    self._causal_prompt=(key,state)
-                initial_vocoder_state=self._causal_prompt[1]
+            initial_vocoder_state = self._reference_state_locked(voice)
 
             for segment in processed.segments:
                 if request_cancelled.is_set():
@@ -1116,11 +1139,14 @@ class Qwen3Runtime:
             self.pipeline.close()
             self.pipeline = None
             self.vocoder = None
+        if getattr(self, "_frame_worker", None) is not None:
+            self._frame_worker.shutdown(wait=True)
+            self._frame_worker = None
 
         self._closed = True
         self._active_mounts = ()
         self._loaded_talker_keys.clear()
-        self._causal_prompt=None
+        self._causal_prompt = None
         self._loaded_predictor_keys.clear()
 
         # 严格逆序释放顺序：剩余 vocoder -> Stage(含上下文与PrefixCache) -> LoRA池 -> Model -> 辅助资源(含 memmap) -> CudaStream。

@@ -1513,3 +1513,37 @@ def test_second_chunk_threshold_does_not_leak_into_next_request():
     for bad in (0, True, -1):
         with pytest.raises(ValueError):
             ChunkPolicy(steady_frames=3, second_chunk_frames=bad)
+
+
+def test_first_chunk_can_be_released_before_steady_lookahead():
+    from concurrent.futures import ThreadPoolExecutor
+
+    generated = []
+    ready = threading.Event()
+
+    class PlaybackPriority(FakeStreamingVocoder):
+        def decode_chunk(self, codes_or_latent, *, frame_offset, is_final=False):
+            if frame_offset == 2:
+                assert ready.wait(2), "Expected one concurrent step after startup"
+            return super().decode_chunk(codes_or_latent, frame_offset=frame_offset, is_final=is_final)
+
+    def producer(token):
+        for i in range(12):
+            generated.append(i)
+            if i == 4:
+                ready.set()
+            yield np.array([i], dtype=np.int64)
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        pipe = UnifiedStreamingPipeline(
+            PlaybackPriority(), max_inflight_chunks=1, frame_executor=executor, prefetch_first_chunk=False
+        )
+        try:
+            policy = ChunkPolicy(first_chunk_frames=2, second_chunk_frames=2, steady_frames=4)
+            with closing(pipe.run_stream(frame_producer=producer, chunk_policy=policy)) as stream:
+                assert next(stream).size == 20
+                assert generated == [0, 1]
+                assert next(stream).size == 20
+                assert generated == [0, 1, 2, 3, 4]
+        finally:
+            pipe.close()

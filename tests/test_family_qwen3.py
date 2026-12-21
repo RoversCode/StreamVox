@@ -1512,3 +1512,46 @@ def test_qwen3_none_kwargs_filtered_and_runtime_fallback(
 
 
 
+
+
+def test_apple_preload_upgrades_only_legacy_causal_history_and_reuses_it():
+    import threading
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from streamvox.families.qwen3.vocoder import STATE_INPUT_NAMES
+
+    runtime = Qwen3Runtime.__new__(Qwen3Runtime)
+    runtime._request_lock = threading.Lock()
+    runtime._closed = False
+    runtime.precision = PrecisionPolicy.APPLE_MIXED
+    runtime.vocoder = SimpleNamespace(causal=True)
+    runtime._causal_prompt = None
+    state = {"apple_frame_position": np.array([8])}
+    warm = Mock(return_value=(None, state))
+    runtime.pipeline = SimpleNamespace(prewarm_vocoder=warm)
+    codes = np.arange(128, dtype=np.int32).reshape(8, 16)
+    legacy = SimpleNamespace(prompt_arrays={"prompt_codes": codes})
+    runtime.prepare_reference(legacy)
+    runtime.prepare_reference(legacy)
+    assert runtime._reference_state_locked(legacy) is state
+    warm.assert_called_once()
+    assert warm.call_args.args[0].dtype == np.int64
+    assert list(legacy.prompt_arrays) == ["prompt_codes"]
+    # Even a reused voice ID can change recordings. Cache by contents.
+    codes[0, 0] += 1
+    runtime.prepare_reference(legacy)
+    assert warm.call_count == 2
+    native = {f"decoder_state__{k}": np.zeros(1) for k in STATE_INPUT_NAMES}
+    native["decoder_state__apple_frame_position"] = np.array([17])
+    native["prompt_codes"] = codes
+    runtime.prepare_reference(SimpleNamespace(prompt_arrays=native))
+    assert runtime._reference_state_locked(SimpleNamespace(prompt_arrays=native))["apple_frame_position"].item() == 17
+    assert warm.call_count == 2
+    assert runtime._causal_prompt is None
+    with runtime._request_lock, pytest.raises(RuntimeError, match="prepare_reference"):
+        runtime.prepare_reference(legacy)
+    warm.side_effect = ValueError("bad reference")
+    with pytest.raises(ValueError, match="bad reference"):
+        runtime.prepare_reference(legacy)
+    assert not runtime._request_lock.locked() and runtime._causal_prompt is None
