@@ -7,6 +7,8 @@ on:
       - ".github/workflows/build-streamvox-core.yml"
   pull_request:
     paths:
+      - "streamvox/assets/**"
+      - "tests/test_download.py"
       - "native/streamvox_core/**"
       - ".github/workflows/build-streamvox-core.yml"
   release:
@@ -50,7 +52,9 @@ jobs:
         run: python3 tools/attach_windows_release.py
 
   sdk_compatibility:
-    if: github.event_name == 'workflow_dispatch' && inputs.windows_sdk && inputs.windows_run == '' && inputs.release_tag == ''
+    if: >-
+      github.event_name == 'pull_request' ||
+      (github.event_name == 'workflow_dispatch' && inputs.windows_sdk && inputs.windows_run == '' && inputs.release_tag == '')
     name: Test SDK routing and distribution on ${{ matrix.os }}
     permissions:
       contents: read

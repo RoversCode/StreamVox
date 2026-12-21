@@ -14,6 +14,16 @@ def _identity(stat: os.stat_result) -> tuple[int, ...]:
     return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
 
 
+def _same_open_file(path_stat: os.stat_result, handle_stat: os.stat_result) -> bool:
+    # Windows CPython 3.12 的 stat 用创建时间填充 ctime，fstat 则保留变更时间。
+    # 跨接口比较使用共同的创建时间，读取前后仍各自核对完整的 ctime。
+    if os.name == "nt":
+        return _identity(path_stat)[:-1] == _identity(handle_stat)[:-1] and getattr(
+            path_stat, "st_birthtime_ns", None
+        ) == getattr(handle_stat, "st_birthtime_ns", None)
+    return _identity(path_stat) == _identity(handle_stat)
+
+
 @dataclass
 class _Verification:
     digest: str | None = None
@@ -29,7 +39,8 @@ def checked_sha256(
 ) -> str:
     """公开清单校验始终重读文件。同进程内加载专用图才可复用完整校验结果。"""
     path = Path(path).resolve(strict=True)
-    identity = _identity(path.stat())
+    path_stat = path.stat()
+    identity = _identity(path_stat)
     entry = _entry(path, identity)
     if check_cancelled:
         check_cancelled()
@@ -37,7 +48,8 @@ def checked_sha256(
         return entry.digest
     with path.open("rb", buffering=0) as file:
         descriptor = getattr(file, "fileno", None)
-        if descriptor is not None and _identity(os.fstat(descriptor())) != identity:
+        opened = os.fstat(descriptor()) if descriptor is not None else None
+        if opened is not None and not _same_open_file(path_stat, opened):
             raise OSError(f"校验前模型文件已变化 {path.name}")
         if check_cancelled is None and hasattr(file, "readinto"):
             digest = hashlib.file_digest(file, "sha256")
@@ -48,7 +60,7 @@ def checked_sha256(
                     check_cancelled()
                 digest.update(chunk)
         if _identity(path.stat()) != identity or (
-            descriptor is not None and _identity(os.fstat(descriptor())) != identity
+            opened is not None and _identity(os.fstat(descriptor())) != _identity(opened)
         ):
             raise OSError(f"校验期间模型文件已变化 {path.name}")
         entry.digest = digest.hexdigest()

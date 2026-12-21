@@ -116,3 +116,39 @@ def test_verify_sha256_reads_file_in_chunks(tmp_path: Path, monkeypatch: pytest.
     download._verify_sha256(payload_path, hashlib.sha256(payload).hexdigest())
     assert reader is not None
     assert 1024 * 1024 in reader.read_sizes
+
+
+def test_windows_stat_and_handle_may_report_different_ctime(tmp_path, monkeypatch):
+    """CPython 3.12 can return creation time by path and change time by handle."""
+    from types import SimpleNamespace
+
+    from streamvox.assets import verified_files
+
+    file = tmp_path / "weights.bin"
+    file.write_bytes(b"data")
+    status = file.stat()
+
+    def descriptor(*, inode_offset=0, change=0):
+        return SimpleNamespace(
+            st_dev=status.st_dev,
+            st_ino=status.st_ino + inode_offset,
+            st_size=status.st_size,
+            st_mtime_ns=status.st_mtime_ns,
+            st_birthtime_ns=getattr(status, "st_birthtime_ns", None),
+            st_ctime_ns=status.st_ctime_ns + 1000 + change,
+        )
+
+    platform = SimpleNamespace(name="nt", fstat=lambda fd: descriptor())
+    monkeypatch.setattr(verified_files, "os", platform)
+    assert verified_files.checked_sha256(file) == hashlib.sha256(b"data").hexdigest()
+    platform.fstat = lambda fd: descriptor(inode_offset=1)
+    with pytest.raises(OSError, match="校验前"):
+        verified_files.checked_sha256(file)
+    observations = iter([descriptor(), descriptor(change=1)])
+    platform.fstat = lambda fd: next(observations)
+    with pytest.raises(OSError, match="校验期间"):
+        verified_files.checked_sha256(file)
+    platform.name = "posix"
+    platform.fstat = lambda fd: descriptor()
+    with pytest.raises(OSError, match="校验前"):
+        verified_files.checked_sha256(file)
