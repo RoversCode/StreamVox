@@ -1,6 +1,6 @@
 # Apple Silicon 检查点与对照实验
 
-[运行与升级](macos.md) · [许可](model-licenses.md) · [来源和提交](../tools/apple_checkpoints/sources.json) · [构建摘要](../tools/apple_checkpoints/recipes.json)
+[3.1 实测和精度选择](apple-results.md) · [运行与升级](macos.md) · [许可](model-licenses.md) · [来源和提交](../tools/apple_checkpoints/sources.json) · [构建摘要](../tools/apple_checkpoints/recipes.json)
 
 **Built with Fish Audio**。S2-Pro 适用 [Fish Audio Research License](https://huggingface.co/fishaudio/s2-pro/blob/1de9996b6be38b745688de084d87a5633f714e4e/LICENSE.md)。
 

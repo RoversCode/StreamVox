@@ -1,6 +1,6 @@
 # 在 Apple Silicon 上流式合成
 
-[返回首页](../README.md) · [合成接口](usage.md) · [权重许可](model-licenses.md)
+[返回首页](../README.md) · [实测与音质报告](apple-results.md) · [合成接口](usage.md) · [权重许可](model-licenses.md)
 
 使用 macOS 15 或更高版本和原生 arm64 CPython 3.12。从 [GitHub Releases](https://github.com/RoversCode/StreamVox/releases/tag/v3.1.0) 下载 Apple Silicon wheel，或从同一版本的 Git 提交运行。独立安装不需要 NearMate、PyTorch 或 CUDA。
 
@@ -45,7 +45,7 @@ with TTSEngine(model="s2-pro-4b-gguf") as engine:
                 output.write(pcm)
 ```
 
-对话时让引擎和音色常驻，把每个 `pcm` 交给同采样率的播放队列。打断时关闭当前迭代器并清空播放队列，随后再提交下一句。示例中的 `persist=False` 使本次音色只保存在内存里。已持久化的音色可以在对话前调用 `engine.preload_voice("demo")`，S2-Pro 和 Breeze 会提前处理参考前缀。
+对话时让引擎和音色常驻，把每个 `pcm` 交给同采样率的播放队列。打断时关闭当前迭代器并清空播放队列，随后再提交下一句。示例中的 `persist=False` 使本次音色只保存在内存里。已持久化的音色可以在对话前调用 `engine.preload_voice("demo")`，S2-Pro 和 Breeze 会提前处理参考前缀。Qwen3-TTS 在预加载旧音色时可以从参考声码恢复因果解码历史，原音色文件保持不变。
 
 新建音色时会临时加载参考编码器，声音特征提取完成后释放权重和工作区。需要频繁使用的音色可以设置 `persist=True`，在下次启动时按 ID 加载。保存的音色可能包含参考录音，请按私人语音数据保管。
 
@@ -109,7 +109,7 @@ download_model(
 
 Qwen3-TTS 把每 262,144 个投影参数中出现的 BF16 位模式存成字典，用 12 位地址查表。Metal 在矩阵乘法中直接取值，加载时无须展开整块矩阵。投影矩阵的存储减少 23.4%，可逐位还原。文本投影结果离线保存为 FP32，流式声码器使用 FP32。无损指投影权重的存储，整条语音链路仍受后端计算顺序和采样影响。Talker 和预测器均支持相应的 GGUF LoRA 注意力、前馈和输出投影，适配器矩阵使用 F16、BF16 或 F32。通用包的加载方式维持不变。
 
-首包到达后是否能连续播放，取决于之后每一包的时间。在 M5 16 GB 设备上，建议优先试用 MOSS 或 Qwen3-TTS 进行低延迟对话。S2-Pro 需预先合成或保留较长的播放缓冲，Breeze 的持续速度可能不足。合成服务应保留引擎和同一音色的只读前缀，关闭迭代器后再提交下一轮。需要 S2-Pro、Breeze 或 MOSS 的自定义 GGUF LoRA、外接子集头或 VoxCPM2 的 LocDiT LoRA 时，请选择兼容的通用包并显式设置 `precision="lossless"`。
+首包到达后是否能连续播放，取决于之后每一包的时间。在 M5 16 GB 设备上，按本次测量，MOSS 与 Qwen3-TTS 0.6B 支持实时对话。Qwen3-TTS 1.7B 和 VoxCPM2 虽能跟上播放，实际首响中位数高于 500 ms。S2-Pro 和 Breeze 需要预先合成或保留较长的播放缓冲。合成服务应保留引擎和同一音色的只读前缀，关闭迭代器后再提交下一轮。需要 S2-Pro、Breeze 或 MOSS 的自定义 GGUF LoRA、外接子集头或 VoxCPM2 的 LocDiT LoRA 时，请选择兼容的通用包并显式设置 `precision="lossless"`。
 
 **Built with Fish Audio**。S2-Pro 仅限研究和非商业使用，见 [Fish Audio Research License](https://huggingface.co/fishaudio/s2-pro/blob/1de9996b6be38b745688de084d87a5633f714e4e/LICENSE.md)。
 
@@ -146,6 +146,8 @@ with closing(engine.stream(text, voice=voice, seed=42, end_guard=True)) as audio
 - `first_request` 是准备后的第一句。`warm_median` 是随后多轮的中位数。`first_ms` 从请求开始到第一个非空 PCM 块，不含语音识别、语言模型和声卡缓冲。
 - `rtf` 是合成耗时除以音频时长，小于 1 表示整体生成速度快于播放。`extra_buffer_ms` 按每个块的到达时间计算首包后还需要等待多久才能连续播放本句。数值越小越好。
 - `process_peak_rss_mib` 与 `mlx_peak_mib` 统计口径有重叠，不能相加。与其他程序共享统一内存时，首包和连续性可能波动。
+
+[实时性 API](../streamvox/realtime.py) 可以复用应用实际播放的 PCM 计时。每轮创建一个 `PlaybackMeter`。将可播放块送入队列时调用 `push(elapsed_ms, audio_ms, leading_ms=...)`，传入从提交文本到送入队列的累计毫秒、该块可播时长和首块保留的前导静音。完整一轮后调用 `finish()`，忽略中断、取消及无声结果。用 `assess_realtime(turns).supported` 判断，参见[指标定义和本机数据](apple-results.md)。这些调用不执行推理。
 
 ### 诊断启动提示
 

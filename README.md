@@ -68,7 +68,7 @@ uv venv --python 3.12
 uv pip install ./streamvox-3.1.0-cp312-none-macosx_15_0_arm64.whl
 ```
 
-安装后，`TTSEngine(model=...)` 会在空目录按设备能力选择固定版本的 Apple Silicon 权重，校验后直接使用 Metal 和 MLX。已有的本地目录可以继续使用。升级、回退和 GPU 分工见 [macOS 指南](docs/macos.md)。首包延迟与持续生成速度请分别参考[实测与复现说明](docs/apple-evaluation.md)。
+安装后，`TTSEngine(model=...)` 会在空目录按设备能力选择固定版本的 Apple Silicon 权重，校验后直接使用 Metal 和 MLX。已有的本地目录可以继续使用。升级、回退和 GPU 分工见 [macOS 指南](docs/macos.md)。参见 [M5 的首包、首响、实时对话判断与音质结果](docs/apple-results.md)和[复现说明](docs/apple-evaluation.md)。
 
 **Built with Fish Audio**。S2-Pro 限研究与非商业用途。**Derived from Breeze TTS 2 by BreezeBlue and licensed for research and non-commercial use only.** 具体限制请看[模型许可表](docs/model-licenses.md)。
 
