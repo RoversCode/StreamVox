@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "streamvox"
-version = "3.0.0"
+version = "3.1.0"
 description = "Open-source streaming text-to-speech SDK with lightweight GGUF and ONNX runtimes."
 readme = "README.md"
 requires-python = ">=3.12,<3.13"
@@ -101,5 +101,6 @@ include = ["streamvox", "streamvox.*", "streamvox_runtime", "streamvox_runtime.*
 "streamvox" = [
     "bin/*.so", "bin/*.so.*", "bin/*.dll", "bin/*.dylib",
     "bin/native-manifest.json",
+    "assets/apple-models.json",
     "families/config/*.yaml", "families/config/*.yml",
 ]

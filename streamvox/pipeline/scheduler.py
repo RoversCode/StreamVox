@@ -48,6 +48,7 @@ class UnifiedStreamingPipeline:
         max_inflight_chunks: 允许同时排入 Vocoder 线程的最大在途块数，默认 2（双缓冲重叠）。
         thread_name_prefix: 持久声码器工作线程的名称前缀。
         frame_executor: 模型持有的单线程执行器。提供时可在当前块解码期间预取一帧。
+        prefetch_first_chunk: 首包解码时是否同时计算下一帧。关闭可避免首包抢占同一块 GPU。
     """
 
     def __init__(
@@ -57,11 +58,13 @@ class UnifiedStreamingPipeline:
         max_inflight_chunks: int = 2,
         thread_name_prefix: str = "streamvox-vocoder",
         frame_executor: Executor | None = None,
+        prefetch_first_chunk: bool = True,
     ) -> None:
         if isinstance(max_inflight_chunks, bool) or not isinstance(max_inflight_chunks, int) or max_inflight_chunks <= 0:
             raise ValueError("max_inflight_chunks 必须为正整数。")
         self.vocoder = vocoder
         self._frame_executor = frame_executor
+        self._prefetch_first_chunk = prefetch_first_chunk
         self.max_inflight_chunks = max_inflight_chunks
         self._executor: ThreadPoolExecutor | None = ThreadPoolExecutor(
             max_workers=1,
@@ -237,7 +240,11 @@ class UnifiedStreamingPipeline:
                 chunk_len = int(chunk.shape[0])
                 _submit_decode(chunk, submitted_frame_offset, False)
                 submitted_frame_offset += chunk_len
-                if self._frame_executor is not None and not token.is_cancelled:
+                if (
+                    self._frame_executor is not None
+                    and (self._prefetch_first_chunk or not was_first)
+                    and not token.is_cancelled
+                ):
                     # 整块已经复制，可以安全地让生成器复用其工作缓冲。预取只允许一帧。
                     prefetched = self._frame_executor.submit(_next_frame)
 

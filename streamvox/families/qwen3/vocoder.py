@@ -81,20 +81,33 @@ class _AppleDecoder:
     providers = ()
     backend = "mlx"
 
-    def __init__(self, path):
+    def __init__(self, path, causal=False):
         from ...backends.apple.inference_thread import MetalCache
 
         self._cache = MetalCache()
         self._path = path
+        self.causal=causal
+        self._initial=None
         self._graph = None
         self._outputs = ("final_wav", "valid_samples", *(name for _, name in STATE_IO_PAIRS))
+
+    def reset(self, state):
+        self._initial=state
+        if self._graph is not None:
+            self._graph.reset(state)
+            self._initial=None
+
+    def snapshot(self):
+        return self._graph.snapshot() if self._graph is not None else {}
 
     def run(self, feeds, *, keep_outputs_on_device):
         if self._graph is None:
             from ...backends.apple.qwen_codec import QwenCodec
 
             self._graph = QwenCodec(self._path)
-        return dict(zip(self._outputs, self._graph.run(feeds), strict=True))
+            self.reset(self._initial)
+        result=self._graph.stream(feeds) if self.causal else self._graph.run(feeds)
+        return dict(zip(self._outputs,result,strict=True))
 
     def close(self):
         if self._graph is not None:
@@ -123,25 +136,31 @@ class Qwen3Vocoder:
     def __init__(
         self,
         model_path: Path,
-        session_config: OrtSessionConfig,
+        session_config: OrtSessionConfig | None,
         *,
         cuda_stream: CudaStream | None = None,
         sample_rate: int = 24000,
         chunk_size: int = 12,
         use_mlx: bool = False,
+        causal: bool = False,
+        full_decoder: bool = False,
     ) -> None:
         self.sample_rate = int(sample_rate)
         self.chunk_size = max(1, int(chunk_size))
         self._cuda_stream = cuda_stream
+        if not use_mlx and session_config is None:
+            raise ValueError("ONNX decoder requires a session configuration")
         self._runner: OrtGraphRunner | _AppleDecoder | None = (
-            _AppleDecoder(model_path) if use_mlx
+            _AppleDecoder(model_path, causal=causal) if use_mlx
             else OrtGraphRunner(model_path, session_config, stream=cuda_stream)
         )
         self.providers: tuple[str, ...] = self._runner.providers
         self.backend = self._runner.backend
         # CUDA 和 MLX 保留各自的设备状态，其他后端使用主机数组。
         self._keep_state_on_device: bool = self.backend in {"cuda", "mlx"}
-        self.dtype = np.dtype(np.float16) if use_mlx else self._detect_float_dtype(self._runner)
+        self.causal = use_mlx and causal
+        apple_dtype = np.float32 if full_decoder else np.float16
+        self.dtype = np.dtype(apple_dtype) if use_mlx else self._detect_float_dtype(self._runner)
         self._cuda_run_options: object | None = None
         self._valid_pinned: PinnedBuffer | None = None
         self._wav_pinned: PinnedBuffer | None = None
@@ -226,7 +245,7 @@ class Qwen3Vocoder:
         warmup_codes = np.zeros((self.chunk_size, 16), dtype=np.int64)
         self._decode_atomic(warmup_codes, is_final=True)
         if self.backend == "mlx":
-            for size in (7, 4):
+            for size in ((2, 3, 4) if self.causal else (7, 4)):
                 self._decode_atomic(warmup_codes[:size], is_final=False)
         self.reset(None)
 
@@ -237,6 +256,8 @@ class Qwen3Vocoder:
             initial_state: 可选预热状态字典（来自 ``VoiceProfile``）；为空时重置为空历史。
         """
         self._require_ready()
+        if self.causal:
+            self._runner.reset(initial_state)
         if initial_state is None:
             self._state_values = dict(self._build_zero_state(history_frames=0))
             self._skip_samples = 0
@@ -252,7 +273,7 @@ class Qwen3Vocoder:
         self._state_values = loaded
 
         raw_skip = initial_state.get(SKIP_SAMPLES_KEY)
-        if raw_skip is None:
+        if raw_skip is None or self.causal:
             self._skip_samples = 0
         else:
             self._skip_samples = max(0, int(np.asarray(raw_skip).reshape(-1)[0]))
@@ -281,7 +302,7 @@ class Qwen3Vocoder:
         n_frames = int(codes.shape[0])
         # Qwen3 动态 ONNX 图中的 Conv 节点不支持 0 帧输入，空块直接返回空数组与旧版语义严格对齐。
         if n_frames == 0:
-            if self.backend == "mlx" and is_final:
+            if self.backend == "mlx" and is_final and not self.causal:
                 latent = self._state_values["latent_buffer"]
                 # 预热后仅生成 1 到 3 帧也必须播放，不能把它们连同参考音尾部一起吞掉。
                 if latent.shape[-1] * SAMPLES_PER_FRAME > self._skip_samples:
@@ -416,7 +437,7 @@ class Qwen3Vocoder:
                 self._skip_samples = 0
 
         # final=True 已输出末尾 lookahead 帧；若该终态被保存供下一段续接，须记录待裁切采样数。
-        if is_final:
+        if is_final and not self.causal:
             self._skip_samples = LOOKAHEAD_FRAMES * SAMPLES_PER_FRAME
 
         return audio
@@ -434,7 +455,11 @@ class Qwen3Vocoder:
             snapshot = {name: np.asarray(self._state_values[name]).copy() for name in STATE_INPUT_NAMES}
         else:
             snapshot = {name: _to_host_array(self._state_values[name]) for name in STATE_INPUT_NAMES}
-        snapshot[SKIP_SAMPLES_KEY] = np.asarray([self._skip_samples], dtype=np.int64)
+        skipped = self._skip_samples
+        if self.causal:
+            snapshot.update(self._runner.snapshot())
+            skipped = snapshot["latent_buffer"].shape[-1]*SAMPLES_PER_FRAME
+        snapshot[SKIP_SAMPLES_KEY] = np.asarray([skipped], dtype=np.int64)
         return snapshot
 
     def close(self) -> None:

@@ -6,6 +6,8 @@ import hashlib
 import json
 import os
 import re
+from uuid import uuid4
+import time
 from collections.abc import Callable
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -31,7 +33,7 @@ LEGAL_ASSET_NAMES: frozenset[str] = frozenset({
 def _assert_safe_remote_path(raw_path: str, *, label: str) -> PurePosixPath:
     """拒绝远端路径中的绝对路径、父级穿越与非 POSIX 分隔符。"""
     parsed = PurePosixPath(raw_path)
-    if parsed.is_absolute() or ".." in parsed.parts or "\\" in raw_path or ":" in raw_path:
+    if not parsed.parts or raw_path != parsed.as_posix() or parsed.is_absolute() or ".." in parsed.parts or "\\" in raw_path or ":" in raw_path:
         raise ValueError(f"{label}路径越界：{raw_path}")
     return parsed
 
@@ -44,6 +46,8 @@ def download_pinned_snapshot(
     cache_dir: Path,
     report: Callable[[int, int, str, int, int], None],
     check_cancelled: Callable[[], None],
+    previous_dir: Path | None = None,
+    pinned_files: list[dict] | None = None,
 ) -> Path:
     """下载指定不可变提交中的模型运行资产及许可文件。
 
@@ -67,6 +71,8 @@ def download_pinned_snapshot(
         raise ValueError("expected_manifest_sha256 必须是有效 SHA256")
 
     snapshot = Path(cache_dir) / revision / expected_manifest_sha256
+    if snapshot.parent.is_symlink() or snapshot.is_symlink() or not snapshot.resolve().is_relative_to(Path(cache_dir).resolve()):
+        raise ValueError("下载缓存目录越界")
     snapshot.mkdir(parents=True, exist_ok=True)
     endpoint = f"https://modelscope.cn/api/v1/models/{repository}/repo"
     check_cancelled()
@@ -125,51 +131,147 @@ def download_pinned_snapshot(
                 raise ValueError(f"固定提交中的许可文件缺少有效哈希：{remote_path}")
             assets.append({"path": str(parsed), "sha256": digest, "size": int(remote["Size"])})
 
+        if pinned_files is not None:
+            pinned = {item["path"]:(item["size_bytes"], item["sha256"]) for item in pinned_files}
+            listed = {item["path"]:(item["size"], item["sha256"]) for item in assets}
+            if len(listed) != len(assets) or pinned != listed:
+                raise ValueError("远程提交和 SDK 固定资产目录不匹配")
         total = sum(asset["size"] for asset in assets)
-        completed = 0
-        for index, asset in enumerate(assets):
-            check_cancelled()
+        from .apple_install import reuse, shared_files
+        others = shared_files(previous_dir, assets) if pinned_files and previous_dir else {}
+        def get_file(stream, asset, check, progress):
+            check()
             target = snapshot / asset["path"]
+            if target.is_symlink() or not target.resolve().is_relative_to(snapshot.resolve()):
+                raise ValueError("下载目标解析至缓存目录外部")
             target.parent.mkdir(parents=True, exist_ok=True)
-            if target.is_file() and target.stat().st_size == asset["size"] and sha256_file(target) == asset["sha256"]:
+            if (target.is_file() and target.stat().st_size == asset["size"]
+                    and sha256_file(target) == asset["sha256"]):
+                return
+            if previous_dir is not None and reuse(previous_dir, others, asset, target, check):
+                return
+            _fetch(stream, endpoint, revision, asset, target, check, progress)
+
+        if pinned_files and total > 1024**2 and len(assets) > 1:
+            _parallel(assets, get_file, check_cancelled, report)
+        else:
+            completed = 0
+            for index, asset in enumerate(assets):
+                get_file(session, asset, check_cancelled, lambda n: report(
+                    completed + n, total, asset["path"], index, len(assets),
+                ))
                 completed += asset["size"]
                 report(completed, total, asset["path"], index + 1, len(assets))
-                continue
 
-            partial = target.with_name(target.name + ".part")
-            offset = partial.stat().st_size if partial.exists() else 0
-            if offset >= asset["size"]:
-                offset = 0
+        manifest_file = snapshot / "manifest.json"
+        if manifest_file.is_symlink():
+            raise ValueError("下载缓存不允许链接清单")
+        temporary = manifest_file.with_name(f".manifest-{uuid4().hex}")
+        try:
+            with temporary.open("xb") as handle:
+                handle.write(manifest_bytes)
+            os.replace(temporary, manifest_file)
+        finally:
+            temporary.unlink(missing_ok=True)
+    return snapshot
 
-            headers = {"Range": f"bytes={offset}-"} if offset else {}
+
+def _parallel(assets, get_file, check_cancelled, report):
+    """分配给三个独立会话，进度与错误只在调用方线程交付。"""
+    from concurrent.futures import ThreadPoolExecutor
+    from queue import Empty, SimpleQueue
+    from threading import Event
+
+    total = sum(asset["size"] for asset in assets)
+    abort = Event()
+    pending, changes = SimpleQueue(), SimpleQueue()
+    for asset in sorted(assets, key=lambda a: -a["size"]):
+        pending.put(asset)
+
+    def check():
+        if abort.is_set():
+            raise InterruptedError("其它文件已终止下载")
+        check_cancelled()
+
+    def worker():
+        try:
+            with requests.Session() as session:
+                while True:
+                    check()
+                    try:
+                        asset = pending.get_nowait()
+                    except Empty:
+                        return
+                    get_file(session, asset, check, lambda n: changes.put((asset, n, False)))
+                    changes.put((asset, asset["size"], True))
+        except BaseException as exc:
+            changes.put(exc)
+
+    received = {}
+    done = completed = 0
+    with ThreadPoolExecutor(max_workers=3, thread_name_prefix="svx-checkpoint") as pool:
+        try:
+            for _ in range(3):
+                pool.submit(worker)
+            while done < len(assets):
+                check_cancelled()
+                change = changes.get()
+                if isinstance(change, BaseException):
+                    raise change
+                asset, count, final = change
+                name = asset["path"]
+                before = received.get(name, 0)
+                received[name] = max(before, count)
+                completed += received[name] - before
+                done += int(final)
+                report(completed, total, name, done, len(assets))
+        finally:
+            abort.set()
+
+
+def _fetch(session, endpoint, revision, asset, target, check_cancelled, progress):
+    """按字节偏移续传，网络中断或摘要不符时分别重试，不能向损坏前缀继续追加。"""
+    partial = target.with_name(target.name+".part")
+    if partial.is_symlink() or (partial.exists() and partial.stat().st_nlink > 1):
+        raise ValueError("不安全的临时模型文件")
+    for attempt in range(4):
+        check_cancelled()
+        offset = partial.stat().st_size if partial.exists() else 0
+        if offset >= asset["size"]:
+            if offset == asset["size"] and partial.exists() and sha256_file(partial) == asset["sha256"]:
+                os.replace(partial,target)
+                return
+            offset = 0
+        headers = {"Range": f"bytes={offset}-"} if offset else {}
+        try:
             with session.get(
-                endpoint,
-                params={"Revision": revision, "FilePath": asset["path"]},
-                headers=headers,
-                stream=True,
-                timeout=(15, 60),
+                endpoint, params={"Revision": revision, "FilePath": asset["path"]},
+                headers=headers, stream=True, timeout=(15,90),
             ) as stream:
                 stream.raise_for_status()
-                # 服务端不支持断点续传时从头覆盖写入，避免完整文件被误追加到旧分片之后。
-                if offset and (
-                    stream.status_code != 206
-                    or not stream.headers.get("Content-Range", "").startswith(f"bytes {offset}-")
-                ):
+                if stream.status_code == 206 and not stream.headers.get("Content-Range","").startswith(f"bytes {offset}-"):
+                    raise ValueError("无效的断点续传范围")
+                if stream.status_code != 206:
                     offset = 0
                 with partial.open("ab" if offset else "wb") as handle:
-                    for chunk in stream.iter_content(chunk_size=1024 * 1024):
+                    for chunk in stream.iter_content(chunk_size=1024*1024):
                         check_cancelled()
-                        handle.write(chunk)
                         offset += len(chunk)
                         if offset > asset["size"]:
                             raise ValueError(f"下载文件超过清单大小：{asset['path']}")
-                        report(completed + offset, total, asset["path"], index, len(assets))
-
-            if offset != asset["size"] or sha256_file(partial) != asset["sha256"]:
+                        handle.write(chunk)
+                        progress(offset)
+            if offset == asset["size"] and sha256_file(partial) == asset["sha256"]:
+                os.replace(partial, target)
+                return
+            if offset == asset["size"]:
+                partial.unlink()
+            if attempt == 3:
                 raise ValueError(f"下载文件校验失败：{asset['path']}")
-            os.replace(partial, target)
-            completed += asset["size"]
-            report(completed, total, asset["path"], index + 1, len(assets))
-
-        (snapshot / "manifest.json").write_bytes(manifest_bytes)
-    return snapshot
+        except requests.RequestException as exc:
+            status = getattr(exc.response, "status_code", None)
+            if attempt == 3 or (status is not None and status < 500 and status not in {408,429}):
+                raise
+        for _ in range(5 * 2**attempt):
+            check_cancelled()
+            time.sleep(.1)

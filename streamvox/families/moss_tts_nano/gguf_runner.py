@@ -51,6 +51,7 @@ class MossGenerationOptions:
     audio_top_k: int
     audio_repetition_penalty: float
     seed: int | None = None
+    end_guard: bool = False
 
 
 class MossGgufRunner:

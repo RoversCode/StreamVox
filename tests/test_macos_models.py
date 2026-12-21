@@ -38,9 +38,16 @@ def test_apple_stream_cancel_replay_and_close(tmp_path, monkeypatch, name, stage
         assert stage in engine.actual_backends.get("mlx", ())
         assert engine.runtime_info.metadata["precision"] == "apple_mixed"
         if name.startswith("qwen3-"):
-            context = engine.runtime.talker.stage.context.config
-            assert context.n_ubatch == 128
-            assert context.n_ctx == engine.runtime.config.n_ctx
+            talker = engine.runtime.talker
+            if "talker" in engine.actual_backends["mlx"]:
+                assert "predictor" in engine.actual_backends["mlx"]
+                assert "llama" not in engine.actual_backends
+                assert "onnx" not in engine.actual_backends
+                assert talker.n_ctx == talker.stage.n_ctx == engine.runtime.config.n_ctx
+            else:
+                context = talker.stage.context.config
+                assert context.n_ubatch == 128
+                assert context.n_ctx == engine.runtime.config.n_ctx
         engine.create_voice(
             "test", audio_path=os.environ["STREAMVOX_TEST_AUDIO"],
             prompt_text=os.environ["STREAMVOX_TEST_TRANSCRIPT"], persist=True,
@@ -90,7 +97,7 @@ def test_apple_stream_cancel_replay_and_close(tmp_path, monkeypatch, name, stage
             from contextlib import closing
 
             with closing(stream()) as default:
-                assert next(default).size == 2 * 1920
+                assert next(default).size == 1920
                 assert next(default).size == 1920
             with closing(engine.stream(
                 "我在这里，听见你说话了。", voice="test", seed=42,
@@ -209,15 +216,15 @@ def test_qwen_and_ernie_rotary_layout_and_s2_candidate_set():
         assert model.head_rows == 4097
         assert model.head_dim == 128
         assert model.traditional is False
-        assert all(group_sizes(layer) == (64, 64, 64, 128) for layer in model.layers)
-        assert mx.get_active_memory() < 2850 * 1024**2
+        assert all(group_sizes(layer) == (32, 32, 32, 32) for layer in model.layers)
+        assert mx.get_active_memory() < 4400 * 1024**2
     finally:
         model.close()
     model = VoiceTransformer(S2 / "fast_hf_q8_0.gguf")
     try:
         assert model.head_rows == 4096
         assert model.traditional is True
-        assert all(group_sizes(layer) == (64, 64, 128, 128) for layer in model.layers)
+        assert all(group_sizes(layer) == (32, 32, 32, 32) for layer in model.layers)
     finally:
         model.close()
 

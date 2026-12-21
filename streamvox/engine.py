@@ -615,6 +615,10 @@ class TTSEngine:
                 f"model_dir {model_dir} does not contain a valid {manifest_path_for(model_dir).name}"
             ) from exc
 
+        if "apple" in manifest:
+            from .assets.apple import validate_runtime
+
+            validate_runtime(manifest["apple"])
         model_name = manifest.get("model")
         if not isinstance(model_name, str) or not model_name.strip():
             raise ValueError(f"local manifest in {model_dir} is missing a valid model field")
@@ -644,6 +648,7 @@ class TTSEngine:
             model=model_name,
             source="modelscope",
             target=str(default_model_root),
+            variant="auto" if self.precision is PrecisionPolicy.APPLE_MIXED else "universal",
         )
         return result.target_dir.resolve()
 

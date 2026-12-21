@@ -7,11 +7,14 @@ import os
 from pathlib import Path
 import threading
 import time
-from typing import Iterator, Literal, Sequence
+from typing import TYPE_CHECKING, Iterator, Literal, Sequence
+
+if TYPE_CHECKING:
+    from .apple import MossAppleRunner
 
 import numpy as np
 
-from ...assets.model_bundle import validate_local_bundle
+from ...assets.model_bundle import apple_components, validate_local_bundle
 from ...backends.device import (
     BackendStatus,
     ExecutionPlan,
@@ -132,11 +135,11 @@ class MossTTSNanoRuntime:
 
         # 所有持有的资源句柄先置空，保证部分初始化失败时 shutdown() 可安全逆序清理。
         self.prompt_builder: MossPromptBuilder | None = None
-        self.runner: MossGgufRunner | MossOnnxRunner | None = None
+        self.runner: MossGgufRunner | MossOnnxRunner | MossAppleRunner | None = None
         self.vocoder: MossStreamingVocoder | None = None
         self.pipeline: UnifiedStreamingPipeline | None = None
         self.gguf_assets: MossGgufAssets | None = None
-        self.execution_mode: Literal["gguf", "onnx"] = "onnx"
+        self.execution_mode: Literal["gguf", "onnx", "mlx"] = "onnx"
         self._request_lock = threading.Lock()
         self._active_token: CancellationToken | None = None
         self._warmed_up = False
@@ -159,7 +162,12 @@ class MossTTSNanoRuntime:
             onnx_device_id = 0 if onnx_res.device_index is None else int(onnx_res.device_index)
             use_tf32 = False
 
-            if not force_onnx:
+            native = apple_components(
+                validation, self.ckpt_root, "moss_transformer",
+                enabled=self.precision is PrecisionPolicy.APPLE_MIXED and not force_onnx and gguf_dir is None,
+            )
+            audio_native=apple_components(validation,self.ckpt_root,"moss_codec",enabled=bool(native))
+            if not force_onnx and not native:
                 self.gguf_assets = discover_moss_gguf_assets(
                     self.ckpt_root,
                     config=self.config,
@@ -168,7 +176,10 @@ class MossTTSNanoRuntime:
                 )
 
             llama_res: LlamaBackendResolution | None = None
-            if self.gguf_assets is not None:
+            if native:
+                self.execution_mode = "mlx"
+                is_llm_gpu = True
+            elif self.gguf_assets is not None:
                 self.execution_mode = "gguf"
                 llama_target = _derive_llama_target(execution_plan, onnx_target)
                 bin_dir = resolve_llama_bin_dir(llama_bin_dir)
@@ -205,15 +216,21 @@ class MossTTSNanoRuntime:
                 use_tf32=use_tf32,
             )
             make_encoder = partial(OrtGraphRunner, codec_dir / self.bundle.codec_meta["files"]["encode"], encode_cfg)
-            apple_gguf = self.gguf_assets is not None and self.precision is PrecisionPolicy.APPLE_MIXED
+            if audio_native:
+                from ...backends.apple.moss_codec import MossEncoder
+                make_encoder=partial(MossEncoder,audio_native["moss_codec"])
+            apple_gpu = self.execution_mode in {"mlx", "gguf"} and self.precision is PrecisionPolicy.APPLE_MIXED
             encoder = MossAudioEncoder(
                 bundle=self.bundle,
-                codec_encode_runner=None if apple_gguf else make_encoder(),
-                codec_encode_factory=make_encoder if apple_gguf else None,
+                codec_encode_runner=None if apple_gpu else make_encoder(),
+                codec_encode_factory=make_encoder if apple_gpu else None,
             )
             self.prompt_builder = MossPromptBuilder(bundle=self.bundle, encoder=encoder)
 
-            if self.gguf_assets is not None:
+            if native:
+                from .apple import MossAppleRunner
+                self.runner = MossAppleRunner(native["moss_transformer"], self.config)
+            elif self.gguf_assets is not None:
                 assert llama_res is not None
                 llama_target = _derive_llama_target(execution_plan, onnx_target)
                 self.runner = MossGgufRunner(
@@ -241,17 +258,21 @@ class MossTTSNanoRuntime:
 
             warmup_sizes = (self.config.first_chunk_frames, self.config.steady_chunk_frames)
             # 默认首包只覆盖 80 ms，第二包先交付两帧再恢复四帧，避免等待整块耗尽首包。
-            self._second_chunk_frames = 2 if apple_gguf and warmup_sizes == (1, 4) else None
+            self._second_chunk_frames = 2 if apple_gpu and warmup_sizes == (1, 4) else None
             if self._second_chunk_frames is not None:
                 warmup_sizes += (self._second_chunk_frames,)
-            self.vocoder = MossStreamingVocoder(
-                bundle=self.bundle,
-                backend=codec_decode_backend,
-                device_id=onnx_device_id,
-                intra_op_threads=thread_partition.codec_threads,
-                use_tf32=use_tf32,
-                warmup_chunk_sizes=warmup_sizes,
-            )
+            if audio_native:
+                from ...backends.apple.moss_codec import MossDecoder
+                self.vocoder=MossDecoder(audio_native["moss_codec"],warmup_sizes)
+            else:
+                self.vocoder = MossStreamingVocoder(
+                    bundle=self.bundle,
+                    backend=codec_decode_backend,
+                    device_id=onnx_device_id,
+                    intra_op_threads=thread_partition.codec_threads,
+                    use_tf32=use_tf32,
+                    warmup_chunk_sizes=warmup_sizes,
+                )
             self.pipeline = UnifiedStreamingPipeline(
                 self.vocoder,
                 max_inflight_chunks=(
@@ -262,11 +283,11 @@ class MossTTSNanoRuntime:
 
             self.sample_rate = int(self.vocoder.sample_rate)
             compat_fp = validation.compat_fingerprint or compute_moss_compat_fingerprint(
-                self.bundle, self.gguf_assets
+                self.bundle, self.gguf_assets, native=bool(native)
             )
 
             # 初始化阶段一次性构建静态后端事实快照，彻底杜绝热路径反射遍历。
-            onnx_sessions: dict[str, tuple[str, ...]] = {
+            onnx_sessions: dict[str, tuple[str, ...]] = {} if audio_native else {
                 "codec_decode_step": self.vocoder.providers,
             }
             if encoder.providers:
@@ -277,9 +298,11 @@ class MossTTSNanoRuntime:
             self.backend_status = BackendStatus(
                 llama_backend=self.runner.llama_backend if isinstance(self.runner, MossGgufRunner) else None,
                 llama_device_id=self.runner.llama_device_id if isinstance(self.runner, MossGgufRunner) else None,
-                onnx_backend=onnx_res.backend,
+                onnx_backend=None if audio_native else onnx_res.backend,
                 onnx_device_id=onnx_res.device_index,
                 onnx_sessions=onnx_sessions,
+                mlx_stages=(("global_lm", "local_lm", "audio_heads")
+                             + (("codec_encoder","codec_decoder") if audio_native else ())) if native else (),
             )
 
             self.runtime_info = RuntimeInfo(
@@ -409,6 +432,7 @@ class MossTTSNanoRuntime:
         max_length: int,
         min_length: int,
         remove_meaningless_chars: bool = False,
+        balanced_phrases: bool = False,
         first_chunk_frames: int | None = None,
         steady_chunk_frames: int | None = None,
         telemetry: StreamTelemetry | None = None,
@@ -479,7 +503,11 @@ class MossTTSNanoRuntime:
                 ),
             )
 
-            for seg_idx, segment in enumerate(preprocess_res.segments):
+            segments=preprocess_res.segments
+            if balanced_phrases:
+                from .phrases import balanced
+                segments=balanced(preprocess_res.cleaned_text,self.prompt_builder.sp_model,max_length)
+            for seg_idx, segment in enumerate(segments):
                 if self._closed:
                     break
                 request = self.prompt_builder.build_request(
@@ -498,7 +526,9 @@ class MossTTSNanoRuntime:
                     audio_repetition_penalty=options.audio_repetition_penalty,
                     # 仅在首个分段重置随机数种子，后续分段延续同一确定性 RNG 序列。
                     seed=options.seed if seg_idx == 0 else None,
+                    end_guard=options.end_guard,
                 )
+                previous_prefill = telemetry.prefill_ms if telemetry is not None else 0.0
                 seg_tel = StreamTelemetry() if telemetry is not None else None
 
                 def _make_producer(token: CancellationToken, req=request, opts=seg_options, st=seg_tel):
@@ -522,12 +552,16 @@ class MossTTSNanoRuntime:
                         if not first_chunk_recorded and telemetry is not None:
                             first_chunk_recorded = True
                             telemetry.first_chunk_ms = (time.perf_counter() - request_t0) * 1000.0
+                            # 播放端收到首包时即区分预填充和持续生成成本。
+                            assert seg_tel is not None
+                            telemetry.prefill_ms = previous_prefill + seg_tel.prefill_ms
+                            telemetry.prefix_cache_hit |= seg_tel.prefix_cache_hit
                         yield audio_chunk
                 finally:
                     stream_iter.close()
                     self._active_token = None
                     if telemetry is not None and seg_tel is not None:
-                        telemetry.prefill_ms += seg_tel.prefill_ms
+                        telemetry.prefill_ms = previous_prefill + seg_tel.prefill_ms
                         telemetry.ar_ms += seg_tel.ar_ms
                         telemetry.vocoder_ms += seg_tel.vocoder_ms
                         telemetry.frames_generated += seg_tel.frames_generated

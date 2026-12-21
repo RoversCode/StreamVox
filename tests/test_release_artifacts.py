@@ -29,7 +29,8 @@ def source_tree(tmp_path, monkeypatch):
     Returns:
         项目根目录。
     """
-    contents = {"streamvox/engine.py": b"answer = 42\n", "streamvox_runtime/__init__.py": b"",
+    contents = {"streamvox/assets/apple-models.json": b'{"schema_version":1,"models":[]}',
+                "streamvox/engine.py": b"answer = 42\n", "streamvox_runtime/__init__.py": b"",
                 "streamvox/bin/llama.dll": b"native", "LICENSE": b"Apache-2.0",
                 "NOTICE": b"copyright", "THIRD_PARTY_NOTICES.md": b"third-party",
                 "third_party/licenses/llama-cpp-MIT.txt": b"MIT",
@@ -333,3 +334,21 @@ def test_release_checksums_cover_both_desktop_wheels(tmp_path):
     mac.rename(tmp_path / "unverified.whl")
     with pytest.raises(ValueError, match="发行目录"):
         verify_release_artifacts(tmp_path, PACKAGE_VERSION, SOURCE_COMMIT)
+
+@pytest.mark.parametrize("changed",[False,True])
+def test_wheels_reject_missing_or_altered_apple_pins(source_tree,tmp_path,changed):
+    path="streamvox/assets/apple-models.json"
+    replacement=(path,b"{}") if changed else None
+    wheel=make_wheel(source_tree,tmp_path,omitted=path,extra=replacement)
+    with pytest.raises(ValueError, match="apple-models"):
+        release_audit.audit_wheel(wheel,source_tree)
+
+
+def test_source_distribution_requires_exact_apple_pins(source_tree,tmp_path):
+    name="streamvox/assets/apple-models.json"
+    path=tmp_path/find_target("windows","3.12").sdist_filename
+    with tarfile.open(path,"w:gz")as archive:
+        archive.add(source_tree,arcname=f"streamvox-{PACKAGE_VERSION}",
+                    filter=lambda member: None if member.name.endswith(name) else member)
+    with pytest.raises(ValueError,match="apple-models"):
+        release_audit.audit_sdist(path,source_tree)

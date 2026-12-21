@@ -10,13 +10,13 @@ from tools.attach_windows_release import missing_files
 @pytest.fixture
 def scenario(tmp_path):
     sha = "e" * 40
-    names = ("streamvox-3.0.0-cp312-none-win_amd64.whl", "streamvox-3.0.0.tar.gz")
+    names = ("streamvox-3.1.0-cp312-none-win_amd64.whl", "streamvox-3.1.0.tar.gz")
     entries = []
     for name in names:
         (tmp_path / name).write_bytes(b"payload")
         entries.append({"path": name, "size": 7, "sha256": sha256(b"payload").hexdigest()})
-    release = {"draft": True, "tag_name": "v3.0.0", "target_commitish": sha, "assets": []}
-    return tmp_path, sha, release, {"source_commit": sha, "version": "3.0.0", "artifacts": entries}
+    release = {"draft": True, "tag_name": "v3.1.0", "target_commitish": sha, "assets": []}
+    return tmp_path, sha, release, {"source_commit": sha, "version": "3.1.0", "artifacts": entries}
 
 
 def test_partial_upload_preserves_complete_asset(scenario):

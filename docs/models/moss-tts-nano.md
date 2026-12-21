@@ -4,7 +4,9 @@
 
 MOSS-TTS-Nano 是一款约 1 亿参数的超轻量流式语音模型，输出 48 kHz 单声道 `float32` PCM 音频，注册名为 `moss-tts-nano-onnx`。它支持参考音色克隆、纯文本生成和带上下文续写，在纯 CPU 上就能流畅运行，在独显上可达到 10 倍实时速度。
 
-ModelScope 默认仓库 `ChengHee/moss-tts-nano-onnx` 已内置 `starcoder2` F16 GGUF 加速权重，首次下载后引擎会自动启用，无需手动转换（同时保留原始 ONNX 权重作为兼容后备）。模型权重采用 Apache-2.0 许可，详情见 [模型许可与来源](../model-licenses.md)。
+在符合条件的 Apple Silicon 设备上，3.1 首次按名称安装会选择 [MOSS Apple 权重](https://www.modelscope.cn/models/ChengHee/StreamVox-MOSS-TTS-Nano-Apple)。MLX 直接执行来自 OpenMOSS 的 BF16 网络、16 个音频头和 FP32 声码器。用户回合模板包含上游的起始标记。克隆时请使用同一个角色的干净单人录音，并核对提示词转写。长句仍可能出现音色变化、重复或拖尾。参见 [macOS 指南](../macos.md)。
+
+通用仓库 `ChengHee/moss-tts-nano-onnx` 已内置 `starcoder2` F16 GGUF 加速权重，首次下载后引擎会自动启用，无需手动转换（同时保留原始 ONNX 权重作为兼容后备）。模型权重采用 Apache-2.0 许可，详情见 [模型许可与来源](../model-licenses.md)。
 
 ## 1. 支持语言与模式
 
@@ -74,6 +76,7 @@ chunks = list(engine.stream(
 | `mode` | 自动判断 | `voice_clone` / `continuation`，或 `0` / `1`。 |
 | `seed` | `None` | 随机种子（整数）。 |
 | `do_sample` | `True` | 设为 `False` 使用贪心解码。 |
+| `end_guard` | `False` | MLX 音色克隆采样时可开启。调整结束判断，可能改变停顿或提前收尾。请先用相同文本与种子试听。 |
 | `max_new_frames` | `375` | 单段最多生成的音频帧数（每帧 80 ms）。 |
 | `first_chunk_frames` / `steady_chunk_frames` | `1` / `4` | 首块与后续稳态每块输出的帧数。 |
 | `max_length` / `min_length` | `80` / `12` | 长文本分段上限与短句合并下限（按 token 计）。 |
@@ -82,7 +85,7 @@ chunks = list(engine.stream(
 
 ## 4. 自定义 LoRA 音色
 
-默认 GGUF 路径支持为 **`global_lm`** 和 **`local_lm`** 两个阶段挂载 `gguf_lora` 音色包，底座无需重载即可热切换；纯 LoRA 音色（`kind="lora"`）无需参考音频，会自动走 `continuation` 模式直出音频。打包与加载步骤见 [使用指南 — 自定义 LoRA](../usage.md#2-使用自定义-lora-音色包)。
+通用包的 GGUF 路径支持为 **`global_lm`** 和 **`local_lm`** 两个阶段挂载 `gguf_lora` 音色包，底座无需重载即可热切换；纯 LoRA 音色（`kind="lora"`）无需参考音频，会自动走 `continuation` 模式直出音频。打包与加载步骤见 [使用指南 — 自定义 LoRA](../usage.md#2-使用自定义-lora-音色包)。
 
 > 如果因为排错需要临时回退到旧版纯 ONNX 路径，或想指定本地单独转换的 `Q8_0` GGUF 目录，可通过 `MossTTSNanoFamily(force_onnx=True)` 或 `MossTTSNanoFamily(gguf_dir=...)` 注册自定义 `FamilyRegistry`。
 

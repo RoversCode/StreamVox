@@ -1,8 +1,8 @@
 # 在 Apple Silicon 上流式合成
 
-[返回首页](../README.md) · [合成接口](usage.md) · [权重许可](model-licenses.md)
+[返回首页](../README.md) · [实测与音质报告](apple-results.md) · [合成接口](usage.md) · [权重许可](model-licenses.md)
 
-使用 macOS 15 或更高版本和原生 arm64 CPython 3.12。从 [GitHub Releases](https://github.com/RoversCode/StreamVox/releases/tag/v3.0.0) 下载 Apple Silicon wheel，或从同一版本的 Git 提交运行。独立安装不需要 NearMate、PyTorch 或 CUDA。
+使用 macOS 15 或更高版本和原生 arm64 CPython 3.12。从 [GitHub Releases](https://github.com/RoversCode/StreamVox/releases/tag/v3.1.0) 下载 Apple Silicon wheel，或从同一版本的 Git 提交运行。独立安装不需要 NearMate、PyTorch 或 CUDA。
 
 ## 安装
 
@@ -11,7 +11,7 @@
 ```sh
 uv venv --python 3.12
 .venv/bin/python -c 'import platform; assert platform.machine() == "arm64"'
-uv pip install "./streamvox-3.0.0-cp312-none-macosx_15_0_arm64.whl"
+uv pip install "./streamvox-3.1.0-cp312-none-macosx_15_0_arm64.whl"
 ```
 
 也可以直接在 StreamVox 仓库根目录运行源码。下列命令会从 llama.cpp 的 b8683 发行归档准备 Metal 动态库，需安装 Xcode 命令行工具。准备工具校验 SHA-256、调整相对库路径并重新做本机签名。
@@ -45,23 +45,91 @@ with TTSEngine(model="s2-pro-4b-gguf") as engine:
                 output.write(pcm)
 ```
 
-对话时让引擎和音色常驻，把每个 `pcm` 交给同采样率的播放队列。打断时关闭当前迭代器并清空播放队列，随后再提交下一句。示例中的 `persist=False` 使本次音色只保存在内存里。已持久化的音色可以在对话前调用 `engine.preload_voice("demo")`，S2-Pro 和 Breeze 会提前处理参考前缀。
+对话时让引擎和音色常驻，把每个 `pcm` 交给同采样率的播放队列。打断时关闭当前迭代器并清空播放队列，随后再提交下一句。示例中的 `persist=False` 使本次音色只保存在内存里。已持久化的音色可以在对话前调用 `engine.preload_voice("demo")`，S2-Pro 和 Breeze 会提前处理参考前缀。Qwen3-TTS 在预加载旧音色时可以从参考声码恢复因果解码历史，原音色文件保持不变。
 
 新建音色时会临时加载参考编码器，声音特征提取完成后释放权重和工作区。需要频繁使用的音色可以设置 `persist=True`，在下次启动时按 ID 加载。保存的音色可能包含参考录音，请按私人语音数据保管。
 
+## 3.1 的权重选择
+
+默认策略仍叫 `apple_mixed`。在空目录按模型名加载时，SDK 检查原生 arm64、Metal 特性和设备统一内存总量，然后查阅[随版本发布的模型清单](../streamvox/assets/apple-models.json)。清单固定模型仓库、提交号、清单及所有运行文件的 SHA-256、最小 SDK 版本和兼容条件。瞬时可用内存会随其他进程改变，程序单独报告，不会因为上一个模型还在内存里就切换到另一个精度。
+
+可以在下载前检查将会安装的内容。
+
+```python
+from streamvox.assets.apple import detect, recommended
+
+print(detect())
+pin = recommended("moss-tts-nano-onnx")
+if pin is not None:
+    print(pin["repository"], pin["revision"], pin["precision"], pin["size_bytes"])
+```
+
+Mac 专用包将完整的原生计算布局保存在权重中。正式路径无需在首次打开、每次启动或切换音色时转换模型、采集激活或重新量化。SDK 支持安全的只读映射，更新时先在独立目录校验再切换。相同版本重复安装可以完全离线完成。两个 Qwen3-TTS 版本共享的相同文件经校验后优先用 APFS 写时复制，后续可以独立更新。
+
+- 已有默认目录或明确传入本地路径时，保留用户的选择。`TTSEngine` 不会自动替换现有模型。通用包继续使用原来的模型格式兼容路径。
+- 内置的 S2-Pro 和 Breeze 通用 GGUF 保留原有 Q8_0 码值。3.0 的 3 位、4 位再量化已退出正式推理路径。历史量化仅用于工程复测。
+- 未满足设备要求时可保留通用包。`variant="apple"` 是显式下载请求，仍需在兼容设备上运行。切换时先关闭正在使用该目录的引擎，确认有足够的临时空间。
+- 下载可中断并重试。想长期保留两种版本时，给它们分别指定 `target`。仅需回退时，可以把通用包安装回原目录并用 `precision="lossless"` 加载。追溯某个通用提交时同时传入 40 位 `revision` 和 64 位 `expected_manifest_sha256`。需要恢复较早的原生版本时使用原发布的 SDK 和同版本清单。
+
+```sh
+# 将已有目录升级到当前设备的推荐权重
+.venv/bin/python -m streamvox.assets.download --model moss-tts-nano-onnx --target "$HOME/.streamvox/ckpts" --variant auto
+# 确需回退时才运行下一条命令
+.venv/bin/python -m streamvox.assets.download --model moss-tts-nano-onnx --target "$HOME/.streamvox/ckpts" --variant universal
+```
+
+### 从离线目录安装
+
+已下载的人声模型可以从另一处本地目录直接安装，校验使用当前 SDK 清单中声明的完整文件列表，包含独立的许可和署名文件。模型的目标目录包含用户文件时，切换 Apple 版本会保留未由模型包管理的普通文件，遇到符号链接会停止。音色、角色卡和自定义配置请始终单独保存，不要放进 `ckpt/` 内部。
+
+```python
+from streamvox.assets import download_model
+from pathlib import Path
+
+download_model(
+    "moss-tts-nano-onnx",
+    target=Path.home() / ".streamvox/ckpts",
+    variant="apple",
+    local_snapshot=Path("/Volumes/Models/moss-tts-nano-onnx"),
+)
+```
+
 ## GPU 分工
 
-内置模型默认选择 `apple_mixed`。读取 `engine.actual_backends` 时，`mlx` 列出通过 MLX 在 Metal 上执行的阶段，`llama` 表示 llama.cpp 的后端，`onnx_sessions` 单独列出仍需 ONNX Runtime 的会话。
+`engine.actual_backends` 中的 `mlx` 列出在 Metal 上执行的计算图，`llama` 标示 llama.cpp 后端，`onnx_sessions` 记录当前驻留的 ONNX 会话。下面描述原生检查点的运行方式。支持的精度和硬件要求以该 SDK 版本的固定清单为准。
 
-| 模型名 | GPU 上的主要计算 | 使用说明 |
+| 模型 ID | 主要 GPU 阶段 | 权重与输出 |
 | --- | --- | --- |
-| `s2-pro-4b-gguf` | MLX 执行 Slow、Fast 和音频编解码 | 原始 Q8_0 的部分矩阵在内存中按组转为 3 或 4 位。参考编码保留 FP32，输出 44.1 kHz。 |
-| `breeze-tts-2-gguf` | MLX 执行文本编码、主干、深度网络和声码器 | 主干保留 Q8，深度网络使用 4 位投影。参考音频编码使用 ONNX，输出 24 kHz。 |
-| `qwen3-tts-clone-0.6b-gguf`、`qwen3-tts-clone-1.7b-gguf` | Metal 执行 Talker 和 Predictor，MLX 流式解码 | 说话人和参考音频编码使用 ONNX，输出 24 kHz。 |
-| `voxcpm2-gguf` | Metal 执行双语言模型，MLX 执行参考编码、局部编码、扩散和音频解码 | 保持原扩散步数和时间表，输出 48 kHz。 |
-| `moss-tts-nano-onnx` | 完整包中的 `ckpt/gguf/` 通过 Metal 运行全局和局部模型 | 音频编解码使用 ONNX，输出 48 kHz。默认前两包分别为 1、2 帧，之后每包 4 帧。仅有旧 ONNX 文件时会使用传统路径，通过 `engine.runtime_info.metadata["engine_mode"]` 确认当前模式。 |
+| `moss-tts-nano-onnx` | MLX 全局、局部模型、16 个音频头及音频编码和解码 | BF16 存储，FP32 累加，声码器 FP32，48 kHz。既有模型名用于保持音色兼容。 |
+| `qwen3-tts-clone-0.6b-gguf`、`qwen3-tts-clone-1.7b-gguf` | MLX 执行 Talker、15 级预测器和因果声码器 | 两个生成网络按块无损保存 BF16 投影，FP32 累加。MLX 执行 ECAPA-TDNN 声纹和 Mimi 参考音编码，24 kHz。 |
+| `voxcpm2-gguf` | Metal 双语言模型，MLX 参考编码、局部编码、扩散和音频解码 | 复用通用 Q8_0 GGUF，参考编码、局部网络和波形解码保留 FP32 计算，保留扩散时间表和 48 kHz 输出。 |
+| `s2-pro-4b-gguf` | MLX Slow、Fast、音频编码与解码 | 从上游权重离线校准的 8 位投影、独立输出头和全部 10 个码本。FP32 编解码，44.1 kHz。 |
+| `breeze-tts-2-gguf` | MLX 文本编码、主干、深度模型及声码器 | 原始 BF16 生成权重和完整的 16 个码本。深度网络使用可逆查表，保留稠密主干和上游 FP32 Mimi 参考音编码，FP32 流式解码，24 kHz。 |
+| `qwen3-asr-0.6b` | MLX 分块卷积、注意力，llama.cpp Metal 语言解码 | 预合并的 FP16 编码器和原 F16 GGUF。提供给识别运行时，不能作为 TTS 模型传给 `TTSEngine`。 |
 
-混合精度在加载时处理权重，不修改磁盘模型。相同种子在不同后端可能产生不同韵律。S2-Pro 和 Breeze 的专用图会核对权重版本。若使用定制拆分头、这两个模型的 LoRA 或 VoxCPM2 的 LocDiT LoRA，请显式设置 `precision="lossless"`。其他平台及自定义注册表沿用原精度策略。各权重的使用和分发条件见[模型许可表](model-licenses.md)。
+Qwen3-TTS 把每 262,144 个投影参数中出现的 BF16 位模式存成字典，用 12 位地址查表。Metal 在矩阵乘法中直接取值，加载时无须展开整块矩阵。投影矩阵的存储减少 23.4%，可逐位还原。文本投影结果离线保存为 FP32，流式声码器使用 FP32。无损指投影权重的存储，整条语音链路仍受后端计算顺序和采样影响。Talker 和预测器均支持相应的 GGUF LoRA 注意力、前馈和输出投影，适配器矩阵使用 F16、BF16 或 F32。通用包的加载方式维持不变。
+
+首包到达后是否能连续播放，取决于之后每一包的时间。在 M5 16 GB 设备上，按本次测量，MOSS 与 Qwen3-TTS 0.6B 支持实时对话。Qwen3-TTS 1.7B 和 VoxCPM2 虽能跟上播放，实际首响中位数高于 500 ms。S2-Pro 和 Breeze 需要预先合成或保留较长的播放缓冲。合成服务应保留引擎和同一音色的只读前缀，关闭迭代器后再提交下一轮。需要 S2-Pro、Breeze 或 MOSS 的自定义 GGUF LoRA、外接子集头或 VoxCPM2 的 LocDiT LoRA 时，请选择兼容的通用包并显式设置 `precision="lossless"`。
+
+**Built with Fish Audio**。S2-Pro 仅限研究和非商业使用，见 [Fish Audio Research License](https://huggingface.co/fishaudio/s2-pro/blob/1de9996b6be38b745688de084d87a5633f714e4e/LICENSE.md)。
+
+**Derived from Breeze TTS 2 by BreezeBlue and licensed for research and non-commercial use only.** 见 [BreezeBlue 模型许可](https://huggingface.co/BreezeBlue/Breeze-TTS-2/blob/3e28c5151381a722f1d8661b4118c298caa77aa4/LICENSE)。SDK 的代码许可不替代模型许可。
+
+参阅[各模型的使用和再分发条件](model-licenses.md)与[离线构建、实测及盲听方法](apple-evaluation.md)。
+
+## MOSS 音色与句尾
+
+新版 Apple 检查点补回了 OpenMOSS 用户回合起始标记。旧版通用包与早期 Apple 包的用户前缀缺少这个标记。对照同一参考音时，应先记录模型清单的 SHA-256、种子、文本和分句方式。换人、打断或更新参考音后，不能沿用上一句生成的音频上下文。
+
+在 MLX 的 MOSS 音色克隆模式下，遇到偶尔漏掉后半句或末尾重复说话，可以单独试用下列选项。
+
+```python
+with closing(engine.stream(text, voice=voice, seed=42, end_guard=True)) as audio:
+    for pcm in audio:
+        output.write(pcm)
+```
+
+`end_guard` 默认关闭。开启时会根据最近六帧的结束概率，推迟证据很弱的结束，或在错过明显的结束峰后停止生成。这会改变结束位置及后续分段的随机序列，遇到戏剧性停顿仍有提前结束的风险。它保留 16 路声码的采样参数，不剪裁已生成的波形。只适用于 `do_sample=True`。评估时固定其余参数，完整听到句尾，并对比多个随机种子。
 
 ## 检查延迟和连续性
 
@@ -78,6 +146,8 @@ with TTSEngine(model="s2-pro-4b-gguf") as engine:
 - `first_request` 是准备后的第一句。`warm_median` 是随后多轮的中位数。`first_ms` 从请求开始到第一个非空 PCM 块，不含语音识别、语言模型和声卡缓冲。
 - `rtf` 是合成耗时除以音频时长，小于 1 表示整体生成速度快于播放。`extra_buffer_ms` 按每个块的到达时间计算首包后还需要等待多久才能连续播放本句。数值越小越好。
 - `process_peak_rss_mib` 与 `mlx_peak_mib` 统计口径有重叠，不能相加。与其他程序共享统一内存时，首包和连续性可能波动。
+
+[实时性 API](../streamvox/realtime.py) 可以复用应用实际播放的 PCM 计时。每轮创建一个 `PlaybackMeter`。将可播放块送入队列时调用 `push(elapsed_ms, audio_ms, leading_ms=...)`，传入从提交文本到送入队列的累计毫秒、该块可播时长和首块保留的前导静音。完整一轮后调用 `finish()`，忽略中断、取消及无声结果。用 `assess_realtime(turns).supported` 判断，参见[指标定义和本机数据](apple-results.md)。这些调用不执行推理。
 
 ### 诊断启动提示
 

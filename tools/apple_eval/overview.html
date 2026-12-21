@@ -1,0 +1,101 @@
+<!doctype html>
+<html lang="zh-CN"><head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>语音实测与盲听 · StreamVox</title>
+<style>
+:root{font:15px/1.5 -apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif;color:#193735;background:#f5f6f1;--line:#d4dfd8;--dim:#526762;--dark:#113d38;--ink:#086552;--warm:#924c2c}*{box-sizing:border-box}body,h1,h2,h3,p{margin:0}body{font-variant-numeric:tabular-nums}main{max-width:1280px;padding:0 36px 35px;margin:auto}
+header,.between,nav,.brand,.acts,.row{display:flex;align-items:center;flex-wrap:wrap;gap:10px}header,.between{justify-content:space-between}header{padding:22px 0 17px;border-bottom:1px solid var(--line)}.brand{font-weight:720;letter-spacing:.02em}.mark{display:flex;align-items:center;gap:3px}.mark i{background:var(--ink);width:3px;height:12px;border-radius:4px}.mark i:nth-child(2){height:24px}.mark i:nth-child(3){height:17px}.mark i:nth-child(4){height:21px}
+.hero{padding:35px 0 26px}h1{font-size:clamp(30px,4vw,44px);line-height:1.25;letter-spacing:-.025em}p,small,footer{color:var(--dim)}.hero p{margin-top:12px;max-width:790px}.topline{font-size:13px;color:var(--ink);margin-bottom:10px;font-weight:650}h2{font-size:21px}a{color:var(--ink);text-decoration:none}a:hover{text-decoration:underline}
+button,select,.act{font:inherit;font-size:14px;border:1px solid var(--line);background:white;color:var(--ink);border-radius:9px;cursor:pointer;padding:8px 13px}button:hover,.act:hover{border-color:#78a699;text-decoration:none}button:focus-visible,a:focus-visible,summary:focus-visible,select:focus-visible{outline:3px solid #d99538;outline-offset:3px}
+nav{gap:2px;display:inline-flex;padding:3px;background:#e4eae4;border-radius:11px}
+button{border:1px solid transparent;background:transparent;color:var(--dim);font-weight:550}button[aria-pressed=true]{background:var(--dark);color:white}
+.intro{padding:14px 0;color:var(--dim);font-size:14px;max-width:990px}#list{display:grid;gap:10px}
+article{background:white;border:1px solid var(--line);border-radius:16px;padding:18px 20px}
+.top{display:grid;grid-template-columns:minmax(200px,1.2fr) 3fr auto;align-items:center;gap:16px}
+h3{font-size:18px;letter-spacing:-.02em}article small{display:block;margin:4px 0;font-size:13px}.stats{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:16px}.metric{min-width:0;display:flex;flex-direction:column;align-items:flex-start}.num{font-size:21px;font-weight:650;line-height:1.3}.num span{font-size:12px;font-weight:500;margin-left:3px;color:var(--dim)}
+.bar{margin-top:6px;width:100%;height:4px;background:#edf1ee;display:block;border-radius:2px}.bar i{display:block;height:100%;border-radius:2px;background:#529284}.slow .num{color:var(--warm)}.slow .bar i,.error .bar i{background:#ce8356}
+.acts{min-width:155px;justify-content:flex-end;gap:8px}.acts .primary{background:#e6f4ed;color:#07604c;font-weight:650;border-color:#c3dfd4}
+.note{font-size:13px;margin-top:12px}.details{display:grid;grid-template-columns:repeat(auto-fit,minmax(128px,1fr));gap:12px;margin:8px 0}summary{font-size:13px;color:var(--ink);cursor:pointer;width:fit-content;margin-top:10px}.digest{overflow-wrap:anywhere;font:12px/1.6 ui-monospace,monospace;padding-top:8px}
+#links{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(285px,100%),1fr));gap:12px;margin:15px 0 25px}
+.link{border-top:2px solid #82ac9f;padding:13px 6px 8px 0;display:block}.link b{display:flex;justify-content:space-between;font-size:16px}.link p{font-size:14px;margin-top:7px}
+section{margin-top:28px}footer{padding:16px 0 8px;border-top:1px solid var(--line);font-size:13px}footer p{margin-top:8px}
+@media(max-width:1010px){.top{grid-template-columns:1fr auto;gap:10px}.stats{grid-row:2;grid-column:1/-1}.acts{min-width:0}}
+@media(max-width:650px){main{padding:0 15px 20px}.hero{padding:26px 0 18px}.hero p{font-size:14px}.stats{grid-template-columns:repeat(3,1fr);gap:9px 13px}.num{font-size:19px}header{align-items:flex-start}article{padding:14px}.acts{justify-content:flex-start}.top{display:flex;flex-direction:column;align-items:stretch}.stats{order:1}.acts:empty{display:none}nav{max-width:100%}nav button{padding:7px 10px}.link p{font-size:13px}}
+</style></head>
+<body><main>
+<header><div class="brand"><span class="mark" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></span>StreamVox <small>×</small> NearMate</div><div class="row"><small>本地评测</small><a class="act" href="measurements.csv" download>下载数据 ↓</a></div></header>
+<div class="hero"><div class="topline" id="machine"></div><h1>语音实测与盲听</h1>
+<p>建议先听熟悉的角色，再核对指标。盲听页会随机交换 A 和 B，选完再揭晓。可以在同一进度切换音频，也可以听连续对话。</p></div>
+<div class="between"><nav aria-label="选择指标">
+<button type="button" data-tab="sound" aria-pressed="true">音色和发音</button>
+<button type="button" data-tab="time" aria-pressed="false">实时性</button>
+<button type="button" data-tab="resource" aria-pressed="false">资源</button>
+</nav><a href="#more">全部试听实验 ↓</a></div>
+<p class="intro" id="intro"></p>
+<div id="list" aria-live="polite"></div>
+<section id="more"><h2>全部试听实验</h2><div id="links"></div></section>
+<footer>原始精度和候选版本使用相同的参考音频、台词、采样参数和种子。专门比较分句和采样策略的实验会标明改变的条件。不同语料不能直接横向排名。
+<p>本页和音频均在本机。请保留同目录下的子文件夹。浏览器可能限制本地存储，建议定期从盲听页导出评分。录音与合成样本仅供本地研究和非商业对照，请勿上传或传播。</p>
+<p>Built with Fish Audio. Derived from Breeze TTS 2 by BreezeBlue and licensed for research and non-commercial use only.</p></footer>
+</main><script>
+"use strict";
+const data=__OVERVIEW__;
+const $=id=>document.getElementById(id);
+const elem=(tag,parent,text,cls)=>{const node=document.createElement(tag);if(text!=null)node.textContent=text;if(cls)node.className=cls;parent.append(node);return node};
+const panels={
+sound:{
+ intro:"声纹接近度衡量生成音和参考音的相似性，跨句一致性衡量同一角色在不同台词间的相似性。CER 按文字计错，口语 CER 允许常见读法。UTMOS 是自动估计，需结合试听。",
+ fields:[["speaker","声纹接近度",3],["consistency","跨句一致性",3],["spoken_cer_pct","口语 CER",2,"%"],["cer_pct","原文 CER",2,"%"],["utmos","UTMOS",2]],
+ extra:[["f0_hz","基频",1,"Hz"],["pitch_st","音高范围",1,"半音"],["pauses","停顿占比",1,"%",100],["tail_ms","尾部静音",0,"ms"],["hnr_db","谐噪比",1,"dB"],["repeated","重复比例",1,"%",100],["long_insertion","多出至少 5 字",1,"%",100],["long_deletion","漏掉至少 3 字",1,"%",100]]
+},
+time:{
+ intro:"热首包是引擎首次交付音频，起播是缓冲后开始送出的时间。预计首响用录音重放每轮开头的静音检测，取首个越过阈值的 10 毫秒窗口。均不含声卡和网络延迟。RTF 大于 1 表示生成赶不上播放，缺口按超过 80 毫秒的句数统计。",
+ fields:[["hot_ms","热首包中位",0,"ms"],["p95_ms","首包 P95",0,"ms"],["p99_ms","首包 P99",0,"ms"],["play_ms","起播中位",0,"ms"],["rtf","持续 RTF",2]],
+ extra:[["samples_hot","热请求数",0],["load_s","新进程加载",2,"秒"],["first_request_ms","首次请求首包",0,"ms"],["play_p95_ms","起播 P95",0,"ms"],["play_p99_ms","起播 P99",0,"ms"],["late80","缓冲后有缺口",0,"句"],["onset_ms","预计首响中位",0,"ms"],["onset_p95_ms","首响 P95",0,"ms"],["onset_p99_ms","首响 P99",0,"ms"],["post_gate_late80","静音处理后有缺口",0,"句"],["silent","未检测到声音",0,"句"]]
+},
+resource:{
+ intro:"各项内存可能重叠，请勿相加。GPU 在用内存、活跃率和功耗来自全机采样，包含其他应用。采样间隔内可能有更高峰值。单位音频能耗表示合成一秒语音期间 GPU 消耗的能量。",
+ fields:[["size_bytes","权重包",2,"GiB",1/1073741824],["mlx_mib","MLX 峰值",2,"GiB",1/1024],["gpu_active","GPU 活跃",1,"%",100],["gpu_w","GPU 平均",2,"W"],["gpu_j_per_audio_s","每秒音频",2,"J"]],
+ extra:[["physical_mib","进程物理占用",0,"MiB"],["rss_mib","进程 RSS",0,"MiB"],["device_gpu_median_mib","全机 GPU 在用中位",0,"MiB"],["device_gpu_peak_mib","全机 GPU 在用最高",0,"MiB"],["system_w","整机平均",2,"W"],["coverage","功耗采样覆盖",1,"%",100]]
+}};
+function metric(parent,row,field,bar){
+ const [key,label,decimals,units,factor=1]=field;
+ const value=row[key], valid=Number.isFinite(value);
+ const el=elem("div",parent,null,key==="rtf"&&value>1?"metric slow":key.endsWith("cer_pct")?"metric error":"metric");
+ elem("small",el,label);
+ const number=elem("div",el,valid?(value*factor).toFixed(decimals):"—","num");
+ if(valid&&units)elem("span",number,units);
+ if(valid&&bar){
+   const limit={speaker:1,consistency:1,utmos:5,gpu_active:1}[key]||Math.max(1,...data.rows.map(r=>Number.isFinite(r[key])?r[key]:0));
+   const i=elem("i",elem("span",el,null,"bar"));
+   i.style.width=Math.min(100,Math.max(0,100*value/limit))+"%";
+ }
+}
+function render(tab){
+ const cfg=panels[tab];$("intro").textContent=cfg.intro;
+ $("list").replaceChildren();
+ document.querySelectorAll("[data-tab]").forEach(b=>b.setAttribute("aria-pressed",String(b.dataset.tab===tab)));
+ for(const r of data.rows){
+   const box=elem("article",$("list"));
+   const top=elem("div",box,null,"top");
+   const head=elem("div",top);elem("h3",head,r.name);elem("small",head,[r.variant,r.n+" 条"].filter(Boolean).join(" · "));
+   const stats=elem("div",top,null,"stats");cfg.fields.forEach(f=>metric(stats,r,f,true));
+   const acts=elem("div",top,null,"acts");
+   if(r.listen)elem("a",acts,"盲听","act primary").href=r.listen;
+   if(r.report)elem("a",acts,"逐条对照","act").href=r.report;
+   if(r.note)elem("p",box,r.note,"note");
+   const exp=elem("details",box);elem("summary",exp,"更多指标与版本");
+   const detail=elem("div",exp,null,"details");cfg.extra.forEach(f=>metric(detail,r,f,false));
+   elem("p",exp,"SHA-256  "+r.manifest,"digest");
+ }
+}
+$("machine").textContent=data.device;
+document.querySelectorAll("[data-tab]").forEach(b=>b.onclick=()=>render(b.dataset.tab));
+for(const item of data.links){
+ const a=elem("a",$("links"),null,"link");a.href=item.file;
+ const name=elem("b",a,item.title);elem("span",name,"↗");elem("p",a,item.description);
+}
+render("sound");
+</script></body></html>

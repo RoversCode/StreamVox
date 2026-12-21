@@ -10,6 +10,7 @@ from typing import Mapping
 
 import numpy as np
 
+from ...assets.bfloat import open_table
 from ...assets.safetensors_io import load_safetensors
 from ...utils.log import logger
 
@@ -82,13 +83,13 @@ class S2ProAssets:
         path = self.paths[name]
         if not path.is_file():
             raise FileNotFoundError(f"缺失 S2-Pro embedding 资产：{path}")
-        return np.load(path, mmap_mode="r")
+        return open_table(path)
 
     def _load_text_embeddings(self, external_path: Path | None) -> np.ndarray:
         """优先加载 ``text_embeddings.npy``，缺失时回退加载外置浮点 safetensors ``token_embd``。"""
         npy_path = self.paths["text_embeddings"]
         if npy_path.is_file():
-            return np.load(npy_path, mmap_mode="r")
+            return open_table(npy_path)
         if external_path is None or not external_path.is_file():
             raise FileNotFoundError(f"缺失 S2-Pro embedding 资产：{npy_path}")
 

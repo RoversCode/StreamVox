@@ -8,7 +8,10 @@ from pathlib import Path
 import mlx.core as mx
 import numpy as np
 
+from ...assets.bfloat import open_table
+from .checkpoint import is_checkpoint, load_component
 from .onnx_graph import model_type
+from .voice_transformer import _linear
 
 _GRAPH_SHA256 = "6c45146790dbb40f4ef489967cbfb8978a9806a5c26b4615eb90e866f5166b61"
 _SPECIAL_TOKEN = 256000
@@ -51,6 +54,16 @@ class BreezeTextEncoder:
 
     def __init__(self, path: Path, worker):
         self.worker = worker
+        if is_checkpoint(path):
+            state = load_component(path, "breeze_text", {"special", "layers", "final_norm", "projection"})
+            self.lookup = open_table(path.with_name("breeze_lookup.npy"), shape=(262158, 1152))
+            self.special, self.layers = state["special"], state["layers"]
+            self.final_norm, self.projection = state["final_norm"], state["projection"]
+            self.dtype = self.projection.dtype
+            if len(self.layers) != _LAYERS or self.projection.shape != (1152, 2048):
+                raise ValueError("Breeze 原生文本编码器参数不符")
+            return
+        self.dtype = mx.float16
         weights = _weights(path)
         self.lookup = next(weights)
         self.special = mx.array(next(weights))
@@ -70,10 +83,8 @@ class BreezeTextEncoder:
                 out,
                 post,
                 pre_ffn,
-                # FFN 占文本编码器的大部分常驻权重。注意力仍用半精度，
-                # 前馈投影以 32 个权重为一组打包为 8 位。
-                mx.quantize(mx.concatenate([gate, up], axis=1).T, group_size=32, bits=8),
-                mx.quantize(down.T, group_size=32, bits=8),
+                (mx.contiguous(mx.concatenate([gate, up], axis=1).T),),
+                (mx.contiguous(down.T),),
                 post_ffn,
             )
             # 每次只保留一层的临时 FP32 副本。
@@ -110,25 +121,32 @@ class BreezeTextEncoder:
                 base=1e6 if global_layer else 1e4,
                 scale=0.125 if global_layer else 1.0,
                 offset=0,
-            ).astype(mx.float16)
+            ).astype(self.dtype)
 
         for i, (pre, qkv, qn, kn, out, post, pre_ffn, gate_up, down, post_ffn) in enumerate(self.layers):
-            y = rms(x, pre).astype(mx.float16)
-            q, k, v = mx.split(y @ qkv, [1024, 1280], axis=-1)
+            y = rms(x, pre).astype(self.dtype)
+            q, k, v = mx.split(_linear(y, qkv) if isinstance(qkv, tuple) else y @ qkv, [1024, 1280], axis=-1)
             q, k, v = (a.reshape(batch, length, -1, 256).transpose(0, 2, 1, 3) for a in (q, k, v))
             full = (i + 1) % 6 == 0
             q = rotary(rms(q, qn), full)
             k = rotary(rms(k, kn), full)
             y = mx.fast.scaled_dot_product_attention(q, k, v, scale=1 / 16, mask=padding if full else local)
-            x = x + rms(y.transpose(0, 2, 1, 3).reshape(batch, length, -1) @ out, post)
-            y = mx.quantized_matmul(rms(x, pre_ffn).astype(mx.float16), *gate_up, group_size=32, bits=8)
+            y = y.transpose(0, 2, 1, 3).reshape(batch, length, -1)
+            x = x + rms(_linear(y, out) if isinstance(out, tuple) else y @ out, post)
+            y = _linear(rms(x, pre_ffn).astype(self.dtype), gate_up)
             gate, up = mx.split(y, 2, axis=-1)
             gate = gate.astype(mx.float32)
             # T5Gemma2 使用 tanh 形式的 GELU。先转回 FP32，避免立方项溢出。
             gate = gate * (1 + mx.tanh(0.7978845608028654 * (gate + 0.044715 * gate**3))) * 0.5
-            y = mx.quantized_matmul((gate * up).astype(mx.float16), *down, group_size=32, bits=8)
+            y = _linear((gate * up).astype(self.dtype), down)
             x = x + rms(y, post_ffn)
-        result = rms(x, self.final_norm).astype(mx.float16) @ self.projection
+        x = rms(x, self.final_norm).astype(self.dtype)
+        if isinstance(self.layers[0][1], tuple):
+            from .precise import product
+
+            result = product(x, self.projection)
+        else:
+            result = x @ self.projection
         value = np.asarray(result.astype(mx.float32))
         if not np.isfinite(value).all():
             raise RuntimeError("Breeze 文本编码结果包含非有限值")

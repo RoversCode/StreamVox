@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import deque
-from typing import Sequence
+from typing import TYPE_CHECKING, Sequence
 
 import numpy as np
 
@@ -15,6 +15,11 @@ from ...stages.sampler import SamplingParams
 from .assets import CODEBOOK_VOCAB_SIZE, Qwen3Assets
 from .prompt_builder import Qwen3PromptData
 from .spec import SPECIAL_TOKENS
+
+if TYPE_CHECKING:
+    from ...backends.apple.qwen_talker import IndexedTalker
+    from ...backends.apple.qwen_lora import QwenAdapters
+
 
 # Talker 词表允许采样的特殊控制码（常规音频码区间为 [0, 2048)）。
 TALKER_ALLOWED_EXTRA_TOKENS: tuple[int, ...] = (
@@ -111,21 +116,27 @@ class Qwen3Talker:
         self,
         *,
         model_id: str,
-        model: LlamaModel,
+        model: LlamaModel | IndexedTalker,
         assets: Qwen3Assets,
         context_config: LlamaContextConfig,
-        adapter_pool: GgufAdapterPool | None = None,
+        adapter_pool: GgufAdapterPool | QwenAdapters | None = None,
         max_prefix_host_bytes: int = 256 * 1024 * 1024,
+        indexed: bool = False,
     ) -> None:
         self.assets = assets
-        self.stage = AutoregressiveStage(
-            stage_id="talker",
-            model_id=model_id,
-            model=model,
-            context_config=context_config,
-            position_layout=PositionLayout.MROPE_4D,
-            adapter_pool=adapter_pool,
-            max_prefix_host_bytes=max_prefix_host_bytes,
+        self._n_ctx = int(context_config.n_ctx)
+        self.stage = (
+            model
+            if indexed
+            else AutoregressiveStage(
+                stage_id="talker",
+                model_id=model_id,
+                model=model,
+                context_config=context_config,
+                position_layout=PositionLayout.MROPE_4D,
+                adapter_pool=adapter_pool,
+                max_prefix_host_bytes=max_prefix_host_bytes,
+            )
         )
         self._fused_buf = np.empty((1, assets.hidden_dim), dtype=np.float32)
         self._trailing_text_pool: np.ndarray | None = None
@@ -135,7 +146,7 @@ class Qwen3Talker:
     @property
     def n_ctx(self) -> int:
         """返回当前 Talker 上下文容量。"""
-        return int(self.stage.context.config.n_ctx)
+        return self._n_ctx
 
     @property
     def current_position(self) -> int:

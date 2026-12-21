@@ -4,7 +4,9 @@
 
 VoxCPM2 输出 48 kHz 高采样率单声道 `float32` 语音，注册名为 `voxcpm2-gguf`。它同时支持用自然语言文字设计声音、单参考音色克隆以及沿参考音频续写，适合既要高音质又要灵活控声的应用。
 
-ModelScope 默认仓库 `ChengHee/voxcpm2-gguf` 已附带通过数值验证的 CUDA BF16 加速权重，在 NVIDIA 显卡上初始化时传入 `precision=PrecisionPolicy.NATIVE_BF16` 即可自动启用，无需手动转换。默认转换权重采用 Apache-2.0 许可，详情见 [模型许可与来源](../model-licenses.md)。
+在符合条件的 Apple Silicon 设备上，3.1 首次按名称安装会选择 [VoxCPM2 Apple 权重](https://www.modelscope.cn/models/ChengHee/StreamVox-VoxCPM2-Apple)。语言模型复用通用 Q8_0 GGUF，由 llama.cpp Metal 直接读取。MLX 使用预排布的参考音编码、局部网络与音频解码参数。扩散时间表保持不变。参见 [macOS 指南](../macos.md)。
+
+通用仓库 `ChengHee/voxcpm2-gguf` 已附带通过数值验证的 CUDA BF16 加速权重，在 NVIDIA 显卡上初始化时传入 `precision=PrecisionPolicy.NATIVE_BF16` 即可自动启用，无需手动转换。默认转换权重采用 Apache-2.0 许可，详情见 [模型许可与来源](../model-licenses.md)。
 
 ## 1. 支持语言、模式与非语言标签
 

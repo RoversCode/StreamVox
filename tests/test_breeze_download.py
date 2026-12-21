@@ -150,7 +150,7 @@ def test_breeze_download_rejects_corrupt_optional_and_external_assets(
     target_root = tmp_path / "models"
 
     with pytest.raises(ValueError, match="sha256 mismatch"):
-        download.download_model(MODEL, target=target_root)
+        download.download_model(MODEL, target=target_root, variant="universal")
 
     assert not (target_root / MODEL).exists()
     assert not list(target_root.glob(f".{MODEL}.publish-*"))

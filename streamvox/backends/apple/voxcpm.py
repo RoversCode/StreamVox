@@ -8,7 +8,9 @@ import mlx.core as mx
 import numpy as np
 
 from .precise import product
+from .voxcpm_attention import local_attention
 from .voxcpm_linear import linear, pack, supports_packed_weights
+from .checkpoint import is_checkpoint, load_component
 from .weights import read_weights
 
 _ENCODER = "35007598b6a8ac728c91af7bd899242e2166e6f7b8ff1df68cc045f671bc05ea"
@@ -21,6 +23,22 @@ class _LocalTransformer:
     """LocEnc 和 LocDiT 共用的 12 层分组查询注意力，参数各自独立。"""
 
     def __init__(self, path: Path, *, encoder: bool):
+        if is_checkpoint(path):
+            names = {"weights", "in_proj", "layers", "norm", "cos", "sin"}
+            if not encoder:
+                names.update(("cond_proj", "out_proj"))
+            state = load_component(path, "vox_locenc" if encoder else "vox_locdit", names)
+            if len(state["layers"]) != 12:
+                raise ValueError("VoxCPM2 局部网络层数不匹配")
+            # 预排布矩阵需要支持按块读取 BF16，不能当作普通行主序权重加载。
+            if (
+                any(layer[1].dtype == mx.bfloat16 for layer in state["layers"])
+                and not supports_packed_weights()
+            ):
+                raise ValueError("此设备不支持已打包的 VoxCPM2 投影，请改用通用检查点。")
+            for name in names:
+                setattr(self, name, state[name])
+            return
         prefix = "locenc.encoder" if encoder else "estimator.decoder"
         rope = "/" + prefix.replace(".", "/") + "/rope_emb/Constant"
         cos, sin = rope + "_output_0", rope + "_1_output_0"
@@ -62,26 +80,11 @@ class _LocalTransformer:
             )
 
     def _transform(self, x):
-        batch, length, _ = x.shape
+        length = x.shape[1]
         cos, sin = self.cos[:length], self.sin[:length]
-
-        def rotate(h):
-            a, b = mx.split(h, 2, axis=-1)
-            return h * cos + mx.concatenate([-b, a], axis=-1) * sin
-
         for ln, qkv, out, post_ln, gate_up, down in self.layers:
             y = linear(mx.fast.rms_norm(x, ln, 1e-5), qkv)
-            heads = y.reshape(batch, length, 20, 128).transpose(0, 2, 1, 3)
-            q, k, v = mx.split(heads, [16, 18], axis=1)
-            # 局部注意力只有 5 或 11 个位置。显式保留 FP32 规约，避免短序列
-            # 回退至 TF32 矩阵乘法时影响声码和扩散轨迹。
-            q = rotate(q).reshape(batch, 2, 8, length, 128)
-            k = rotate(k)
-            score = mx.sum(q[..., None, :] * k[:, :, None, None, :, :], axis=-1) * (128**-0.5)
-            probabilities = mx.softmax(score, axis=-1, precise=True)
-            y = mx.sum(probabilities[..., None] * v[:, :, None, None, :, :], axis=-2)
-            y = y.reshape(batch, 16, length, 128)
-            x = x + linear(y.transpose(0, 2, 1, 3).reshape(batch, length, 2048), out)
+            x = x + linear(local_attention(y, cos, sin), out)
             gate, up = mx.split(linear(mx.fast.rms_norm(x, post_ln, 1e-5), gate_up), 2, axis=-1)
             x = x + linear(gate * mx.sigmoid(gate) * up, down)
         return mx.fast.rms_norm(x, self.norm, 1e-5)
@@ -110,7 +113,24 @@ class LocalEncoder(_LocalTransformer):
         return {"locenc_hidden": self.worker.call(self._apply, feeds["patches"])}
 
     def _apply(self, patches):
-        return np.asarray(self._run(mx.array(patches)))
+        batch, time, _, _ = patches.shape
+        total = batch * time
+        if total <= 25:
+            return np.asarray(self._run(mx.array(patches)))
+        # Each four-frame patch attends only to its own special token and
+        # four features. Bound intermediate lifetimes across a long prompt.
+        # A final singleton must still use the prefill reduction order.
+        values = mx.array(patches).reshape(1, total, 4, 64)
+        result = []
+        for start in range(0, total, 25):
+            block = values[:, start : start + 25]
+            size = block.shape[1]
+            if size == 1:
+                block = mx.concatenate([block, block], axis=1)
+            out = self._run(block)[:, :size]
+            mx.eval(out)
+            result.append(out)
+        return np.asarray(mx.concatenate(result, axis=1).reshape(batch, time, -1))
 
 
 class DiffusionEstimator(_LocalTransformer):
@@ -154,7 +174,8 @@ class DiffusionEstimator(_LocalTransformer):
         state = mx.array(x, dtype=mx.float32)
         batch = state.shape[0]
         condition = (
-            product(mx.array(cond).transpose(0, 2, 1), self.cond_proj) + self.weights["estimator.cond_proj.bias"]
+            product(mx.array(cond).transpose(0, 2, 1), self.cond_proj)
+            + self.weights["estimator.cond_proj.bias"]
         )
         condition = mx.concatenate([condition, condition], axis=0)
         mean = mx.array(mu).reshape(batch, -1, 1024)

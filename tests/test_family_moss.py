@@ -1221,17 +1221,20 @@ def test_runtime_multi_segment_telemetry_and_shutdown_idempotency(tmp_path: Path
         seed=42,
     )
     ref_codes = np.array([[1, 2, 3, 4], [5, 6, 7, 8]], dtype=np.int32)
-    chunks = list(
-        runtime.synthesize_stream(
-            text="第一段很长的测试句子。第二段同样很长的测试句子。",
-            mode="voice_clone",
-            prompt_audio_codes=ref_codes,
-            options=opts,
-            max_length=12,
-            min_length=2,
-            telemetry=tel,
-        )
+    stream = runtime.synthesize_stream(
+        text="第一段很长的测试句子。第二段同样很长的测试句子。",
+        mode="voice_clone",
+        prompt_audio_codes=ref_codes,
+        options=opts,
+        max_length=12,
+        min_length=2,
+        telemetry=tel,
     )
+    first = next(stream)
+    assert tel.first_chunk_ms >= tel.prefill_ms > 0
+    first_prefill = tel.prefill_ms
+    chunks = [first, *stream]
+    assert tel.prefill_ms >= first_prefill
     assert len(chunks) >= 2
     assert tel.frames_generated == 4  # 2 段 × 2 帧
     assert tel.prefix_cache_hit is True  # 第 2 段命中第 1 段的 voice_clone 前缀缓存！
@@ -1422,3 +1425,16 @@ def test_vocoder_metadata_dtype_nbytes_and_encoder_thread_safety(tmp_path: Path)
     encoder.close()
     with pytest.raises(RuntimeError, match="已关闭"):
         encoder.encode_reference_audio_array(wave, 48000)
+
+
+def test_temperature_overrides_are_independent_and_checked():
+    from streamvox.families.moss_tts_nano.family import MossTTSNanoFamily
+    family = MossTTSNanoFamily()
+    fields = dict(text_temperature=.55, audio_temperature=.8, audio_repetition_penalty=1.1,
+                  audio_top_p=.95, audio_top_k=25)
+    assert family.normalize_synthesize_kwargs(**fields) == fields
+    for key,value in [("text_temperature", True), ("audio_temperature", -1.), ("audio_top_p", 0.),
+                      ("audio_top_k", 0.1), ("audio_repetition_penalty", float("nan"))]:
+        with pytest.raises((TypeError, ValueError)):
+            family.normalize_synthesize_kwargs(**{key:value})
+    assert family.normalize_synthesize_kwargs() == {}

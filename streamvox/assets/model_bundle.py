@@ -680,5 +680,29 @@ def main(argv: Sequence[str] | None = None) -> int:
     return 0
 
 
+def apple_components(bundle: BundleValidationResult, root: Path, *names: str, enabled: bool) -> dict[str, Path]:
+    """只解析本次验证清单显式登记的原生组件，禁止混装和跨平台误读。"""
+    declared = set(bundle.asset_paths)
+    components = {name: root / f"{name}.mlx.json" for name in names}
+    if not any(path in declared for path in components.values()):
+        return {}
+    if not enabled:
+        raise ModelBundleError("此模型为 Apple Silicon 专用包，请使用默认的 Metal 模式或选择通用模型目录。")
+    for name, path in components.items():
+        if path not in declared or path.is_symlink() or path.stat().st_size > 16 << 20:
+            raise ModelBundleError(f"原生检查点缺少组件 {name}")
+        header = json.loads(path.read_bytes())
+        if header.get("format") != "streamvox.apple.1" or header.get("component") != name:
+            raise ModelBundleError(f"原生组件版本不符 {name}")
+        pieces = header.get("shards")
+        if not isinstance(pieces, list) or not 1 <= len(pieces) <= 1024:
+            raise ModelBundleError(f"无效的原生分片索引 {name}")
+        for idx, row in enumerate(pieces):
+            filename = f"{name}-{idx:04}.safetensors"
+            if row.get("file") != filename or root / filename not in declared:
+                raise ModelBundleError(f"未列入模型清单的分片 {filename}")
+    return components
+
+
 if __name__ == "__main__":
     raise SystemExit(main())

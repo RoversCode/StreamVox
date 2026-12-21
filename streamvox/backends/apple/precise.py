@@ -53,3 +53,57 @@ def product(x, weight):
         output_dtypes=[mx.float32],
     )[0]
     return y[:, :m, :n].reshape(*x.shape[:-1], n)
+
+
+def projection(x, weight):
+    """Respect FP32 decoder projections without changing global MLX settings."""
+    return product(x, weight) if x.dtype == mx.float32 else x @ weight
+
+
+@lru_cache(maxsize=1)
+def _tiny_projection():
+    return mx.fast.metal_kernel(
+        name="streamvox_row_pair",
+        input_names=["x", "w"],
+        output_names=["y"],
+        source="""
+            const uint n = thread_position_in_grid.y * 4;
+            const uint lane = thread_position_in_grid.x;
+            float a[M][4] = {};
+            for (uint k = lane * 4; k < K; k += 128) {
+                float4 rows[M];
+                for (uint m = 0; m < M; ++m) {
+                    uint j = m * K + k;
+                    rows[m] = float4(x[j], x[j+1], x[j+2], x[j+3]);
+                }
+                for (uint c = 0; c < 4; ++c) {
+                    uint j = (n + c) * K + k;
+                    const float4 weight(w[j], w[j+1], w[j+2], w[j+3]);
+                    for (uint m = 0; m < M; ++m)
+                        a[m][c] += dot(rows[m], weight);
+                }
+            }
+            for (uint m = 0; m < M; ++m) {
+                for (uint c = 0; c < 4; ++c) {
+                    float total = simd_sum(a[m][c]);
+                    if (lane == 0) y[m * N + n + c] = total;
+                }
+            }
+        """,
+    )
+
+
+def project_half(x, weight):
+    """FP16 权重驻留，1 或 2 行输入共用读带宽，门控异常值及累加全程 FP32。"""
+    n, k = weight.shape
+    m = x.size // k
+    if m not in (1, 2) or x.shape[-1] != k or k % 128 or n % 4 or weight.dtype not in (mx.float16, mx.bfloat16):
+        raise ValueError("Unsupported projection geometry")
+    return _tiny_projection()(
+        inputs=[x.astype(mx.float32), weight],
+        template=[("M", m), ("N", n), ("K", k)],
+        grid=(32, n // 4, 1),
+        threadgroup=(32, 1, 1),
+        output_shapes=[(*x.shape[:-1], n)],
+        output_dtypes=[mx.float32],
+    )[0]

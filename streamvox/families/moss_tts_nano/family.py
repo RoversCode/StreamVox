@@ -254,10 +254,13 @@ class MossTTSNanoFamily:
             "mode",
             "seed",
             "remove_meaningless_chars",
+            "phrase_mode",
+            "end_guard",
             "max_length",
             "min_length",
             "max_new_frames",
             "do_sample",
+            "text_temperature", "audio_temperature", "audio_repetition_penalty", "audio_top_p", "audio_top_k",
             "first_chunk_frames",
             "steady_chunk_frames",
             "track_performance",
@@ -268,6 +271,8 @@ class MossTTSNanoFamily:
                 continue
             normalized[key] = value
 
+        if "phrase_mode" in normalized and normalized["phrase_mode"] not in ("original","balanced","spoken"):
+            raise ValueError("phrase_mode 必须为 original、balanced 或 spoken")
         if "mode" in normalized:
             normalized["mode"] = _normalize_mode_value(normalized["mode"])
         if "seed" in normalized:
@@ -276,9 +281,25 @@ class MossTTSNanoFamily:
                 raise TypeError("seed 必须为整数。")
             normalized["seed"] = int(raw_seed)
 
-        for bool_key in ("remove_meaningless_chars", "do_sample", "track_performance"):
+        for bool_key in ("remove_meaningless_chars", "do_sample", "track_performance", "end_guard"):
             if bool_key in normalized and not isinstance(normalized[bool_key], bool):
                 raise TypeError(f"{bool_key} 必须为布尔值。")
+
+        if normalized.get("end_guard") and normalized.get("do_sample") is False:
+            raise ValueError("end_guard 仅适用于采样模式")
+
+        # 控制位温度只影响是否结束，不应同时改变音频 token 的采样分布。
+        for key in ("text_temperature", "audio_temperature", "audio_repetition_penalty", "audio_top_p"):
+            if key not in normalized:
+                continue
+            value = normalized[key]
+            if isinstance(value, bool) or not isinstance(value, (float, int)):
+                raise TypeError(f"{key} 必须为数值。")
+            if not np.isfinite(value) or value <= 0 or (key == "audio_top_p" and value > 1):
+                raise ValueError(f"{key} 数值无效。")
+            normalized[key] = float(value)
+        if "audio_top_k" in normalized:
+            normalized["audio_top_k"] = _validate_non_negative_int("audio_top_k", normalized["audio_top_k"])
 
         for pos_key in ("max_length", "max_new_frames", "first_chunk_frames", "steady_chunk_frames"):
             if pos_key in normalized:
@@ -349,21 +370,33 @@ class MossTTSNanoFamily:
             raise ValueError("voice_clone 模式必须提供包含参考音频码本的音色。")
 
         sample_cfg = runtime.config.sample
+        phrase_mode = str(normalized_kwargs.get("phrase_mode", "original"))
+        if phrase_mode=="spoken":
+            from .phrases import spoken_zh
+
+            text = spoken_zh(text)
         do_sample = bool(normalized_kwargs.get("do_sample", sample_cfg.do_sample))
+        end_guard = bool(normalized_kwargs.get("end_guard", False))
+        if end_guard and (runtime.execution_mode != "mlx" or not do_sample or resolved_mode != "voice_clone"):
+            raise ValueError("end_guard 需要 MLX、音色克隆及采样模式")
         options = MossGenerationOptions(
+            end_guard=end_guard,
             max_new_frames=int(normalized_kwargs.get("max_new_frames", runtime.config.max_new_frames)),
             do_sample=do_sample,
-            text_temperature=sample_cfg.text_temperature,
-            audio_temperature=sample_cfg.audio_temperature,
-            audio_top_p=sample_cfg.audio_top_p,
-            audio_top_k=sample_cfg.audio_top_k,
-            audio_repetition_penalty=sample_cfg.audio_repetition_penalty,
+            text_temperature=float(normalized_kwargs.get("text_temperature", sample_cfg.text_temperature)),
+            audio_temperature=float(normalized_kwargs.get("audio_temperature", sample_cfg.audio_temperature)),
+            audio_top_p=float(normalized_kwargs.get("audio_top_p", sample_cfg.audio_top_p)),
+            audio_top_k=int(normalized_kwargs.get("audio_top_k", sample_cfg.audio_top_k)),
+            audio_repetition_penalty=float(
+                normalized_kwargs.get("audio_repetition_penalty", sample_cfg.audio_repetition_penalty)
+            ),
             seed=normalized_kwargs.get("seed"),  # type: ignore[arg-type]
         )
 
         yield from runtime.synthesize_stream(
             text=text,
             mode=resolved_mode,
+            balanced_phrases=phrase_mode in ("balanced","spoken"),
             prompt_audio_codes=prompt_codes,
             prompt_text=prompt_text,
             adapters=combined_adapters,

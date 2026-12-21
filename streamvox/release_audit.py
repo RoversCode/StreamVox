@@ -37,6 +37,15 @@ def source_files(project_root: Path) -> dict[str, str]:
             for path in sorted((project_root / package).rglob("*.py"))}
 
 
+def runtime_configs(project_root: Path) -> dict[str, str]:
+    """核验模型参数与固定的 Apple 版本清单，不将这些数据文件计入 Python 模块数。"""
+    catalog = project_root / "streamvox/assets/apple-models.json"
+    if not catalog.is_file() or catalog.is_symlink():
+        raise ValueError("构建源码缺少可信的 apple-models.json")
+    files = [catalog, *sorted((project_root / "streamvox/families/config").glob("*.yaml"))]
+    return {file.relative_to(project_root).as_posix(): sha256_file(file) for file in files}
+
+
 def license_files(project_root: Path) -> dict[str, str]:
     """记录 SDK 与第三方许可原文，防止打包规则遗漏声明。
 
@@ -167,12 +176,11 @@ def _audit_wheel(wheel_path, project_root, *, version, tag, macos_arch=None):
         if json.loads(archive.read(manifest_path)) != expected_manifest:
             raise ValueError("wheel 原生资产来源清单不正确。")
     sources = source_files(project_root)
+    configs = runtime_configs(project_root)
     if macos_arch is None:
-        _verify_payload(hashes, sources)
+        _verify_payload(hashes, {**sources, **configs})
         native_count = len(NATIVE_DLL_SHA256)
     else:
-        config = project_root / "streamvox/families/config"
-        configs = {p.relative_to(project_root).as_posix(): sha256_file(p) for p in config.glob("*.yaml")}
         _verify_macos_payload(hashes, {**sources, **configs}, native)
         native_count = len(native)
     for path, digest in license_files(project_root).items():
@@ -214,7 +222,7 @@ def audit_sdist(sdist_path: Path, project_root: Path) -> dict:
                 else:
                     hashes[path] = hashlib.file_digest(handle, "sha256").hexdigest()
     sources = source_files(project_root)
-    _verify_payload(hashes, sources)
+    _verify_payload(hashes, {**sources, **runtime_configs(project_root)})
     required = {"pyproject.toml", "setup.py", "MANIFEST.in", "README.md", "uv.lock"}
     if not required.issubset(hashes) or manifest != native_manifest():
         raise ValueError("源码发行缺少标准重建文件或原生来源清单。")
