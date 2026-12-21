@@ -4,7 +4,7 @@ StreamVox 是一个本地运行的 Python 流式语音合成（TTS）库。传�
 
 语音推理使用 llama.cpp 和 ONNX Runtime，Apple Silicon 还会使用 MLX。**不需要安装 PyTorch**。首次按模型名调用时会自动从 ModelScope 下载并校验权重，之后全程离线运行。
 
-**StreamVox 3.1.0** 提供 Windows x64 和 [macOS 15+ Apple Silicon](docs/macos.md) 的 CPython 3.12 安装包。Linux x86_64 可以从源码运行。2.x 用户请先阅读[接口与音色迁移指南](docs/migration-3.md)。SDK 自有代码采用 Apache-2.0，模型权重按各自许可条款使用。[SDK 许可证](LICENSE) · [模型许可](docs/model-licenses.md)
+**StreamVox 3.1.1** 提供 Windows x64 和 [macOS 15+ Apple Silicon](docs/macos.md) 的 CPython 3.12 安装包。Linux x86_64 可以从源码运行。2.x 用户请先阅读[接口与音色迁移指南](docs/migration-3.md)。SDK 自有代码采用 Apache-2.0，模型权重按各自许可条款使用。[SDK 许可证](LICENSE) · [模型许可](docs/model-licenses.md)
 
 ## 文档导航
 
@@ -61,11 +61,11 @@ StreamVox 是一个本地运行的 Python 流式语音合成（TTS）库。传�
 
 ### macOS（Apple Silicon）
 
-从 [v3.1.0 Releases](https://github.com/RoversCode/StreamVox/releases/tag/v3.1.0) 下载 arm64 安装包，使用原生 CPython 3.12 执行以下命令。
+从 [v3.1.1 Releases](https://github.com/RoversCode/StreamVox/releases/tag/v3.1.1) 下载 arm64 安装包，使用原生 CPython 3.12 执行以下命令。
 
 ```sh
 uv venv --python 3.12
-uv pip install ./streamvox-3.1.0-cp312-none-macosx_15_0_arm64.whl
+uv pip install ./streamvox-3.1.1-cp312-none-macosx_15_0_arm64.whl
 ```
 
 安装后，`TTSEngine(model=...)` 会在空目录按设备能力选择固定版本的 Apple Silicon 权重，校验后直接使用 Metal 和 MLX。已有的本地目录可以继续使用。升级、回退和 GPU 分工见 [macOS 指南](docs/macos.md)。参见 [M5 的首包、首响、实时对话判断与音质结果](docs/apple-results.md)和[复现说明](docs/apple-evaluation.md)。
@@ -81,14 +81,14 @@ uv venv --python 3.12 --managed-python
 .venv\Scripts\Activate.ps1
 ```
 
-从 [GitHub Releases](https://github.com/RoversCode/StreamVox/releases/tag/v3.1.0) 下载 `streamvox-3.1.0-cp312-none-win_amd64.whl`，按你的硬件选一条命令安装：
+从 [GitHub Releases](https://github.com/RoversCode/StreamVox/releases/tag/v3.1.1) 下载 `streamvox-3.1.1-cp312-none-win_amd64.whl`，按你的硬件选一条命令安装：
 
 | 硬件环境 | 安装命令 |
 | --- | --- |
-| 纯 CPU | `uv pip install "./streamvox-3.1.0-cp312-none-win_amd64.whl[cpu]"` |
-| AMD / Intel 显卡或核显（DirectML） | `uv pip install "./streamvox-3.1.0-cp312-none-win_amd64.whl[directml]"` |
-| NVIDIA 显卡（全 CUDA，推荐） | `uv pip install "./streamvox-3.1.0-cp312-none-win_amd64.whl[onnx-cuda,llama-cuda]"` |
-| NVIDIA 显卡（ONNX 走 DirectML，语言模型走 CUDA） | `uv pip install "./streamvox-3.1.0-cp312-none-win_amd64.whl[directml,llama-cuda]"` |
+| 纯 CPU | `uv pip install "./streamvox-3.1.1-cp312-none-win_amd64.whl[cpu]"` |
+| AMD / Intel 显卡或核显（DirectML） | `uv pip install "./streamvox-3.1.1-cp312-none-win_amd64.whl[directml]"` |
+| NVIDIA 显卡（全 CUDA，推荐） | `uv pip install "./streamvox-3.1.1-cp312-none-win_amd64.whl[onnx-cuda,llama-cuda]"` |
+| NVIDIA 显卡（ONNX 走 DirectML，语言模型走 CUDA） | `uv pip install "./streamvox-3.1.1-cp312-none-win_amd64.whl[directml,llama-cuda]"` |
 
 > `cpu`、`directml`、`onnx-cuda` 对应不同的 ONNX Runtime 安装包，同一环境只能三选一；`llama-cuda` 可与任意一组搭配。
 

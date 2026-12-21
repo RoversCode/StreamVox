@@ -168,3 +168,31 @@ def test_dropping_unclosed_encoder_releases_compiled_state(monkeypatch):
     gc.collect()
     assert ref() is None
     assert MetalCache._active == count
+
+
+def test_repeated_asr_prefix_survives_a_change_of_worker_threads():
+    """A final request can reuse a partial result after its event loop has shut down."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    import mlx.core as mx
+    import numpy as np
+
+    from streamvox.backends.apple.qwen_asr import AppleQwenEncoder, valid_frames
+
+    encoder = object.__new__(AppleQwenEncoder)
+    encoder.clear_prefix()
+    blocks = []
+
+    def predict(mel):
+        blocks.append(len(mel))
+        return mx.broadcast_to(mel[:, 0, :1, None], (len(mel), 13, 896)) + 2
+
+    encoder._front = predict
+    encoder._back = lambda x: x * 3
+    samples = np.broadcast_to(np.arange(620, dtype="f"), (128, 620)).copy()
+    for n in (301, 301, 414, 500, 500, 499, 88):
+        with ThreadPoolExecutor(1) as pool:
+            got = pool.submit(encoder.encode, samples[:, :n]).result()
+        expected = np.repeat((samples[0, :n:100] + 2) * 3, 13)[: valid_frames(n)]
+        np.testing.assert_array_equal(got[:, 0], expected)
+    assert blocks == [4, 1, 2, 1, 1, 1] and encoder.cached_chunks == 0
