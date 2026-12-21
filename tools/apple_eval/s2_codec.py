@@ -64,9 +64,9 @@ def reference(original, *, include_encoder=False):
         active = (delta >= 0) & (delta < window)
 
         def rotate(y):
-            l, r = y.reshape(1, n, 16, 32, 2).unbind(-1)
+            real, imag = y.reshape(1, n, 16, 32, 2).unbind(-1)
             c, s = rot.unbind(-1)
-            return torch.stack([l * c - r * s, l * s + r * c], -1).flatten(3).transpose(1, 2)
+            return torch.stack([real * c - imag * s, real * s + imag * c], -1).flatten(3).transpose(1, 2)
 
         for i in range(layers):
             root = f"{name}.layers.{i}."
@@ -188,7 +188,8 @@ def run(args):
     control = reference(args.original)
     expected = {name: control(c) for name, c in inputs.items()}
     del control
-    import torch, gc
+    import torch
+    import gc
 
     gc.collect()
     torch.mps.empty_cache()

@@ -109,8 +109,8 @@ def report(a, b, out):
         f, g = [load(k.with_suffix(".json")) for k in (item, pair)]
         if any(f[k] != g[k] for k in ["text", "role", "seed", "ix", "cycle"]):
             raise ValueError("Mismatched recordings")
-        with np.load(item, allow_pickle=False) as l, np.load(pair, allow_pickle=False) as r:
-            rows.append(dict(case=item.stem, **compare(l, r)))
+        with np.load(item, allow_pickle=False) as left, np.load(pair, allow_pickle=False) as right:
+            rows.append(dict(case=item.stem, **compare(left, right)))
     if not rows:
         raise ValueError("No measurements")
     aligned = [row for row in rows if row["inputs"] and row["reference"]]

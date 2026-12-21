@@ -19,7 +19,9 @@ def _torch_block(x, w, prefix):
     def pair(name):
         return (w[prefix + name + ".weight"], w[prefix + name + ".bias"])
 
-    norm = lambda v, name: F.layer_norm(v, (768,), *pair(name), 1e-5)
+    def norm(v, name):
+        return F.layer_norm(v, (768,), *pair(name), 1e-5)
+
     y = F.linear(norm(x, "ln_1"), *pair("attn.c_attn"))
     b, t, _ = x.shape
     q, k, v = (a.reshape(b, t, 12, 64).transpose(1, 2) for a in torch.chunk(y, 3, dim=-1))

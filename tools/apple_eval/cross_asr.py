@@ -131,7 +131,10 @@ def transcribe(model, cache, runs, limit):
 def aggregate(rows):
     if not rows:
         raise ValueError("Empty ASR score set")
-    total = lambda f: sum(r.get(f, 0) for r in rows)
+
+    def total(f):
+        return sum(r.get(f, 0) for r in rows)
+
     result = dict(
         n=len(rows),
         chars=total("chars"),

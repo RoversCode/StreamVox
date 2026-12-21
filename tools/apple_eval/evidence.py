@@ -117,7 +117,9 @@ def crossed(baseline, candidate, *, draws=4000, rates=CHARACTER_RATES, fields=FI
         return np.array([rows[k].get(f) for k in keys], dtype="d").reshape(shape)
 
     def interval(numerator, denominator):
-        cell = lambda x: x.sum(axis=(2, 3)).reshape(-1)
+        def cell(x):
+            return x.sum(axis=(2, 3)).reshape(-1)
+
         size = weights @ cell(denominator)
         valid = size > 0
         if not np.any(valid):

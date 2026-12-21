@@ -16,10 +16,10 @@ from streamvox.backends.apple.voice_transformer import VoiceTransformer, _linear
 def restore(high, low):
     if high.shape != low.shape or high.dtype != mx.uint32 or low.dtype != mx.uint32:
         raise ValueError("Incompatible nibble planes")
-    h, l = [np.ascontiguousarray(np.asarray(x)).view("u1") for x in (high, low)]
-    out = np.empty((len(h), 2 * h.shape[-1]), dtype=np.uint8)
-    out[:, ::2] = (h << 4) | (l & 15)
-    out[:, 1::2] = (h & 240) | (l >> 4)
+    upper, lower = [np.ascontiguousarray(np.asarray(x)).view("u1") for x in (high, low)]
+    out = np.empty((len(upper), 2 * upper.shape[-1]), dtype=np.uint8)
+    out[:, ::2] = (upper << 4) | (lower & 15)
+    out[:, 1::2] = (upper & 240) | (lower >> 4)
     return out.view("<u4")
 
 
@@ -35,11 +35,11 @@ def decompose(weights):
         raise ValueError("Expected a group-32 affine byte matrix")
     q = np.ascontiguousarray(np.asarray(raw)).view("u1")
     even, odd = q[:, ::2], q[:, 1::2]
-    h = mx.array(np.ascontiguousarray((even >> 4) | (odd & 240)).view("<u4"))
-    l = mx.array(np.ascontiguousarray((even & 15) | (odd << 4)).view("<u4"))
-    if not np.array_equal(restore(h, l), np.asarray(raw)):
+    upper = mx.array(np.ascontiguousarray((even >> 4) | (odd & 240)).view("<u4"))
+    lower = mx.array(np.ascontiguousarray((even & 15) | (odd << 4)).view("<u4"))
+    if not np.array_equal(restore(upper, lower), np.asarray(raw)):
         raise ValueError("Reversible nibble mapping failed")
-    return h, l, scale, bias
+    return upper, lower, scale, bias
 
 
 @lru_cache(maxsize=1)

@@ -43,7 +43,10 @@ def calibrated(w, bits, power):
     encoded, scales, biases = pack(w, bits, group)
     weights = power.astype(mx.float32).reshape(1, -1, group)
     weights = weights / mx.maximum(mx.sum(weights, axis=-1, keepdims=True), 1e-25)
-    reduce = lambda x: mx.sum(x * weights, axis=-1, keepdims=True)
+
+    def reduce(x):
+        return mx.sum(x * weights, axis=-1, keepdims=True)
+
     chunks = []
     for start in range(0, w.shape[0], 256):
         sl = slice(start, start + 256)

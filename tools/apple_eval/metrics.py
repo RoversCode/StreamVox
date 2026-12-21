@@ -38,8 +38,11 @@ def edit_counts(a, b):
 def score_transcript(expected, actual):
     ref, hyp = map(normalize, (expected, actual))
     s, d, i = edit_counts(ref, hyp)
+
     # A diagnostic for excessive recurring phrases, including non-adjacent loops.
-    counts = lambda text: Counter(text[j : j + 3] for j in range(len(text) - 2))
+    def counts(text):
+        return Counter(text[j : j + 3] for j in range(len(text) - 2))
+
     base = counts(ref)
     repeated = any(n > max(1, base[k]) for k, n in counts(hyp).items())
     result = dict(
@@ -60,7 +63,10 @@ def score_transcript(expected, actual):
         spoken_cer=sum(edits) / max(1, len(spoken_ref)), spoken_edits=sum(edits), spoken_chars=len(spoken_ref)
     )
     if expected.isascii():
-        words = lambda a: re.findall(r"[a-z0-9]+(?:'[a-z]+)?", a.lower().replace("’", "'"))
+
+        def words(a):
+            return re.findall(r"[a-z0-9]+(?:'[a-z]+)?", a.lower().replace("’", "'"))
+
         ref_words = words(expected)
         result["wer"] = sum(edit_counts(ref_words, words(actual))) / max(1, len(ref_words))
     return result
@@ -88,7 +94,10 @@ def acoustics(audio, rate):
     ratio = np.sum(power[:, hi]) / max(1e-12, power.sum())
     speech = power[active, 1:] + 1e-12
     flatness = np.exp(np.log(speech).mean(axis=1)) / speech.mean(axis=1) if len(speech) else []
-    db = lambda v: 20.0 * np.log10(max(float(v), 1e-7))
+
+    def db(v):
+        return 20.0 * np.log10(max(float(v), 1e-7))
+
     return dict(
         lead_ms=lead,
         tail_ms=tail,

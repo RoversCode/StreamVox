@@ -50,7 +50,7 @@ def capture(args):
     out = args.out
     out.mkdir(exist_ok=True, parents=True)
     speakers = json.loads(args.voices.read_bytes())
-    texts = [l.split("\t", 1)[1] for l in args.corpus.read_text(encoding="utf-8").splitlines() if l]
+    texts = [line.split("\t", 1)[1] for line in args.corpus.read_text(encoding="utf-8").splitlines() if line]
     original = Qwen3Talker.prefill
     advance = Qwen3Talker.decode_step
     residual = Qwen3CodePredictor.predict_frame

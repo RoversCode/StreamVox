@@ -24,7 +24,10 @@ def partition(x):
         raise ValueError("Expected two finite conditions, several texts and multiple seeds")
     names = ("role", "condition", "text", "seed")
     axes = (1, 2, 3)
-    variance = lambda z: float(np.mean(np.sum(np.square(z), axis=-1)))
+
+    def variance(z):
+        return float(np.mean(np.sum(np.square(z), axis=-1)))
+
     total = variance(x - np.mean(x, axis=axes, keepdims=True))
     components = {(): np.mean(x, axis=axes, keepdims=True)}
     result = {"total": total}
@@ -66,7 +69,10 @@ def grid(a, b):
 
 def cosines(x):
     """Keep the matched draws separate from the seed-only perturbation and other contexts."""
-    cosine = lambda a, b: np.sum(a * b, axis=-1)
+
+    def cosine(a, b):
+        return np.sum(a * b, axis=-1)
+
     result = {"paired": stats(cosine(x[:, 0], x[:, 1]).reshape(-1))}
     for j, name in enumerate(("reference", "candidate")):
         v = x[:, j]
