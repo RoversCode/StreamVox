@@ -164,16 +164,26 @@ class AppleQwenEncoder:
                 blocks.append(features[: self.reused_chunks])
         for offset in range(self.reused_chunks, len(chunks), 8):
             features = self._front(mx.array(chunks[offset : offset + 8]))
-            mx.eval(features)
+            # Limit peak memory on long recordings. For the common single batch,
+            # submit the front end together with the transformer and cache view.
+            if offset + 8 < len(chunks):
+                mx.eval(features)
             blocks.append(features)
         encoded = blocks[0] if len(blocks) == 1 else mx.concatenate(blocks, axis=0)
         # Cache at most 16s of this utterance, never an unbounded view or a
         # Transformer KV cache: every attention layer remains bidirectional.
+        next_prefix = None
         if 0 < complete <= 16:
-            if self.reused_chunks != complete or self.cached_chunks != complete:
-                self._prefix = (chunks[:complete].copy(), encoded[:complete])
-        else:
-            self._prefix = None
+            if self.reused_chunks == complete and self.cached_chunks == complete:
+                next_prefix = prefix
+            else:
+                next_prefix = (chunks[:complete].copy(), encoded[:complete])
         values = encoded.reshape(1, -1, 896)[:, : valid_frames(frames)]
         result = self._back(values)
-        return np.asarray(result)[0]
+        if next_prefix is not None and next_prefix is not prefix:
+            # A slice is its own lazy operation. Materialize it on this thread's
+            # Metal stream before a later partial/final call can reuse it.
+            mx.eval(result, next_prefix[1])
+        output = np.asarray(result)[0]
+        self._prefix = next_prefix
+        return output

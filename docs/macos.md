@@ -2,7 +2,7 @@
 
 [返回首页](../README.md) · [实测与音质报告](apple-results.md) · [合成接口](usage.md) · [权重许可](model-licenses.md)
 
-使用 macOS 15 或更高版本和原生 arm64 CPython 3.12。从 [GitHub Releases](https://github.com/RoversCode/StreamVox/releases/tag/v3.1.0) 下载 Apple Silicon wheel，或从同一版本的 Git 提交运行。独立安装不需要 NearMate、PyTorch 或 CUDA。
+使用 macOS 15 或更高版本和原生 arm64 CPython 3.12。从 [GitHub Releases](https://github.com/RoversCode/StreamVox/releases/tag/v3.1.1) 下载 Apple Silicon wheel，或从同一版本的 Git 提交运行。独立安装不需要 NearMate、PyTorch 或 CUDA。
 
 ## 安装
 
@@ -11,7 +11,7 @@
 ```sh
 uv venv --python 3.12
 .venv/bin/python -c 'import platform; assert platform.machine() == "arm64"'
-uv pip install "./streamvox-3.1.0-cp312-none-macosx_15_0_arm64.whl"
+uv pip install "./streamvox-3.1.1-cp312-none-macosx_15_0_arm64.whl"
 ```
 
 也可以直接在 StreamVox 仓库根目录运行源码。下列命令会从 llama.cpp 的 b8683 发行归档准备 Metal 动态库，需安装 Xcode 命令行工具。准备工具校验 SHA-256、调整相对库路径并重新做本机签名。
@@ -93,6 +93,8 @@ download_model(
     local_snapshot=Path("/Volumes/Models/moss-tts-nano-onnx"),
 )
 ```
+
+使用流式识别时请安装 3.1.1 或更高版本。它会在当前 Metal 流里完成卷积缓存的计算，允许后续请求在另一个工作线程串行继续。仍应对同一个编码器的调用串行化。原有 3.1.0 原生检查点可以直接复用。
 
 ## GPU 分工
 
