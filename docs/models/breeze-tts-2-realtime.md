@@ -6,7 +6,7 @@
 
 **Derived from Breeze TTS 2 by BreezeBlue and licensed for research and non-commercial use only.** 权重及输出的使用范围见随模型提供的 `MODEL_LICENSE` 和 `NOTICE`。SDK 代码采用 Apache-2.0。
 
-M5 16 GB 上预加载后，288 条实测总 RTF 为 0.641，首包中位数 81 ms。原版相同题目的历史记录为 1.466 和 164 ms。应用还需留出识别、渲染或其他模型的计算时间。建议在实际并发负载下[检查连续播放](../macos.md#检查延迟和连续性)。
+[3.2.0 正式包在 M5 上的首包和内存](../../README.md#mac-首包与统一内存)使用同批中文短句测量。另一次 [288 条历史对照](breeze-tts-2-realtime-results.md#原版与实时版)中，3.1.2 独立扩展的总 RTF 为 0.641，首包中位数 81 ms。3.1.0 原版为 1.466 和 164 ms。应用还需留出识别、渲染或其他模型的计算时间。建议在实际并发负载下[检查连续播放](../macos.md#检查延迟和连续性)。
 
 ## 本机运行
 
@@ -147,18 +147,6 @@ with open_engine() as engine:
 层号从 1 开始。离线转换先从可逆查表恢复原始 BF16 位模式，使用输入通道二阶矩给权重误差加权。每组尝试多组初始范围，交替确定整数码值和仿射参数，比较参数舍入到 FP16 后的误差。
 
 具体位宽和分组见[离线转换方案](../../streamvox/breeze_realtime/export.py)。更低位宽可能节省时间，也可能让跨语种发音变差。选型时同时检查[合成速度、播放缺口和发音](breeze-tts-2-realtime-results.md#为什么使用这组精度)。
-
-## 仅供 3.1.2 复现的独立扩展
-
-3.2.0 用户跳过本节。旧版扩展与 3.2.0 包含相同的模块路径，请勿混装。
-
-使用安装有 `build`、`setuptools>=77`、`wheel` 的仓库虚拟环境。扩展构建器只读取官方 Mac wheel 的文件清单并校验是否重叠，验证扩展内的 Python 源文件与仓库逐字节一致。若输出文件已存在，改用新的 `--outdir`。本地扩展不需要改动 SDK 的默认模型列表。
-
-```sh
-.venv/bin/python -m tools.build_breeze_realtime_wheel \
-  --base-wheel dist/3.1.2/streamvox-3.1.2-cp312-none-macosx_15_0_arm64.whl \
-  --outdir dist/breeze-realtime-macos
-```
 
 ## 复测
 

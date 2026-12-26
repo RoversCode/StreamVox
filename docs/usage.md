@@ -53,6 +53,43 @@ with TTSEngine(model="qwen3-tts-clone-0.6b-gguf", device="auto") as engine:
 
 完整命令行调用示例见 [example/synthesize.py](../example/synthesize.py)。
 
+## 测量首包与连续性
+
+[Mac 实测](../README.md#mac-首包与统一内存)和 [Windows 实测](../README.md#windows-首包与显存)均从调用 `stream()` 开始计时。下载、引擎初始化、创建和预加载音色单独计时。第一个非空 PCM 块就是首包，里面可能有静音。如果播放器还要预缓冲，用户听见声音会更晚。
+
+下面用 MOSS 纯文本模式在两个平台上测一次首次请求和三次热请求。示例按首包到达立即播放估算缺口，计时期间不写文件、不打印每个音频块。复测克隆场景时，先准备同一段参考音，再给 `stream()` 传入 `voice`，并保持采样参数不变。
+
+```python
+from contextlib import closing
+from time import perf_counter
+
+from streamvox import TTSEngine
+from streamvox.realtime import PlaybackMeter
+
+start = perf_counter()
+with TTSEngine(model="moss-tts-nano-onnx") as engine:
+    print("初始化（首次使用含下载）", round(perf_counter() - start, 2), "s")
+    print(engine.model_id, engine.actual_backends)
+    for i in range(4):
+        meter = PlaybackMeter()
+        start = perf_counter()
+        with closing(engine.stream("先检查一下麦克风，然后打开日历。", seed=42)) as audio:
+            for pcm in audio:
+                elapsed_ms = (perf_counter() - start) * 1000
+                meter.push(elapsed_ms, pcm.size * 1000 / engine.sample_rate)
+        total_ms = (perf_counter() - start) * 1000
+        turn = meter.finish()
+        if turn is None:
+            raise RuntimeError("没有收到有效音频")
+        print("首次" if i == 0 else "预热后",
+              f"首包 {turn.onset_ms:.1f} ms，RTF {total_ms / turn.audio_ms:.3f}，"
+              f"预计缺口 {turn.gap_ms:.1f} ms")
+```
+
+这里没有给 `PlaybackMeter` 传入前导静音时长，因此 `onset_ms` 等于首包时间。`gap_ms` 为后续音频供应跟不上播放的累计时长。要评估实际应用，请按播放器释放音频的时刻计量，并纳入起播缓冲和静音处理。单句重复三次只适合快速检查。正式评测要覆盖不同长度和音色，分别记录首包中位数、P95 和有缺口的句数。
+
+[SDK 的对话判断](../streamvox/realtime.py)要求总 RTF 小于 1，且累计缺口超过 80 ms 的句子占比不超过 5%。首包和首响单独报告。Mac 上可用[逐包测速工具](macos.md#检查延迟和连续性)查看时序和内存。记录 Windows 结果时请分开报告进程工作集与 GPU 显存，注明显卡、后端和加载前的显存基线。
+
 ## 选择模型版本
 
 从 3.2.0 起，可以在创建引擎时用 `variant` 选择同一模型的不同权重和推理实现。先用 `list_model_variants` 查看 SDK 支持的选项。它返回版本名到安装 ID 的映射，不检测设备、不下载模型。
@@ -76,7 +113,7 @@ with TTSEngine(model=model, variant="realtime") as engine:
 | `variant="original"` | 显式选原版。首次安装沿用平台选择逻辑，符合条件的 Mac 可用 Apple 原版，其他平台使用通用包。 |
 | `variant="realtime"` | 目前仅适用于支持相应 Metal 特性的 Apple Silicon 上的 Breeze TTS 2。也可直接传 `model="breeze-tts-2-realtime-apple"`。 |
 
-传入本地路径时以清单为准。显式版本与路径冲突、模型没有该版本或设备无法运行实时版时会报错。其他内置模型目前只列出 `original`，其中一些已能实时合成。实际速度请用[目标设备上的分包时间](macos.md#检查延迟和连续性)判断。
+传入本地路径时以清单为准。显式版本与路径冲突、模型没有该版本或设备无法运行实时版时会报错。其他内置模型目前只列出 `original`，其中一些已能实时合成。实际速度请在[目标设备上复测](#测量首包与连续性)。
 
 `engine.model` 是兼容音色的基础模型名，`engine.model_id` 是实际安装 ID。切换时先关闭旧引擎，再用新版本创建引擎。两版 Breeze 可共用参考音色格式，默认分开存放。要沿用已有音色，给两个引擎传相同的 `voice_store_dir`，例如 `Path.home() / ".streamvox/voices"`。详见 [Mac 使用说明](models/breeze-tts-2-realtime.md)。
 
@@ -121,7 +158,7 @@ with TTSEngine(
 
 ### 加快重复启动（`fast_verify`）
 
-默认每次初始化都会校验模型目录的 SHA256，确保权重完整。如果你的本地模型目录固定不变、需要频繁重启服务，可以开启 `fast_verify=True`：首次全量校验通过后会在模型目录写入票据，之后只要清单和文件大小、修改时间未变即可秒级跳过重复哈希。
+默认加载时会核对运行资产的 SHA-256。可信的本地模型目录可启用 `fast_verify=True`。首次全量校验通过后写入校验记录，后续命中时可以跳过重复哈希。模型加载、设备初始化和预热仍需时间。
 
 ## 音色管理：参考克隆与自定义 LoRA
 
@@ -186,7 +223,7 @@ chunks = list(engine.stream(
 
 ### 2. 使用自定义 LoRA 音色包
 
-如果你为某个底座模型训练了自定义 LoRA 音色（或将 LoRA 与参考特征组合为混合音色包），可以打包为标准的 **VoiceBundle v2** 目录，注册到引擎中实现毫秒级热切换与多 LoRA 叠加。底座模型全程无需重载，切换音色或调整 `scale` 时前缀缓存会自动隔离，不会串音。
+如果你为某个底座模型训练了自定义 LoRA 音色（或将 LoRA 与参考特征组合为混合音色包），可以打包为标准的 **VoiceBundle v2** 目录，注册到引擎中。底座模型无需重载，切换音色或调整 `scale` 时前缀缓存会自动隔离。首次加载适配器的耗时取决于权重大小和后端。
 
 ```python
 from streamvox import AdapterMount
@@ -215,6 +252,8 @@ engine.evict_voice_adapters("alice")
 ```
 
 #### 各模型支持挂载的阶段与格式
+
+下表对应通用包。Apple 原生权重的支持范围见 [Mac GPU 分工](macos.md#gpu-分工)。例如两套 Breeze Apple 权重均不接受通用 GGUF LoRA。
 
 | 模型家族 | 支持的 `stage` | 支持的适配器格式 |
 | --- | --- | --- |
@@ -285,10 +324,11 @@ result = download_model(model="qwen3-tts-clone-0.6b-gguf", target="./ckpts")
 print(result.target_dir)
 
 # 2. 锁定精确提交哈希与 manifest.json 摘要（两者须成对传入）
-# 示例：下载 Breeze TTS 2 的 v2-q8-max 优化分支固定提交
+# 将 Breeze TTS 2 的 v2-q8-max 固定提交保存到独立目录
 pinned = download_model(
     model="breeze-tts-2-gguf",
-    target="./ckpts",
+    target="./ckpts-cuda",
+    variant="universal",
     revision="cf43d037879fb7c878d8a71ed63f39c2a7974f04",
     expected_manifest_sha256="8c46bc569f9157df091115f55efca1aae2d6aaba8d3ae1704764a5fbefa50d7b",
 )
@@ -329,19 +369,19 @@ print(pinned.target_dir)
 
 | 模型 | 常用私有参数 | 模型指南 |
 | --- | --- | --- |
-| Qwen3-TTS | `language`（中文/英文等）、`icl`（是否结合转写上下文）、`first_chunk_frames`（设 `6` 可降首包）、采样参数与 `seed` | [Qwen3-TTS](models/qwen3-tts-clone.md) |
-| S2-Pro | `temperature`、`top_p`、`top_k`、`seed`、`ras_win_size`、`ras_tau_r`；正文中用 `<|speaker:i|>` 和 `[emotion]` 控制 | [S2-Pro](models/s2-pro.md) |
+| Qwen3-TTS | `language`（中文/英文等）、`icl`（是否结合转写上下文）、`first_chunk_frames`（通用包可试 `6`，Apple 原生包建议保留默认分包）、采样参数与 `seed` | [Qwen3-TTS](models/qwen3-tts-clone.md) |
+| S2-Pro | `temperature`、`top_p`、`top_k`、`seed`、`ras_win_size`、`ras_tau_r`；正文中用 `<\|speaker:i\|>` 和 `[emotion]` 控制 | [S2-Pro](models/s2-pro.md) |
 | VoxCPM2 | `mode`（`text`/`ref`/`continuation`/`ref_continuation`）、`control_text`、`inference_timesteps`、`cfg_value`、`seed` | [VoxCPM2](models/voxcpm2.md) |
 | MOSS-TTS-Nano | `mode`（`voice_clone`/`continuation`）、`do_sample`、`max_new_frames`、`first_chunk_frames`、`steady_chunk_frames`、`seed` | [MOSS-TTS-Nano](models/moss-tts-nano.md) |
-| Breeze TTS 2 | `instruction`、`cfg_scale`、`speaker_slot`（`[S0]..[S9]`）、`chunk_frames`、`first_chunk_frames`（设 `1` 可降首包）、`max_new_tokens`、`seed` | [Breeze TTS 2](models/breeze-tts-2.md) |
+| Breeze TTS 2 | `instruction`、`cfg_scale`、`speaker_slot`（`[S0]..[S9]`）、`chunk_frames`、`first_chunk_frames`（通用包可试 `1`，Apple 原生包默认已是 `1`）、`max_new_tokens`、`seed` | [Breeze TTS 2](models/breeze-tts-2.md) |
 
 ## 进阶：离线权重优化
 
-`moss-tts-nano-onnx`（F16 GGUF）和 `voxcpm2-gguf`（CUDA BF16）的加速权重已直接内置在默认 ModelScope 仓库中，下载即可使用。如果你有下面这些特定诉求，可以查阅独立的 [离线权重优化指南](asset-optimization.md)：
+MOSS 通用包内置 F16 GGUF。VoxCPM2 通用包附带 CUDA BF16 图，需选择 `native_bf16` 才会启用。[离线权重优化指南](asset-optimization.md)介绍以下通用包转换。Mac 原生权重已按平台预转换。
 
-- 在 **纯 CPU** 上把 MOSS-TTS-Nano 转成更小更快的 `Q8_0`；
-- 在 **8 GB 显存显卡** 上给 S2-Pro 裁剪音频子集头，省出 612 MiB 显存；
-- 对本地存量 Breeze 目录执行单文件打包和 BF16 文本主干转换。
+- MOSS-TTS-Nano 在 CPU 上可用 `Q8_0` 降低内存占用。历史测试中整句更快，首包稍慢。
+- S2-Pro 在 CUDA 上可用子集头减少显存占用。原测试配置仍需约 9 GiB 显存增量。
+- Breeze 可合并文本权重，并生成 CUDA BF16 文本主干。
 
 ## 故障排查
 

@@ -2,9 +2,9 @@
 
 [返回 README](../../README.md) · [使用指南](../usage.md) · [离线权重优化](../asset-optimization.md) · [模型许可](../model-licenses.md)
 
-MOSS-TTS-Nano 是一款约 1 亿参数的超轻量流式语音模型，输出 48 kHz 单声道 `float32` PCM 音频，注册名为 `moss-tts-nano-onnx`。它支持参考音色克隆、纯文本生成和带上下文续写，在纯 CPU 上就能流畅运行，在独显上可达到 10 倍实时速度。
+MOSS-TTS-Nano 是一款约 1 亿参数的超轻量流式语音模型，输出 48 kHz 单声道 `float32` PCM 音频，注册名为 `moss-tts-nano-onnx`。它支持参考音色克隆、纯文本生成和带上下文续写，通用包可在纯 CPU 上运行。对话场景建议同时测量首包延迟和整句速度。
 
-在符合条件的 Apple Silicon 设备上，3.1 首次按名称安装会选择 [MOSS Apple 权重](https://www.modelscope.cn/models/ChengHee/StreamVox-MOSS-TTS-Nano-Apple)。MLX 直接执行来自 OpenMOSS 的 BF16 网络、16 个音频头和 FP32 声码器。用户回合模板包含上游的起始标记。克隆时请使用同一个角色的干净单人录音，并核对提示词转写。长句仍可能出现音色变化、重复或拖尾。参见 [macOS 指南](../macos.md)。
+在符合条件的 Apple Silicon 设备上，首次按模型名安装到空目录时，SDK 会选择 [MOSS Apple 权重](https://www.modelscope.cn/models/ChengHee/StreamVox-MOSS-TTS-Nano-Apple)。MLX 直接执行来自 OpenMOSS 的 BF16 网络、16 个音频头和 FP32 声码器。用户回合模板包含上游的起始标记。克隆时请使用同一个角色的干净单人录音，并核对提示词转写。长句仍可能出现音色变化、重复或拖尾。参见 [macOS 指南](../macos.md)。
 
 通用仓库 `ChengHee/moss-tts-nano-onnx` 已内置 `starcoder2` F16 GGUF 加速权重，首次下载后引擎会自动启用，无需手动转换（同时保留原始 ONNX 权重作为兼容后备）。模型权重采用 Apache-2.0 许可，详情见 [模型许可与来源](../model-licenses.md)。
 
@@ -29,7 +29,7 @@ from streamvox import TTSEngine
 
 with TTSEngine(
     model="moss-tts-nano-onnx",
-    device="auto",  # 无独显时改为 "cpu"
+    device="auto",  # Apple 原生包使用集成 GPU，通用包可指定 "cpu"
 ) as engine:
     voice = engine.create_voice(
         voice_id="moss_demo",
@@ -48,25 +48,28 @@ with TTSEngine(
 ### 纯文本生成与续写（`continuation`）
 
 ```python
-# 1. 无参考纯文本生成
-chunks = list(engine.stream(
-    text="这段语音只根据输入文本直接生成。",
-    voice=None,
-    mode="continuation",
-))
+from streamvox import TTSEngine
 
-# 2. 沿参考音频继续说下去（需填写准确 prompt_text）
-cont_voice = engine.create_voice(
-    voice_id="moss_cont",
-    audio_path="reference.wav",
-    prompt_text="今天我们先介绍运行环境。",
-    persist=False,
-)
-chunks = list(engine.stream(
-    text="接下来，我们把服务启动起来。",
-    voice=cont_voice,
-    mode="continuation",
-))
+with TTSEngine(model="moss-tts-nano-onnx") as engine:
+    # 1. 无参考纯文本生成
+    text_chunks = list(engine.stream(
+        text="这段语音只根据输入文本直接生成。",
+        voice=None,
+        mode="continuation",
+    ))
+
+    # 2. 沿参考音频继续说下去（需填写准确 prompt_text）
+    cont_voice = engine.create_voice(
+        voice_id="moss_cont",
+        audio_path="reference.wav",
+        prompt_text="今天我们先介绍运行环境。",
+        persist=False,
+    )
+    continued = list(engine.stream(
+        text="接下来，我们把服务启动起来。",
+        voice=cont_voice,
+        mode="continuation",
+    ))
 ```
 
 ## 3. 常用参数
@@ -78,7 +81,7 @@ chunks = list(engine.stream(
 | `do_sample` | `True` | 设为 `False` 使用贪心解码。 |
 | `end_guard` | `False` | MLX 音色克隆采样时可开启。调整结束判断，可能改变停顿或提前收尾。请先用相同文本与种子试听。 |
 | `max_new_frames` | `375` | 单段最多生成的音频帧数（每帧 80 ms）。 |
-| `first_chunk_frames` / `steady_chunk_frames` | `1` / `4` | 首块与后续稳态每块输出的帧数。 |
+| `first_chunk_frames` / `steady_chunk_frames` | `1` / `4` | 首块和稳态帧数。Apple GPU 默认第二包为 2 帧，显式指定分包参数会改变该行为。 |
 | `max_length` / `min_length` | `80` / `12` | 长文本分段上限与短句合并下限（按 token 计）。 |
 | `remove_meaningless_chars` | `True` | 过滤控制字符与无意义符号。 |
 | `track_performance` | `False` | 开启后在流结束时打印耗时摘要（`engine.last_telemetry` 始终可用）。 |
@@ -91,15 +94,15 @@ chunks = list(engine.stream(
 
 ## 5. 实测速度与资源占用
 
-测试环境：Windows 11、RTX 4090 24 GB、Intel Core i7-13700KF，`voice_clone`，`seed=42`（完整数据见 [performance-phase1.json](../performance-phase1.json)）。
+[Mac 实测](../../README.md#mac-首包与统一内存)使用 3.2.0 正式包和原生权重。下面是 [Windows 历史基准](../performance-phase1.json)（2.1.2 开发版，Windows 11，RTX 4090，i7-13700KF）。每个模式预热一次，首包和 RTF 取接下来三次的中位数。显存为相对加载前的峰值增量。使用 `voice_clone` 和 `seed=42`。内存为进程工作集峰值。
 
 | 后端 | 权重规格 | 初始化 | 首包延迟 (TTFB) | RTF | 实时倍率 | 资源占用 |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
-| CUDA | 默认 F16 GGUF（开箱即用） | 2.00 s | **17.6 ms** | **0.100** | **10.0×** | 显存 +1.30 GiB / 内存 1.37 GiB |
-| CPU | 默认 F16 GGUF（开箱即用） | 1.42 s | **43.3 ms** | 0.167 | 6.0× | 内存 1.16 GiB |
+| CUDA | 通用包 F16 GGUF | 2.00 s | **17.6 ms** | **0.100** | **10.0×** | 显存 +1.30 GiB / 内存 1.37 GiB |
+| CPU | 通用包 F16 GGUF | 1.42 s | **43.3 ms** | 0.167 | 6.0× | 内存 1.16 GiB |
 | CPU | 可选 Q8_0 GGUF（本地转换） | 1.43 s | 50.7 ms | **0.136** | **7.3×** | 内存 1.07 GiB |
 
-如果你在**纯 CPU** 机器上部署、想进一步压小内存并提升吞吐，可以按 [离线权重优化 — MOSS Q8_0](../asset-optimization.md#1-moss-tts-nano纯-cpu-转-q8_0) 几秒钟内生成 `Q8_0` 目录。
+在这台 CPU 上，F16 首包快约 7 ms。[Q8_0 转换](../asset-optimization.md#1-moss-tts-nano纯-cpu-转-q8_0)可减少工作集并提高整句吞吐。两者都与 Apple 的 MLX 路径分开。
 
 ## 6. 参考与致谢
 

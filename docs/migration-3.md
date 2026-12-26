@@ -1,8 +1,20 @@
-# 从 StreamVox 2.x 升级到 3.0
+# 升级到 StreamVox 3.2.0
 
-3.0 公开了统一的音色接口。2.x 应用升级前，请保留原始参考录音、文字转写和音色缓存。可以用独立的虚拟环境先验证 3.0，两个版本的本地音色目录相互独立。
+[安装](../README.md#安装) · [首包与资源占用](../README.md#实测速度与资源占用) · [使用指南](usage.md)
 
-| 2.x | 3.0 |
+## 从 3.0 或 3.1 升级
+
+在原生 CPython 3.12 环境中安装[对应平台的 wheel](https://github.com/RoversCode/StreamVox/releases/tag/v3.2.0)。保留现有模型和音色目录。按基础模型名加载时，原有调用仍然选择原版。
+
+- **Windows** 继续按使用的 CPU、DirectML 或 CUDA 后端安装依赖。Breeze 的 `variant="realtime"` 仅适用于 Apple Silicon。
+- **Mac** 直接加载已有完整目录时会保留其中的权重。已装通用包的用户可把 Apple 原生包[装到独立目录](macos.md#按设备选择权重)，再对比音色和性能。Qwen 原生包默认已使用短首包，请先去掉从通用包示例沿用的 `first_chunk_frames=6` 进行对照。
+- **Breeze 实时版** 已集成到 3.2.0。用过 3.1.2 独立扩展的用户可在新虚拟环境安装 3.2.0，避免两套同名模块混装。已下载的实时版权重可复用。两版要共用音色时，显式指定相同的 `voice_store_dir`。[切换示例](macos.md#用同一接口选择原版或实时版)
+
+## 从 2.x 升级
+
+3.x 使用统一的音色接口。请先保留原始参考录音、文字转写和音色缓存，在独立环境验证新版本。
+
+| 2.x | 3.x |
 | --- | --- |
 | `engine.make_prompt(role_name="demo", …)` | `engine.create_voice("demo", …)` |
 | `engine.stream(text, role_name="demo")` | `engine.stream(text, voice="demo")` |
@@ -14,7 +26,7 @@
 
 ## 重建参考音色
 
-旧版的 `prompts/` 缓存与 3.0 的 `voices/` 音色包结构不同。请在 3.0 中使用原始音频和准确转写重新创建音色。已有完整模型目录时，直接将目录路径传给 `model`。用 `persist=False` 创建的音色需要把返回的对象传给 `voice`。
+旧版的 `prompts/` 缓存与 3.x 的 `voices/` 音色包结构不同。请在 3.x 中使用原始音频和准确转写重新创建音色。已有完整模型目录时，直接将目录路径传给 `model`。用 `persist=False` 创建的音色需要把返回的对象传给 `voice`。
 
 ```python
 from contextlib import closing
@@ -31,6 +43,6 @@ with TTSEngine(model="qwen3-tts-clone-0.6b-gguf") as engine:
             print(engine.sample_rate, pcm.size)
 ```
 
-MOSS 在包含 `ckpt/gguf/` 的完整包中优先使用两份 GGUF 权重。旧版仅有 ONNX 的目录需要更新后才能在 Metal 上运行主模型。建议将新版下载到新的目录，核对音色后再切换，保留用户自己的声线和原始录音。
+MOSS 的通用包优先读取 `ckpt/gguf/`。仅含 ONNX 的旧目录可以继续使用通用路径。Apple 原生包使用 MLX，首次安装时请选空目录，并保留旧模型直到对照完成。
 
 Apple Silicon 默认启用 `apple_mixed`。在 `engine.actual_backends` 中可检查实际启用的 Metal、MLX 和 ONNX 会话。若使用定制权重或适配器，请先核对[支持范围](macos.md)。更多用法见[合成与音色管理](usage.md)。

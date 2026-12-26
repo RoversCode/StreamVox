@@ -46,9 +46,10 @@ tests/test_family_<model_key>.py            # 契约、LoRA、缓存隔离与流
 初始化链路：
 
 ```text
-TTSEngine(model, *, device, llama_backend, onnx_provider, precision, n_ctx, verify_model_sha256, fast_verify, voice_store_dir, registry)
-  -> 解析 model：目录路径读 manifest.json["model"]；注册名查默认缓存或触发 assets.download.download_model()
-  -> 从 FamilyRegistry 获取 BaseModelFamily，创建模型隔离的 VoiceStore(<STREAMVOX_HOME>/voices/<model>)
+TTSEngine(model, *, variant, device, llama_backend, onnx_provider, precision, n_ctx, verify_model_sha256, fast_verify, voice_store_dir, registry)
+  -> 根据模型名或目录清单与 variant 解析安装 ID（model_id），缺少文件时按名称下载
+  -> 由安装 ID 取得兼容音色的基础模型名（model），选择对应 FamilyRegistry 和 VoiceStore
+  -> 实时版默认使用独立音色目录，共用参考音色时可指定相同的 voice_store_dir
   -> 调用 family.get_hardware_profile() 执行硬件体检
   -> 按 family.required_backends 构建 ExecutionPlan（含 PrecisionPolicy）
   -> 调用 family.load_runtime(RuntimeRequest(...))
@@ -399,4 +400,4 @@ assert "my-tts-1b-gguf" in default_registry.list_models()
 2. **显式后端与精度门禁**：`actual_backends` 静态快照准确、显式请求后端不可用时拒绝静默回退、`STRICT_FP32` / `LOSSLESS` / `NATIVE_BF16` 行为符合声明。[显式后端测试](../tests/test_explicit_backend.py)
 3. **音色与 LoRA 契约**：`create_voice` / `register_voice` / `preload_voice` / `evict_voice_adapters`、非法 `stage_id` 拒绝、多 `AdapterMount` 叠加与 `scale` 控制、切换 LoRA 或调整 `scale` 后 `PrefixKVCache` 严格防污染隔离。[资产层测试](../tests/test_assets_layer.py) · [集成测试](../tests/test_engine_integration.py)
 4. **流式输出与取消**：`float32` 连续块顺序与采样率一致、提前 `stream.close()` 或生产/声码器任一侧异常时可靠排空在途任务并释放锁、`last_telemetry` 指标完整。[开放运行契约测试](../tests/test_open_source_runtime.py) · [阶段与流水线测试](../tests/test_stages_pipeline.py)
-5. **真机数值与性能验收**：在目标硬件执行真实合成、数值门禁对拍、听感核查及首包/RTF/显存记录，遵守 [当前验收边界](development.md#当前验收边界)。
+5. **真机数值与性能验收**：在目标硬件执行真实合成、数值门禁对拍、听感核查及首包/RTF/显存记录，注明[测试条件与验收范围](development.md#历史数据与验收范围)。
