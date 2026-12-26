@@ -120,14 +120,14 @@ with TTSEngine(model="voxcpm2-gguf") as engine:
 
 ## 5. 实测速度与资源占用
 
-[Mac 实测](../../README.md#mac-首包与统一内存)使用 3.2.0 正式包和原生权重。下面是 [Windows 历史基准](../performance-phase1.json)（2.1.2 开发版，Windows 11，RTX 4090，i7-13700KF）。每个模式预热一次，首包和 RTF 取接下来三次的中位数。显存为相对加载前的峰值增量。使用 CUDA、`mode="ref"` 和 `seed=42`。
+以下为 [StreamVox 3.2.0 正式包在 Windows 11 上的实测](../windows-results.md)。硬件为 RTX 4090 24 GB、i7-13700KF 和 64 GB 内存。每种配置启动两次，每轮先测首句，再测 20 条中文短句。表中报告 40 次热请求，缺口列为首包即播时预计累计缺音超过 80 ms 的句数。工作集和显存增量分别取两轮峰值。[Mac 同语料结果](../../README.md#mac-首包与统一内存)
 
-| 精度档位 | 初始化 | 首包延迟 (TTFB) | RTF | 实时倍率 | 显存增量 |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| `PrecisionPolicy.LOSSLESS`（FP32 ONNX） | 4.40 s | 36.9 ms | 0.177 | 5.6× | +5.60 GiB |
-| `PrecisionPolicy.NATIVE_BF16`（显式启用） | **4.24 s** | **33.2 ms** | **0.155** | **6.5×** | **+4.83 GiB** |
+| 配置 | 首包可播 ms | 热首包 P50 / P95 ms | 总 RTF ↓ | 缺口 | 工作集 GiB | 显存增量 GiB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `lossless` | 160 | 37.7 / 39.3 | 0.183 | 0 / 40 | 3.31 | 5.60 |
+| `native_bf16` | 160 | 32.0 / 35.8 | 0.159 | 0 / 40 | 3.56 | 4.84 |
 
-Windows 通用包建议预留 8 GB 显存与 12 GB 内存。如果你使用的是自行导出的纯 FP32 模型目录，可按 [离线权重优化 — VoxCPM2](../asset-optimization.md#5-voxcpm2自建目录生成-cuda-bf16-变体) 手动补齐 BF16 文件。
+两行都使用 `mode="ref"`。CUDA 上显式开启 `native_bf16` 后，LocDiT 和 LocEnc 选用了随通用包提供的加速图。通用包建议预留 8 GB 显存与 12 GB 内存。自行导出的 FP32 目录可按[离线权重优化](../asset-optimization.md#5-voxcpm2自建目录生成-cuda-bf16-变体)补齐 BF16 文件。Apple 原生包使用独立的 MLX 路径。
 
 ## 6. 参考与致谢
 

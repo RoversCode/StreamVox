@@ -88,7 +88,7 @@ with TTSEngine(model="moss-tts-nano-onnx") as engine:
 
 这里没有给 `PlaybackMeter` 传入前导静音时长，因此 `onset_ms` 等于首包时间。`gap_ms` 为后续音频供应跟不上播放的累计时长。要评估实际应用，请按播放器释放音频的时刻计量，并纳入起播缓冲和静音处理。单句重复三次只适合快速检查。正式评测要覆盖不同长度和音色，分别记录首包中位数、P95 和有缺口的句数。
 
-[SDK 的对话判断](../streamvox/realtime.py)要求总 RTF 小于 1，且累计缺口超过 80 ms 的句子占比不超过 5%。首包和首响单独报告。Mac 上可用[逐包测速工具](macos.md#检查延迟和连续性)查看时序和内存。记录 Windows 结果时请分开报告进程工作集与 GPU 显存，注明显卡、后端和加载前的显存基线。
+[SDK 的对话判断](../streamvox/realtime.py)要求总 RTF 小于 1，且累计缺口超过 80 ms 的句子占比不超过 5%。首包和首响单独报告。Mac 上可用[逐包测速工具](macos.md#检查延迟和连续性)查看时序和内存。Windows 上可用[同语料复测工具](windows-results.md#本机复测)分开记录进程工作集与显卡读数。
 
 ## 选择模型版本
 
@@ -369,7 +369,7 @@ print(pinned.target_dir)
 
 | 模型 | 常用私有参数 | 模型指南 |
 | --- | --- | --- |
-| Qwen3-TTS | `language`（中文/英文等）、`icl`（是否结合转写上下文）、`first_chunk_frames`（通用包可试 `6`，Apple 原生包建议保留默认分包）、采样参数与 `seed` | [Qwen3-TTS](models/qwen3-tts-clone.md) |
+| Qwen3-TTS | `language`（中文/英文等）、`icl`（是否结合转写上下文）、`first_chunk_frames`（Windows 先看[分包对照](models/qwen3-tts-clone.md#5-实测速度与规格选型)，Apple 原生包建议保留默认值）、采样参数与 `seed` | [Qwen3-TTS](models/qwen3-tts-clone.md) |
 | S2-Pro | `temperature`、`top_p`、`top_k`、`seed`、`ras_win_size`、`ras_tau_r`；正文中用 `<\|speaker:i\|>` 和 `[emotion]` 控制 | [S2-Pro](models/s2-pro.md) |
 | VoxCPM2 | `mode`（`text`/`ref`/`continuation`/`ref_continuation`）、`control_text`、`inference_timesteps`、`cfg_value`、`seed` | [VoxCPM2](models/voxcpm2.md) |
 | MOSS-TTS-Nano | `mode`（`voice_clone`/`continuation`）、`do_sample`、`max_new_frames`、`first_chunk_frames`、`steady_chunk_frames`、`seed` | [MOSS-TTS-Nano](models/moss-tts-nano.md) |
@@ -379,8 +379,8 @@ print(pinned.target_dir)
 
 MOSS 通用包内置 F16 GGUF。VoxCPM2 通用包附带 CUDA BF16 图，需选择 `native_bf16` 才会启用。[离线权重优化指南](asset-optimization.md)介绍以下通用包转换。Mac 原生权重已按平台预转换。
 
-- MOSS-TTS-Nano 在 CPU 上可用 `Q8_0` 降低内存占用。历史测试中整句更快，首包稍慢。
-- S2-Pro 在 CUDA 上可用子集头减少显存占用。原测试配置仍需约 9 GiB 显存增量。
+- MOSS-TTS-Nano 在 CPU 上可用 `Q8_0` 降低内存占用。[i7-13700KF 实测](models/moss-tts-nano.md#5-实测速度与资源占用)中总 RTF 更低，热首包中位数增加 0.8 ms。
+- S2-Pro 在 CUDA 上可用子集头减少显存占用。4090 实测中默认上下文仍需约 9 GiB 显存增量。
 - Breeze 可合并文本权重，并生成 CUDA BF16 文本主干。
 
 ## 故障排查

@@ -4,7 +4,7 @@
 
 ## 3.2.0 正式包
 
-[README 中的首包与内存表](../README.md#mac-首包与统一内存) · [每句时序和资源读数](performance-macos-3.2.0.json) · [复测方法](apple-evaluation.md#复测-320-的首包与资源)
+[Mac 首包与内存](../README.md#mac-首包与统一内存) · [4090 同语料复测](windows-results.md) · [每句时序和资源读数](performance-macos-3.2.0.json) · [复测方法](apple-evaluation.md#复测-320-的首包与资源)
 
 本轮使用 [v3.2.0 的 Mac wheel](https://github.com/RoversCode/StreamVox/releases/tag/v3.2.0)、Apple M5、16 GB 统一内存、macOS 26.4、arm64 CPython 3.12.13 和 MLX 0.33.0。VoxCPM2 的双语言模型使用 llama.cpp b8683 Metal。所有模型均按 SDK 清单核过文件摘要，使用 `apple_mixed` 和各自的默认分包。测试保留日常桌面应用，合成任务串行执行。
 

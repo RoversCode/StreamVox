@@ -9,6 +9,7 @@ include tools/breeze_reference/requirements.txt
 include docs/performance-2.0.0.json
 include docs/performance-phase1.json
 include docs/performance-macos-3.2.0.json
+include docs/performance-windows-3.2.0.json
 include docs/models/breeze-tts-2-validation.json
 include docs/models/breeze-tts-2-realtime-validation.json
 include native/streamvox_core/CMakeLists.txt native/streamvox_core/README.md

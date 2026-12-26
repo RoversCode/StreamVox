@@ -8,12 +8,12 @@
 
 | 目标 | 方案 | 需要注意 |
 | --- | --- | --- |
-| 减少 CPU 内存、提高 MOSS 吞吐 | 转为 `Q8_0` | 这次测试的首包比 F16 更慢 |
+| 减少 CPU 内存、提高 MOSS 吞吐 | 转为 `Q8_0` | 热首包中位数比 F16 多 0.8 ms |
 | 减少 S2-Pro 显存 | 提取音频子集头 | 默认上下文实测仍接近 9 GiB 显存增量 |
-| 对比 Qwen 的预测器开销 | 拆分输出头 | 在 RTX 4090 上，12 帧首包反而更慢 |
+| 对比 Qwen 的预测器开销 | 拆分输出头 | 12 帧热首包中位数在 0.6B 上下降，在 1.7B 上上升 |
 | 复用本地 Breeze 或 VoxCPM2 目录 | 合并权重或转换 BF16 图 | CUDA 图需要在目标后端验证 |
 
-速度与资源数字来自 [Windows 11 的 2.1.2 开发版记录](performance-phase1.json)。这组结果不适用于 Apple 原生包。[Mac 和 Windows 的测试条件](../README.md#实测速度与资源占用)
+速度与资源数字来自 [Windows 11 上的 3.2.0 正式包实测](windows-results.md)。每项配置合并两轮共 40 次热请求，显存增量和工作集取两轮峰值。Apple 原生包使用独立的权重。[Mac 和 Windows 的测试条件](../README.md#实测速度与资源占用)
 
 ### 准备源码和目录
 
@@ -29,7 +29,7 @@ python -m tools.convert_assets.cli --help
 
 ## 1. MOSS-TTS-Nano：纯 CPU 转 `Q8_0`
 
-在 i7-13700KF 上，Q8_0 的工作集峰值为 1.07 GiB，整句 RTF 为 0.136，首包为 50.7 ms。若更重视首包，F16 在同组测试中为 43.3 ms。
+在 i7-13700KF 上，F16 转为 Q8_0 后，工作集峰值从 1.24 GiB 降至 1.15 GiB，总 RTF 从 0.171 降至 0.140，热首包中位数从 36.5 ms 变为 37.3 ms。[MOSS 的 CPU 和 CUDA 对照](models/moss-tts-nano.md#5-实测速度与资源占用)
 
 ```powershell
 python -m tools.convert_assets.cli moss-to-gguf `
@@ -59,7 +59,7 @@ with TTSEngine(model="moss-tts-nano-onnx", device="cpu", registry=registry) as e
 
 ## 2. S2-Pro：无损裁剪 4,097 行音频子集头（推荐）
 
-S2-Pro 的 Slow 词表有 155,776 行，其中音频生成使用 4,097 个语义与结束 token。按 GGML 块字节提取子集头后，验证样本的最大绝对差为 0。实测显存增量由 9,816 降至 9,204 MiB，节省 612 MiB。详见 [S2-Pro 的上下文与显存](models/s2-pro.md#5-实测速度与显存优化建议)。
+S2-Pro 的 Slow 词表有 155,776 行，其中音频生成使用 4,097 个语义与结束 token。按 GGML 块字节提取子集头后，验证样本的最大绝对差为 0。实测显存增量由 约 9,812 降至 9,208 MiB，节省 604 MiB。详见 [S2-Pro 的上下文与显存](models/s2-pro.md#5-实测速度与显存优化建议)。
 
 ```powershell
 python -m tools.convert_assets.cli split-gguf-heads `
@@ -74,7 +74,7 @@ python -m tools.convert_assets.cli split-gguf-heads `
 
 ## 3. Qwen3-TTS：低带宽设备拆头（按硬件按需选用）
 
-将 15 组输出头拆开可减小预测器 GGUF 主文件，但还会写入外置权重。在测试过的 RTX 4090 上，默认包的显存增量更低。若在其他设备上尝试，请保持参考音、首包帧数和精度一致，比较初始化、热首包和总 RTF。见 [Qwen3-TTS 实测](models/qwen3-tts-clone.md#5-实测速度与规格选型)。
+将 15 组输出头拆开可减小预测器 GGUF 主文件，但还会写入外置权重。RTX 4090 上使用 12 帧首包，拆头后 0.6B 的热首包中位数从 195.4 ms 降至 179.0 ms，1.7B 从 177.9 ms 升至 197.1 ms。两款的 P95 和显存增量都比默认包高。若在其他设备上尝试，请保持参考音、首包帧数和精度一致，比较初始化、热首包和总 RTF。见 [Qwen3-TTS 实测](models/qwen3-tts-clone.md#5-实测速度与规格选型)。
 
 ```powershell
 # 0.6B（1.7B 将路径中的 0.6b / clone_0.6B 改为 1.7b / clone_1.7B）
@@ -90,7 +90,7 @@ python -m tools.convert_assets.cli split-gguf-heads `
 
 ## 4. Breeze TTS 2：本地生成 `v2-q8-max` 优化目录
 
-如果你不想重新下载 ModelScope 的 `v2-q8-max` 分支，而是想直接基于本地已有的 Breeze 默认目录生成优化版，可依次执行以下三条命令（合并 290 个零散权重为 2 个连续文件、拆出深度解码头、为文本主干生成 CUDA BF16 变体）：
+已有 Breeze 默认目录时，可在本地合并 290 个文本权重文件、拆出深度解码头并生成 CUDA BF16 文本主干。
 
 ```powershell
 # 1. 打包 290 个零散文本权重并生成新目录
@@ -110,7 +110,7 @@ python -m tools.convert_assets.cli onnx-cuda-bf16 `
   --output "./ckpts/breeze-tts-2-gguf-q8-max/ckpt/text_encoder_trunk.cuda_bf16.onnx" --verify
 ```
 
-完成后可用 `TTSEngine(model="./ckpts/breeze-tts-2-gguf-q8-max", precision="native_bf16", fast_verify=True)` 加载。历史记录中，该包全量校验时初始化用时 6.79 s，命中快速校验时用时 4.40 s。与通用 Q8 对照相比，显存增量减少约 1.26 GiB。[两次初始化与首包](models/breeze-tts-2.md#5-windows-q8-基准)
+完成后可用 `TTSEngine(model="./ckpts/breeze-tts-2-gguf-q8-max", precision="native_bf16")` 加载。3.2.0 正式包使用 `v2-q8-max` 和默认分包，两轮全量校验下初始化分别用时 6.95 s 和 6.26 s。显存增量从通用 Q8 的 6.31 GiB 降至 5.05 GiB。[两次初始化与首包](models/breeze-tts-2.md#5-windows-q8-基准)
 
 ---
 
@@ -132,7 +132,7 @@ python -m tools.convert_assets.cli onnx-cuda-bf16 `
 
 ## 验证门禁参考
 
-全部转换命令的实测验证指标与完整基准数据归档于 [performance-phase1.json](performance-phase1.json)，对应自动化门禁如下：
+下表保留[早期离线转换验证记录](performance-phase1.json)中的数值校验结果。当前正式包的性能见 [3.2.0 逐句数据](performance-windows-3.2.0.json)。
 
 | 子命令 | `--verify` 校验内容 | 实测结果 |
 | --- | --- | --- |
