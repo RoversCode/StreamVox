@@ -428,7 +428,14 @@ def validate_local_bundle(
     manifest_path = manifest_path_for(root)
     manifest = load_local_manifest(root)
 
-    if manifest.get("model") != model:
+    from ..variants import family_id, manifest_id
+
+    try:
+        installed = manifest_id(manifest)
+    except ValueError as error:
+        raise ModelBundleError("local model manifest does not match requested model") from error
+    # Stage loaders use the shared family while callers can also verify a specific installation.
+    if model not in (installed, family_id(installed)):
         raise ModelBundleError("local model manifest does not match requested model")
 
     raw_assets = manifest.get("assets", [])

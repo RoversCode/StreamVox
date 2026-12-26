@@ -4,7 +4,7 @@
 
 本页覆盖 StreamVox 从源码开发、分层测试、离线资产转换门禁到 Windows 发行归档的完整流程。开发环境运行 SDK 源码与单测，离线导出环境承载需要 Torch 的上游参考转换，发行环境从确定的源码提交构建归档，三者依赖边界相互独立。
 
-StreamVox 3.1.2 的 [Apple Silicon 构建](macos.md) 使用 Metal 和 MLX。以下 Windows 发行流程面向 **Windows x64 / CPython 3.12**，Python 模块以可读源码分发，平台标签固定为 **`cp312-none-win_amd64`**（`none` 表示无 CPython 扩展 ABI 依赖，`win_amd64` 对应随包分发的原生动态库）。源码归档（sdist）携带同一套 DLL，可在同类环境中直接重建 wheel。Linux x86_64 直接从仓库源码与 Linux `.so` 共享库运行。
+StreamVox 3.2.0 的 [Apple Silicon 构建](macos.md) 使用 Metal 和 MLX。以下 Windows 发行流程面向 **Windows x64 / CPython 3.12**，Python 模块以可读源码分发，平台标签固定为 **`cp312-none-win_amd64`**（`none` 表示无 CPython 扩展 ABI 依赖，`win_amd64` 对应随包分发的原生动态库）。源码归档（sdist）携带同一套 DLL，可在同类环境中直接重建 wheel。Linux x86_64 直接从仓库源码与 Linux `.so` 共享库运行。
 
 ## 仓库结构与分支策略
 
@@ -16,6 +16,8 @@ StreamVox 3.1.2 的 [Apple Silicon 构建](macos.md) 使用 Metal 和 MLX。以�
 streamvox/
   __init__.py                # 顶层公开导出与 OpenMP 幂等兼容注入
   engine.py                  # TTSEngine 统一门面
+  variants.py                # 公开版本、安装 ID 和音色兼容的基础模型名
+  breeze_realtime/           # Apple 实时版的离线校准、转换、Metal 投影和命令行
   backends/                  # Layer 1：device/cuda/core_native.py/llama(runtime,lora)/ort(session,graph_runner,lora)
   stages/                    # Layer 2：autoregressive/depth_predictor/flow_dit/prefix_cache/sampler/gpu_ops/vocoder
   pipeline/                  # Layer 3：chunking/scheduler(UnifiedStreamingPipeline)/telemetry
@@ -41,6 +43,17 @@ docs/                        # 使用指南、模型指南、进阶优化、架�
 ## macOS 开发环境
 
 Apple Silicon 支持从源码运行及本地 wheel 打包。参见 [macOS 指南](macos.md)。Mac 归档按目标架构单独构建和核验，Windows 发布流程保持原有平台检查。
+
+3.2.0 增加 `TTSEngine(..., variant=...)`、`engine.model_id`、`list_model_variants()` 和 `breeze-realtime` 命令。模型清单里的 `min_sdk` 记录该权重格式所需的最低 SDK 版本，和新接口引入的版本分别维护。只调整计算内核时无需重发相同的权重。
+
+用已安装的实时版运行下列测试，覆盖版本选择、固定下载、专用投影与通用投影的数值对照、打断后继续合成以及本地启动器。
+
+```sh
+STREAMVOX_BREEZE_REALTIME_TEST="${STREAMVOX_HOME:-$HOME/.streamvox}/ckpts/breeze-tts-2-realtime-apple" \
+  .venv/bin/python -m pytest -q tests/test_apple_realtime_selection.py tests/test_breeze_realtime*.py
+```
+
+没有本地检查点时可省略环境变量，真机模型测试会跳过。速度和音质需要另做[同机对照](models/breeze-tts-2-realtime.md#复测)。
 
 ## Windows 开发环境
 
@@ -172,12 +185,12 @@ uv run --no-sync python -m streamvox.package_release --project-root . --python .
 uv run --no-sync python -m streamvox.release_matrix --project-root . --python .venv/Scripts/python.exe --source-commit <公开仓库40位提交> --native-cache .artifacts/native/b8683
 ```
 
-`package_release` 会核对解释器平台、要求 `--source-commit` 精确等于 `HEAD` 且无已跟踪未提交修改、经 `git archive` 导出干净源码至暂存目录、恢复固定原生 DLL 后执行 `python -m build --sdist --wheel --no-isolation`，并审计 Python 源码摘要、三种 llama 后端、许可材料与平台标签，最终产出 `streamvox-3.1.2-cp312-none-win_amd64.whl` 与 `streamvox-3.1.2.tar.gz`。
+`package_release` 会核对解释器平台、要求 `--source-commit` 精确等于 `HEAD` 且无已跟踪未提交修改、经 `git archive` 导出干净源码至暂存目录、恢复固定原生 DLL 后执行 `python -m build --sdist --wheel --no-isolation`，并审计 Python 源码摘要、三种 llama 后端、许可材料与平台标签，最终产出 `streamvox-3.2.0-cp312-none-win_amd64.whl` 与 `streamvox-3.2.0.tar.gz`。
 
 发布前检查与干净环境验收：
 
 ```powershell
-uv run --no-sync python -m twine check dist/windows-py312/3.1.2/artifacts/*
+uv run --no-sync python -m twine check dist/windows-py312/3.2.0/artifacts/*
 ```
 
 1. 在干净 Windows x64 CPython 3.12 环境中安装最终 wheel 及选定 ONNX 依赖组，核对导入路径、原生 DLL、依赖边界与示例入口；

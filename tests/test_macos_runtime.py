@@ -255,6 +255,44 @@ def test_macos_wheel_audit_rejects_wrong_platform_and_unlisted_native_assets(tmp
         _verify_macos_payload(files, {}, native)
 
 
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS benchmark uses Darwin resource counters")
+@pytest.mark.parametrize("variant", ["original", "realtime"])
+def test_mac_benchmark_reports_the_actual_installation_id(tmp_path, monkeypatch, variant, capsys):
+    from contextlib import nullcontext
+    import numpy as np
+    import streamvox
+    from tools import benchmark_macos
+
+    family = "breeze-tts-2-gguf"
+    selected = streamvox.list_model_variants(family)[variant]
+    ref, output = tmp_path / "ref.wav", tmp_path / "results.json"
+    ref.touch()
+
+    def stream(*args, **kwargs):
+        yield np.ones(1920, dtype=np.float32)
+
+    engine = SimpleNamespace(
+        model=family, model_id=selected, precision=SimpleNamespace(value="apple_mixed"),
+        sample_rate=24000, actual_backends={}, create_voice=lambda *a, **kw: "benchmark",
+        stream=stream,
+        last_telemetry=SimpleNamespace(prefix_cache_hit=False, prefill_ms=1.0, frames_generated=1),
+    )
+
+    def open_engine(**options):
+        assert options["model"] == family and options["variant"] == variant
+        return nullcontext(engine)
+
+    monkeypatch.setattr(streamvox, "TTSEngine", open_engine)
+    monkeypatch.setattr(sys, "argv", [
+        "benchmark_macos", "--model", family, "--variant", variant,
+        "--reference-audio", str(ref), "--reference-text", "你好", "--json", str(output),
+    ])
+    benchmark_macos.main()
+    info = json.loads(output.read_text(encoding="utf-8"))
+    assert info["model"] == family and info["model_id"] == selected
+    assert selected in capsys.readouterr().out
+
+
 def test_mac_benchmark_distinguishes_first_chunk_from_playback_shortage():
     import numpy as np
     from tools.benchmark_macos import measure_stream

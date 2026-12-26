@@ -4,7 +4,7 @@
 
 本文面向日常使用 StreamVox 的开发者，按实际使用流程介绍流式合成、后端与精度配置、参考克隆、自定义 LoRA 音色包、模型版本固定与故障排查。安装步骤见 [README](../README.md#安装)。
 
-顶层包 `streamvox` 公开导出 `TTSEngine`、`VoiceProfile`、`VoiceReference`、`AdapterMount`、`MountedAdapter`、`PrecisionPolicy`、`StreamTelemetry` 和 `__version__`。
+顶层包 `streamvox` 公开导出 `TTSEngine`、`list_model_variants`、`VoiceProfile`、`VoiceReference`、`AdapterMount`、`MountedAdapter`、`PrecisionPolicy`、`StreamTelemetry` 和 `__version__`。
 
 ## 基本工作流
 
@@ -53,11 +53,38 @@ with TTSEngine(model="qwen3-tts-clone-0.6b-gguf", device="auto") as engine:
 
 完整命令行调用示例见 [example/synthesize.py](../example/synthesize.py)。
 
+## 选择模型版本
+
+从 3.2.0 起，可以在创建引擎时用 `variant` 选择同一模型的不同权重和推理实现。先用 `list_model_variants` 查看 SDK 支持的选项。它返回版本名到安装 ID 的映射，不检测设备、不下载模型。
+
+```python
+from streamvox import TTSEngine, list_model_variants
+
+model = "breeze-tts-2-gguf"
+print(list_model_variants(model))
+# {'original': 'breeze-tts-2-gguf', 'realtime': 'breeze-tts-2-realtime-apple'}
+
+with TTSEngine(model=model, variant="realtime") as engine:
+    print(engine.model, engine.model_id, engine.model_dir)
+    for pcm in engine.stream("今天有什么计划？", seed=42):
+        print(pcm.size)
+```
+
+| 创建方式 | 选择规则 |
+| --- | --- |
+| 省略 `variant` 或传 `"auto"` | 保留给定名称或目录指向的版本。基础模型名仍选原版，即使已安装实时版。 |
+| `variant="original"` | 显式选原版。首次安装沿用平台选择逻辑，符合条件的 Mac 可用 Apple 原版，其他平台使用通用包。 |
+| `variant="realtime"` | 目前仅适用于支持相应 Metal 特性的 Apple Silicon 上的 Breeze TTS 2。也可直接传 `model="breeze-tts-2-realtime-apple"`。 |
+
+传入本地路径时以清单为准。显式版本与路径冲突、模型没有该版本或设备无法运行实时版时会报错。其他内置模型目前只列出 `original`，其中一些已能实时合成。实际速度请用[目标设备上的分包时间](macos.md#检查延迟和连续性)判断。
+
+`engine.model` 是兼容音色的基础模型名，`engine.model_id` 是实际安装 ID。切换时先关闭旧引擎，再用新版本创建引擎。两版 Breeze 可共用参考音色格式，默认分开存放。要沿用已有音色，给两个引擎传相同的 `voice_store_dir`，例如 `Path.home() / ".streamvox/voices"`。详见 [Mac 使用说明](models/breeze-tts-2-realtime.md)。
+
 ## 设备、后端与精度选择
 
 ### 设备与计算后端组合
 
-StreamVox 内部包含语言模型（`llama.cpp`）和计算图/声码器（ONNX Runtime）两部分。你可以只设 `device` 让引擎自动分配，也可以分别指定 `llama_backend` 和 `onnx_provider`：
+通用包使用 `llama.cpp` 和 ONNX Runtime。Apple Silicon 原生检查点可以直接在 MLX 和 Metal 上运行。通常只需设置 `device` 让引擎自动分配，通用包也支持分别指定 `llama_backend` 和 `onnx_provider`。
 
 | 参数 | 可选值 | 说明 |
 | --- | --- | --- |
@@ -83,12 +110,12 @@ with TTSEngine(
 
 ### 精度档位（`PrecisionPolicy`）
 
-通过初始化参数 `precision` 选择速度与数值精度的平衡点（支持传枚举或小写字符串）：
+初始化参数 `precision` 控制所选模型的运行时计算策略，支持传枚举或小写字符串。Apple 原版和实时版都用 `apple_mixed`，位宽已由下载的检查点确定。切换 `precision` 不会把原版转换为实时版，也无法从量化权重还原原始参数。
 
 | 档位 | 字符串 | 说明与适用场景 |
 | --- | --- | --- |
 | `PrecisionPolicy.APPLE_MIXED` | `"apple_mixed"` | Apple Silicon 上内置模型的默认策略。分阶段使用 MLX、Metal 和 ONNX，支持范围见 [macOS 指南](macos.md)。 |
-| `PrecisionPolicy.LOSSLESS` | `"lossless"` | 日常推荐。启用全部无损或同量化加速，保证音质稳定。 |
+| `PrecisionPolicy.LOSSLESS` | `"lossless"` | 通用包默认策略。按现有权重精度启用无损或同量化加速。 |
 | `PrecisionPolicy.NATIVE_BF16` | `"native_bf16"` | NVIDIA CUDA 推荐。若模型目录包含通过校验的 CUDA BF16 图（如 VoxCPM2 默认包、Breeze `v2-q8-max`），自动启用以加快速度并节省显存。 |
 | `PrecisionPolicy.STRICT_FP32` | `"strict_fp32"` | 严格数值对拍档。关闭 BF16/F16 加速与快路径，用于精度回归排查。 |
 
@@ -98,7 +125,7 @@ with TTSEngine(
 
 ## 音色管理：参考克隆与自定义 LoRA
 
-StreamVox 将参考克隆音色和自定义微调 LoRA 统一管理为 `VoiceProfile`，持久化存放在 `<STREAMVOX_HOME>/voices/<model>`，同一常驻引擎可随时在多个音色之间切换。
+StreamVox 将参考克隆音色和自定义微调 LoRA 统一管理为 `VoiceProfile`，默认持久化到 `<STREAMVOX_HOME>/voices/<model>`。Mac 实时版的默认音色库根目录为 `<STREAMVOX_HOME>/breeze-tts-2-realtime-apple/voices`。通用 GGUF LoRA 不适用于这两套 Breeze Apple 检查点。
 
 ### 1. 用参考录音克隆音色
 
@@ -234,19 +261,26 @@ alice_lora/
 ## 模型下载与固定版本
 
 首次按模型名初始化 `TTSEngine` 时，SDK 会自动从 ModelScope 下载对应权重并校验，默认存放在：
-- Windows：`%APPDATA%/StreamVox/ckpts/<model>`
-- Linux 和 macOS 使用 `~/.streamvox/ckpts/<model>`
+- Windows 使用 `%APPDATA%/StreamVox/ckpts/<model_id>`
+- Linux 和 macOS 使用 `~/.streamvox/ckpts/<model_id>`
 
 启动前设置环境变量 `STREAMVOX_HOME` 可统一重定向模型目录（`ckpts/`）和音色仓库（`voices/`）。如果已经下载好完整模型目录，直接把路径传给 `TTSEngine(model="./ckpts/...")` 即可完全离线启动。
 
 ### 手动下载、选择分支或锁定版本
 
-生产部署需要固定精确模型版本，或想下载特定优化分支（例如 Breeze 的 `v2-q8-max` 分支）时，可使用 `download_model()`：
+`download_model()` 也接受 `variant="auto"`、`"original"` 和 `"realtime"`。例如，在 Mac 上可先用下列命令把实时版装到独立目录，保留已有原版。
+
+```sh
+.venv/bin/python -m streamvox.assets.download --model breeze-tts-2-gguf \
+  --variant realtime --target "${STREAMVOX_HOME:-$HOME/.streamvox}/ckpts"
+```
+
+下载器另外接受 `"apple"` 和 `"universal"`，用于指定安装原生包或通用包。这两个值只用于下载。要保留同一安装 ID 的两种包，请使用不同的 `target`。固定通用仓库提交时需要同时指定 `revision` 与 `expected_manifest_sha256`。
 
 ```python
 from streamvox.assets.download import download_model
 
-# 1. 下载默认仓库最新快照
+# 1. 按平台选择默认包
 result = download_model(model="qwen3-tts-clone-0.6b-gguf", target="./ckpts")
 print(result.target_dir)
 
@@ -271,7 +305,8 @@ print(pinned.target_dir)
 
 | 参数 | 默认值 | 说明 |
 | --- | --- | --- |
-| `model` | 必填 | 注册模型名，或本地模型目录路径。 |
+| `model` | 必填 | 注册模型名、安装 ID 或本地模型目录路径。 |
+| `variant` | `"auto"` | 保留指定版本，或显式选择 `"original"`、`"realtime"`。见[版本选择](#选择模型版本)。 |
 | `device` | `"auto"` | 设备选择：`auto`、`cpu`、`gpu`、`gpu:<N>`。 |
 | `llama_backend` | `None` | 可选覆盖 GGUF 后端：`cpu`、`cuda`、`vulkan`、`metal`。 |
 | `onnx_provider` | `None` | 可选覆盖 ONNX 后端：`cpu`、`cuda`、`directml`、`tensorrt`。 |
@@ -284,7 +319,7 @@ print(pinned.target_dir)
 
 ### 常用属性与方法
 
-- **属性**：`engine.model`、`engine.model_dir`、`engine.sample_rate`、`engine.actual_backends`、`engine.runtime_info`、`engine.last_telemetry`、`engine.voices`。
+- **属性**：`engine.model`、`engine.model_id`、`engine.model_dir`、`engine.sample_rate`、`engine.actual_backends`、`engine.runtime_info`、`engine.last_telemetry`、`engine.voices`。
 - **音色管理**：`create_voice(...)`、`register_voice(...)`、`preload_voice(...)`、`evict_voice_adapters(...)`、`list_voices()`、`get_voice(...)`、`delete_voices(...)`。
 - **合成与关闭**：`stream(text, *, voice=None, adapters=None, ...)`、`shutdown()`。
 
@@ -310,11 +345,12 @@ print(pinned.target_dir)
 
 ## 故障排查
 
-提交 Issue 前请附上 SDK 版本、模型名、`engine.actual_backends` 与最小复现脚本。
+提交 Issue 前请附上 SDK 版本、`engine.model_id`、`engine.actual_backends` 与最小复现脚本。
 
 | 常见问题 | 排查与解决 |
 | --- | --- |
 | 安装报错或导入冲突 | 确认环境为 CPython 3.12（Windows x64 或 macOS arm64）。`cpu`、`directml`、`onnx-cuda` 只能选装其一。Linux 源码运行需带 `--no-install-project`。 |
+| 提示不认识 `variant` 或无法导入 `list_model_variants` | 检查当前解释器中的 `streamvox.__version__` 和 `streamvox.__file__`。公开的 3.1.2 安装包没有这些入口。请在独立环境使用 3.2.0，避免混装旧的独立扩展。 |
 | 找不到 DLL 或 `.so` 共享库 | Windows 源码环境运行 `python -m streamvox.native_assets --project-root .`；Linux 确认 `b8683` 共享库已复制到 `streamvox/bin/` 且配置了 `LD_LIBRARY_PATH`。 |
 | 模型校验报错 | 确认下载完整无中断；如果手动替换过模型文件，先关闭 `fast_verify` 或删除目录里的 `.streamvox_verified.json` 重新校验。 |
 | 音色找不到或指纹不匹配 | 跨进程复用的音色需在 `create_voice()` 时传 `persist=True`，或先调用 `register_voice()`；LoRA 音色包的 `base_compat_fingerprint` 必须与当前底座一致。 |

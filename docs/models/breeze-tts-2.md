@@ -7,7 +7,7 @@ Breeze TTS 2 专注中英文流式语音合成，输出 24 kHz 单声道 `float3
 - **直接朗读**：只传 `text`，使用默认说话人生成。
 - **声音设计**：搭配 `instruction` 和 `cfg_scale`，用自然语言控制音色、语气与语速，支持 `[笑]`、`[叹气]`、`(laugh)` 等事件标记。
 - **参考音色克隆**：用一条参考音频和完整转写创建音色，并可在克隆时继续叠加 `instruction` 和 `cfg_scale`。
-- **自定义 LoRA + `[S0]..[S9]` 槽位**：支持在底座上热切换 `backbone` / `depth` LoRA 或软嵌入，并可与说话人槽位和 CFG 同时使用。
+- **自定义 LoRA + `[S0]..[S9]` 槽位**：兼容的通用包支持热切换 `backbone` / `depth` LoRA 或软嵌入，并可与说话人槽位和 CFG 同时使用。
 
 > **许可提醒**：SDK 与上游源码采用 Apache-2.0，但 **Breeze TTS 2 模型权重、衍生模型及自托管输出仅供研究与非商业用途**。完整条款见 [模型许可与来源](../model-licenses.md#breeze-tts-2)。
 
@@ -15,7 +15,26 @@ Breeze TTS 2 专注中英文流式语音合成，输出 24 kHz 单声道 `float3
 
 **Derived from Breeze TTS 2 by BreezeBlue and licensed for research and non-commercial use only.**
 
-在符合条件的 Apple Silicon 设备上，3.1 首次按名称安装会选择 [StreamVox 24k Dual Apple](https://www.modelscope.cn/models/ChengHee/StreamVox-24k-Dual-Apple)。保留原始 BF16 生成网络和全部 16 个码本，直接加载 MLX 检查点。英文对照中，8 位实验组在部分中文参考音上更难听清。正式包优先保留原始生成精度，在 16 GB M5 上长句需要提前缓冲。参见 [macOS 指南](../macos.md) 和[评测方法](../apple-evaluation.md)。
+### Apple Silicon
+
+在符合条件的 Mac 上，SDK 3.2.0 通过同一模型名选择以下两组权重。两版均使用 MLX、Metal、全部 16 个码本和 24 kHz 输出。
+
+| 用途 | `variant` | 首次按名称安装的检查点 |
+| --- | --- | --- |
+| 离线合成、保留原始精度、比较跨语种发音 | `"original"`，也可省略 | [StreamVox 24k Dual Apple](https://www.modelscope.cn/models/ChengHee/StreamVox-24k-Dual-Apple)，保留 BF16 生成权重和 FP32 解码 |
+| 实时对话、减少内存占用 | `"realtime"` | [StreamVox 24k Realtime Apple](https://www.modelscope.cn/models/ChengHee/StreamVox-24k-Realtime-Apple)，校准的 8/6/4 位投影、专用 Metal 内核和混合精度解码 |
+
+```python
+from streamvox import TTSEngine
+
+with TTSEngine(model="breeze-tts-2-gguf", variant="realtime") as engine:
+    for pcm in engine.stream("今天的会议改到下午三点。", seed=42):
+        print(engine.sample_rate, pcm.size)
+```
+
+基础模型名中的 `gguf` 沿用历史命名。Apple 原版保留原始生成权重，通用包默认采用 Q8_0。若已安装通用包，按名称加载原版会继续复用原目录。实时版有独立目录，首次使用只需下载实时版。两版的参考音色格式相同，默认音色库分开。
+
+在 M5 16 GB 的 288 组对照中，原版总 RTF 为 1.466，实时版为 0.641。英文参考音读中文时，转写编辑数从 1/330 增至 18/330。建议优先用目标语种的参考音，跨语种场景先试听，也可以试用普通话指令。参见[实时版安装与调用](breeze-tts-2-realtime.md)、[速度与音质对照](breeze-tts-2-realtime-results.md)和[设备要求](../macos.md)。
 
 ### 通用模型（`master` 分支）
 
@@ -43,7 +62,7 @@ bundle = download_model(
 
 ### 声音设计与低首包流式输出
 
-每帧音频对应 80 ms，默认每块 2 帧（160 ms）。设置 `first_chunk_frames=1` 可让首块在 80 ms 时即刻吐出：
+每帧包含 80 ms 音频。以下 CUDA 示例将首包从默认 2 帧缩短到 1 帧。Apple 原生路径在未传分包参数时默认每包 1 帧。显式设置任一分包参数后，其他参数沿用通用默认值。包内的音频时长和收到这包音频所需的时间是两个指标。
 
 ```python
 import numpy as np
@@ -89,11 +108,11 @@ chunks = list(engine.stream(
 ))
 ```
 
-> 如果是从硬盘读取之前持久化保存的音色，可在发起请求前调一次 `engine.runtime.prepare_reference(voice)` 提前预热参考前缀，避免把预热算入首包等待。
+> 加载已保存的音色时，可在发起请求前调用 `engine.preload_voice("breeze_voice")` 预热参考前缀，避免把预热算入首包等待。
 
 ### 显存紧张时把文本编码器放到 CPU
 
-Breeze 的文本编码器支持独立指定运行在 CPU 上，可再省出约 1.3–2.6 GiB 显存：
+通用包的文本编码器支持独立指定运行在 CPU 上，可再省出约 1.3–2.6 GiB 显存。Apple 原生包使用 MLX 文本编码器。
 
 ```python
 from streamvox import TTSEngine
@@ -121,19 +140,20 @@ with TTSEngine(model="breeze-tts-2-gguf", device="gpu:0", registry=registry) as 
 | `do_sample` | `True` | 设为 `False` 时走贪心选择。 |
 | `seed` | `None` | 随机种子（非负整数）。 |
 | `max_new_tokens` | `750`（`1..750`） | 单次最大生成帧数（750 帧约 60 秒音频）。 |
-| `chunk_frames` / `first_chunk_frames` | `2`（`1..25`）/ `None` | 稳态每块帧数（默认 160 ms）与首块帧数（设 `1` 为 80 ms）。 |
+| `chunk_frames` / `first_chunk_frames` | 通用路径 `2` / `None`，Apple 原生路径 `1` / `1` | 稳态每块帧数与首块帧数，取值 `1..25`。首块为 `None` 时沿用稳态帧数。 |
 | `speaker_slot` | `None`（默认 `[S0]`） | 指定内置说话人槽位 `[S0]` 至 `[S9]`。 |
 | `stream` | `True` | 设为 `False` 时合并为单块完整波形返回。 |
 
 ### `PrecisionPolicy` 档位差异
 
-- `LOSSLESS`（默认）：Q8_0/BF16 包自动开启高速解码和 FlashAttention，不使用 BF16 文本图。
+- `APPLE_MIXED` 是 Apple Silicon 默认策略。原版和实时版使用相同的策略名，实际权重由 `variant` 和模型目录确定。
+- `LOSSLESS` 是通用路径默认策略。Q8_0/BF16 包自动开启高速解码和 FlashAttention，不使用 BF16 文本图。
 - `NATIVE_BF16`（推荐 CUDA）：在 `LOSSLESS` 基础上自动启用 `v2-q8-max` 中的 CUDA BF16 文本主干（声码器与音频编码器保持 FP32）。
 - `STRICT_FP32`：严格 FP32 守卫，仅用于数值回归对拍。
 
 ## 4. 自定义 LoRA 与说话人槽位
 
-Breeze 支持为 **`backbone`** 和 **`depth`** 挂载 `gguf_lora` 或 `soft_embedding`，并允许与内置 `[S0]..[S9]` 槽位（打包时用 `streamvox-voice pack --trigger-slot "[S1]"` 绑定，或请求时用 `speaker_slot` 覆盖）以及 `cfg_scale != 1.0` 同时启用，跨音色前缀缓存自动隔离。打包与加载方式见 [使用指南 — 自定义 LoRA](../usage.md#2-使用自定义-lora-音色包)。
+通用包支持为 **`backbone`** 和 **`depth`** 挂载 `gguf_lora` 或 `soft_embedding`，并允许与内置 `[S0]..[S9]` 槽位（打包时用 `streamvox-voice pack --trigger-slot "[S1]"` 绑定，或请求时用 `speaker_slot` 覆盖）以及 `cfg_scale != 1.0` 同时启用，跨音色前缀缓存自动隔离。两套 Apple 检查点均不支持通用 GGUF LoRA。打包与加载方式见 [使用指南 — 自定义 LoRA](../usage.md#2-使用自定义-lora-音色包)。
 
 ## 5. 当前 Q8 性能
 
@@ -176,4 +196,12 @@ uv pip install --python .artifacts/breeze-export/Scripts/python.exe -r tools/bre
   --llama-backend cpu
 ```
 
-如需运行随机小模型快速校验导出与声码器链路，可追加 `--tiny` 或运行 `tools.breeze_reference.verify_codec`（详见 [tools/breeze_reference/numerics.py](../../tools/breeze_reference/numerics.py)）。
+在 Mac 上只想验证导出链路时，可在仓库根目录用下列命令导出随机小模型。先准备上面指定提交的上游源码和[SDK 运行环境](../macos.md#安装)。`--runtime-python` 指向 SDK 环境的 Python，导出依赖单独安装。`--tiny` 使用 FP32，不接受 `--checkpoint`、`--audio-tokenizer` 或 BF16 精度。真实音频编解码器可另用 `tools.breeze_reference.verify_codec` 检查。
+
+```sh
+uv venv --python 3.12 .artifacts/breeze-export
+uv pip install --python .artifacts/breeze-export/bin/python -r tools/breeze_reference/requirements.txt
+.artifacts/breeze-export/bin/python -m tools.breeze_reference.export \
+  --tiny --source-dir .artifacts/breeze-source --output .artifacts/breeze-tiny \
+  --runtime-python .venv/bin/python --llama-backend cpu
+```

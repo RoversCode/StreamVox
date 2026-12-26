@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "streamvox"
-version = "3.1.2"
-description = "Open-source streaming text-to-speech SDK with lightweight GGUF and ONNX runtimes."
+version = "3.2.0"
+description = "Local streaming text-to-speech SDK with llama.cpp, ONNX Runtime and MLX on Apple Silicon."
 readme = "README.md"
 requires-python = ">=3.12,<3.13"
 license = "Apache-2.0"
@@ -48,6 +48,7 @@ Repository = "https://github.com/RoversCode/StreamVox"
 Issues = "https://github.com/RoversCode/StreamVox/issues"
 
 [project.scripts]
+breeze-realtime = "streamvox.breeze_realtime.__main__:main"
 streamvox-release-plan = "streamvox.build_release:main"
 streamvox-release-artifacts = "streamvox.release_artifacts:main"
 streamvox-release-matrix = "streamvox.release_matrix:main"

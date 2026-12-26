@@ -16,6 +16,10 @@ def main() -> int:
     """
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", default="qwen3-tts-clone-0.6b-gguf", help="模型名或本地 bundle 目录。")
+    parser.add_argument(
+        "--variant", choices=("auto", "original", "realtime"), default="auto",
+        help="auto 保留指定版本。Breeze TTS 2 可选 original 原版或 realtime Apple Silicon 实时版。",
+    )
     parser.add_argument("--voice-bundle", type=Path, default=None, help="可选本地 VoiceBundle v2 目录（支持 L1/L2 LoRA/混合音色）。")
     parser.add_argument("--reference-audio", type=Path, default=None, help="自行准备且有权使用的参考音频。")
     parser.add_argument("--reference-text", default="", help="与参考音频内容一致的转写文本。")
@@ -60,6 +64,7 @@ def main() -> int:
 
     with TTSEngine(
         model=args.model,
+        variant=args.variant,
         device=args.device,
         precision=args.precision,
         llama_backend=args.llama_backend,

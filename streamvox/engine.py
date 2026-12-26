@@ -41,6 +41,7 @@ from .hardware import assess_and_log_hardware
 from .paths import get_default_model_root
 from .pipeline.telemetry import StreamTelemetry
 from .utils.log import logger
+from .variants import family_id, manifest_id, select_id
 
 
 class TTSEngine:
@@ -50,6 +51,7 @@ class TTSEngine:
     """
 
     model: str
+    model_id: str
     model_dir: Path
     sample_rate: int
     family: BaseModelFamily
@@ -60,8 +62,9 @@ class TTSEngine:
 
     def __init__(
         self,
-        model: str,
+        model: str | Path,
         *,
+        variant: str = "auto",
         device: str = "auto",
         llama_backend: LlamaBackendName | None = None,
         onnx_provider: OnnxProviderName | None = None,
@@ -78,7 +81,8 @@ class TTSEngine:
         O(1) 静态后端核验，显式指定的后端发生回退时立即释放运行时并抛出异常。
 
         Args:
-            model: 已注册模型名或本地模型 bundle 目录路径。
+            model: 已注册模型名、特化版 ID 或本地模型 bundle 目录路径。
+            variant: auto 保留所选版本。original 明确选原版，realtime 选择 Mac 实时版。
             device: 通用设备意图（``auto``、``cpu``、``gpu``、``gpu:<N>``）。
             llama_backend: 显式指定的 llama.cpp 后端（``cpu``/``cuda``/``vulkan``/``metal``）。
             onnx_provider: 显式指定的 ONNX Runtime 提供程序（``cpu``/``cuda``/``directml``/``tensorrt``）。
@@ -86,7 +90,7 @@ class TTSEngine:
             n_ctx: 可选覆盖模型的默认上下文窗口容量。
             verify_model_sha256: 加载前是否核对运行期模型文件 SHA256。
             fast_verify: 是否允许命中已校验元数据票据时跳过全盘重复哈希。
-            voice_store_dir: 可选自定义音色存储根目录，省略时使用 ``<STREAMVOX_HOME>/voices``。
+            voice_store_dir: 可选自定义音色存储根目录，默认使用 ``<STREAMVOX_HOME>/voices``，实时版在专属目录中保存。
             registry: 可选自定义模型家族注册表，省略时使用内置共享注册表。
 
         Raises:
@@ -117,7 +121,17 @@ class TTSEngine:
         self._closed = False
         self._defer_fallback_shutdown = False
 
-        resolved_model_name, resolved_model_dir = self._resolve_model_init(model=model)
+        self.model_id, resolved_model_dir = self._resolve_model_init(model=model, variant=variant)
+        resolved_model_name = family_id(self.model_id)
+        if self.model_id != resolved_model_name:
+            from .breeze_realtime.runtime import realtime_registry
+            from .paths import get_streamvox_home
+
+            if self.registry is default_registry:
+                self.registry = realtime_registry()
+            if voice_store_dir is None:
+                voice_store_dir = get_streamvox_home() / self.model_id / "voices"
+        # VoiceProfile.model and family validation refer to the shared voice format.
         self.model = resolved_model_name
         self.model_dir = resolved_model_dir
         self.family = self.registry.get(resolved_model_name)
@@ -173,7 +187,7 @@ class TTSEngine:
                 except Exception:
                     pass
             raise
-        logger.info("✅ [StreamVox] Initialization successful (model=%s)", self.model)
+        logger.info("✅ [StreamVox] Initialization successful (model=%s)", self.model_id)
 
     @property
     def actual_backends(self) -> dict[str, object]:
@@ -575,8 +589,8 @@ class TTSEngine:
             raise TypeError("n_ctx must be an integer or None")
         return n_ctx
 
-    def _resolve_model_init(self, *, model: str | Path | None) -> tuple[str, Path]:
-        """解析单参数 ``model`` 为 ``(注册模型名, 本地 bundle 绝对目录)``。"""
+    def _resolve_model_init(self, *, model: str | Path | None, variant: str = "auto") -> tuple[str, Path]:
+        """解析单参数 ``model`` 为 ``(安装 ID, 本地 bundle 绝对目录)``。"""
         if model is None:
             raise ValueError("model is required")
         if isinstance(model, Path):
@@ -588,12 +602,22 @@ class TTSEngine:
         if not model_str.strip():
             raise ValueError("model is required")
 
+        # A bare registered name remains a selector even when the process is started
+        # inside the model store. Explicit paths must always match their own manifest.
+        requested_id = None
+        if isinstance(model, str) and family_id(model_str) in self.registry:
+            requested_id = model_str = select_id(model_str, variant)
         if self._looks_like_model_dir(model_str):
             resolved_dir = Path(model_str).expanduser().resolve()
             manifest_model = self._resolve_model_name_from_manifest(resolved_dir)
+            if requested_id is not None and manifest_model != requested_id:
+                raise ValueError("模型目录与指定的安装 ID 不一致")
+            if select_id(manifest_model, variant) != manifest_model:
+                raise ValueError("指定版本与本地模型目录不一致")
             self._ensure_supported_model(manifest_model)
             return manifest_model, resolved_dir
 
+        model_str = select_id(model_str, variant)
         self._ensure_supported_model(model_str)
         resolved_dir = self._ensure_downloaded_model(model_str)
         return model_str, resolved_dir
@@ -622,12 +646,15 @@ class TTSEngine:
         model_name = manifest.get("model")
         if not isinstance(model_name, str) or not model_name.strip():
             raise ValueError(f"local manifest in {model_dir} is missing a valid model field")
-        return model_name
+        return manifest_id(manifest)
 
     def _ensure_supported_model(self, model_name: str) -> None:
         """在入口校验模型名是否已在当前注册表中登记。"""
-        if model_name not in self.registry:
+        base = family_id(model_name)
+        if base not in self.registry:
             raise ValueError(f"unsupported model: {model_name}")
+        if base != model_name and self.precision is not PrecisionPolicy.APPLE_MIXED:
+            raise ValueError("实时版需要 Apple Silicon、Metal 和 apple_mixed 精度")
 
     def _ensure_downloaded_model(self, model_name: str) -> Path:
         """优先复用默认目录下的已下载模型；缺失时按需触发 ModelScope 下载。"""

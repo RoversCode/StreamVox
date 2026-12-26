@@ -5,7 +5,8 @@
 大多数用户不需要手动转换权重：
 - `moss-tts-nano-onnx` 默认 ModelScope 仓库已内置 `starcoder2` F16 GGUF，下载即享 10× 实时（CUDA）与 6× 实时（CPU）。
 - `voxcpm2-gguf` 默认 ModelScope 仓库已内置 CUDA BF16 加速图，在 NVIDIA 显卡上开启 `PrecisionPolicy.NATIVE_BF16` 即自动生效。
-- `breeze-tts-2-gguf` 优化包已发布到 ModelScope `v2-q8-max` 分支，可直接通过 [固定版本下载](usage.md#模型下载与固定版本) 获取。
+- 在 Apple Silicon 上用 Breeze 做对话，选择 `TTSEngine(model="breeze-tts-2-gguf", variant="realtime")` 即可下载已校准的权重。SDK 会启用相应的 Metal 投影。参见[版本选择](models/breeze-tts-2.md#apple-silicon)和[量化与算子融合](models/breeze-tts-2-realtime.md#为什么同时做量化和算子融合)。
+- Breeze 通用包的 CUDA 优化版本位于 ModelScope 的 `v2-q8-max` 分支，可通过[固定版本下载](usage.md#模型下载与固定版本)获取。下文的 `pack-breeze` 只处理通用包。
 
 只有在下面这些进阶场景，你才需要用到仓库内置的零额外依赖工具 `tools.convert_assets.cli`：
 1. **纯 CPU 部署 MOSS-TTS-Nano**，想进一步压小内存并冲击 7.3× 实时速度（`Q8_0`）；

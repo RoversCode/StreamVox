@@ -2,12 +2,40 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 from pathlib import Path
+import subprocess
+import sys
 from threading import Event
 
 import pytest
 
 from streamvox.assets import download
+
+
+def test_variant_download_help_runs_once_and_explains_realtime() -> None:
+    result = subprocess.run(
+        [sys.executable, "-W", "error::RuntimeWarning", "-m", "streamvox.assets.download", "--help"],
+        cwd=Path(__file__).resolve().parents[1],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        env={**os.environ, "PYTHONIOENCODING": "utf-8"},
+    )
+    assert result.returncode == 0, result.stderr
+    help_text = " ".join(result.stdout.split())
+    assert "--variant" in help_text and "realtime" in help_text and "Apple Silicon" in help_text
+
+
+def test_package_still_exports_the_download_api() -> None:
+    import streamvox.assets as assets
+
+    for name in (
+        "DownloadCancelled", "DownloadProgress", "DownloadResult", "ProgressCallback",
+        "download_model", "modelscope_safe_name",
+    ):
+        assert name in assets.__all__ and name in dir(assets)
+        assert getattr(assets, name) is getattr(download, name)
 
 
 def _write_fake_snapshot(root: Path, *, model: str, payload: bytes) -> Path:
