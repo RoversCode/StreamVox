@@ -27,6 +27,7 @@ def test_source_archive_declares_documentation_evidence():
     assert "include docs/performance-2.0.0.json" in declarations
     assert "include docs/performance-phase1.json" in declarations
     assert "include docs/performance-macos-3.2.0.json" in declarations
+    assert "include docs/performance-windows-3.2.0.json" in declarations
     assert "include docs/models/breeze-tts-2-validation.json" in declarations
     assert "include native/streamvox_core/CMakeLists.txt native/streamvox_core/README.md" in declarations
     assert "recursive-include native/streamvox_core/include *.h" in declarations

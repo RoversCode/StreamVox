@@ -37,7 +37,8 @@ tools/
   breeze_reference/          # Breeze 独立 Torch 导出与数值对照工具
   voxcpm2_reference/         # VoxCPM2 参考导出与 LocDiT 对照工具
   apple_eval/                # Apple 逐包采集、资源、音质和精度对照
-  benchmark_macos.py / benchmark_streamvox_models.py / resource_probe.py
+  benchmark_macos.py / benchmark_windows.py   # 单进程流式时序与平台资源测量
+  benchmark_streamvox_models.py / resource_probe.py  # Linux 进程树资源测量
   build_macos_wheel.py / assemble_release.py / attach_windows_release.py
 tests/                       # 分层单测、原生核心桥接、家族单测与发行契约测试
 docs/                        # 使用指南、模型指南、进阶优化、架构文档与实测记录
@@ -211,7 +212,7 @@ C++17 源码见 [native/streamvox_core](../native/streamvox_core/README.md)，Py
 从[跨平台首包示例](usage.md#测量首包与连续性)开始。固定 SDK、权重清单、硬件、实际后端、精度、参考音、文本、随机种子、预热和分包策略。每个模型使用独立进程，分别记录加载、建音色、首次请求和热请求。测量时直接消费音频，不在每一包到来时播放、写盘或打印。
 
 - **Mac** 用 [benchmark_macos](macos.md#检查延迟和连续性)测单句，或按 [3.2.0 批量复测](apple-evaluation.md#复测-320-的首包与资源)记录多句时序和内存。MLX 分配、进程驻留内存与整机 GPU 内存有重叠。
-- **Windows** 记录合成进程工作集峰值。在 Python 进程运行期间，可在另一个 PowerShell 窗口用 `(Get-Process -Id 1234).PeakWorkingSet64 / 1GB` 查看 GiB 数值，将 `1234` 换成实际的进程号。NVIDIA 机器可在加载前启动 `nvidia-smi --query-gpu=index,memory.used --format=csv -lms 150`，按同一张卡的最大读数减去加载前读数。其他进程也会影响整卡读数。
+- **Windows** 用 [benchmark_windows.py](../tools/benchmark_windows.py) 在独立进程中测量工作集峰值、CPU 占用、显存增量、整卡负载和功率。准备正式 wheel 和本地模型，按 [Windows 复测步骤](windows-results.md#本机复测)运行。CUDA 测试面向单张 NVIDIA 显卡，其他应用的占用也会反映在整卡读数中。
 - **Linux** 可用 [benchmark_streamvox_models.py](../tools/benchmark_streamvox_models.py) 测量本地模型。[进程树 RSS 采样](../tools/resource_probe.py)读取 Linux `/proc`，在 Windows 和 macOS 上不能把返回的 0 当作有效内存数据。
 
 ```sh
@@ -222,6 +223,8 @@ C++17 源码见 [native/streamvox_core](../native/streamvox_core/README.md)，Py
 ```
 
 ## 历史数据与验收范围
+
+[3.2.0 Windows 正式包](performance-windows-3.2.0.json)和 [3.2.0 Mac 正式包](performance-macos-3.2.0.json)的克隆组使用相同的合成参考音、语料、种子、计时函数和缺口定义。以各自的 `wheel_sha256`、权重清单、分包方式和实际后端复核具体配置。
 
 - [Windows 2.1.2 开发版](performance-phase1.json)保存 10 项离线转换和 17 个基准用例。`benchmark_cases` 包含每个进程的原始读数，`comparison_summary` 的不同条目可能引用不同启动条件。默认 Qwen、默认 S2-Pro 等早期用例的工作集采样失效，详见各自的 `measurement_note`。
 - [Windows 2.0.0 基线](performance-2.0.0.json)只用于历史回归，没有采集内存峰值。
