@@ -1211,6 +1211,173 @@
           "sha256": "2b5649ad9f0c40d290b3b1fd73c42520fbf893f58b4f8fa35b7b25a746075a4f"
         }
       ]
+    },
+    {
+      "model_id": "breeze-tts-2-realtime-apple",
+      "repository": "ChengHee/StreamVox-24k-Realtime-Apple",
+      "revision": "d0ca3a36f040b68c265a58658bce252655b30b3f",
+      "manifest_sha256": "44f03fa38b74432855b59e3e3564560aeb942faa86f9b3de5d1034dfe3a27477",
+      "min_memory_mib": 8192,
+      "min_working_mib": 4608,
+      "requires": [
+        "bfloat-simd"
+      ],
+      "format": "streamvox.apple.1",
+      "precision": "MLX 8/6/4-bit, FP16/FP32 decoder",
+      "min_sdk": "3.1.2",
+      "size_bytes": 4288385594,
+      "files": [
+        {
+          "path": "MODEL_LICENSE",
+          "size_bytes": 18719,
+          "sha256": "f158b88cd51473925e1ce8c39f4c7c9e419304ad71371896c4ff18fa1351dca2"
+        },
+        {
+          "path": "NOTICE",
+          "size_bytes": 1410,
+          "sha256": "d0bf7c61fa9a90cdc5d3719803dc9b5323717ec312f7c22ad078d709e55634a3"
+        },
+        {
+          "path": "ckpt/breeze_audio.npy",
+          "size_bytes": 134414464,
+          "sha256": "04148031222db7bf3a295e606f595b9ef8b8967e21cc7ed1815aa71b0f270055"
+        },
+        {
+          "path": "ckpt/breeze_backbone-0000.safetensors",
+          "size_bytes": 258553792,
+          "sha256": "9af54d8a11d1f72091f2380f1625049ddfe8b59d266c609a1d65112141bbdc7a"
+        },
+        {
+          "path": "ckpt/breeze_backbone-0001.safetensors",
+          "size_bytes": 268223504,
+          "sha256": "1a9bd38063bed11590b681a41a5e2fff0b5e40ed663310b482cfab19c0494428"
+        },
+        {
+          "path": "ckpt/breeze_backbone-0002.safetensors",
+          "size_bytes": 250931160,
+          "sha256": "d4469e0e9bbc3606eb5721836e096f8868681ff61b2558b651f799970bffe093"
+        },
+        {
+          "path": "ckpt/breeze_backbone-0003.safetensors",
+          "size_bytes": 268223512,
+          "sha256": "f3d59787e1d4c8233c615c5f1268e10b110a6c5c21c026a50ffc306c5d9154cd"
+        },
+        {
+          "path": "ckpt/breeze_backbone-0004.safetensors",
+          "size_bytes": 250931160,
+          "sha256": "10dfbab072b80ac12413de1fbc52e0760065fc3e9be783df02f4e64154cec0b0"
+        },
+        {
+          "path": "ckpt/breeze_backbone-0005.safetensors",
+          "size_bytes": 33030688,
+          "sha256": "4577100b83181207d46e870def8cbdd47dcd7662bbe8aec84486f7b82e6e2e40"
+        },
+        {
+          "path": "ckpt/breeze_backbone.mlx.json",
+          "size_bytes": 6493,
+          "sha256": "d9e2219ee3df911f0d46fc271c41e63a400156244ef22bee4da92138640ce9cd"
+        },
+        {
+          "path": "ckpt/breeze_conditioner.npy",
+          "size_bytes": 8388736,
+          "sha256": "b8d48401d7e492bb59a10967711db558d6f7e635e8495cd8f52fbc66e002c912"
+        },
+        {
+          "path": "ckpt/breeze_decoder-0000.safetensors",
+          "size_bytes": 245376146,
+          "sha256": "7250d60f93f8ad8455672eaaeaabace6eb28dd9665188724e1950fabe223930b"
+        },
+        {
+          "path": "ckpt/breeze_decoder.mlx.json",
+          "size_bytes": 7796,
+          "sha256": "46a4f923f7fadbe4fc1eda5cca469cb532b9e9c5ebbe707628b095bf30e53a20"
+        },
+        {
+          "path": "ckpt/breeze_depth-0000.safetensors",
+          "size_bytes": 266566448,
+          "sha256": "671c40dcced8b1906d6cf8aecc83811864b7cab647d8783ead14f0b89eafa762"
+        },
+        {
+          "path": "ckpt/breeze_depth-0001.safetensors",
+          "size_bytes": 75256288,
+          "sha256": "1204d3e43919d4f78f6016d649ad473c9f7f3d23cebd69bc2278ed1f71485075"
+        },
+        {
+          "path": "ckpt/breeze_depth.mlx.json",
+          "size_bytes": 2756,
+          "sha256": "08aad717ea6a986233ad5ff625bf4418676ced8ed67b35719f612c1a3efb6c75"
+        },
+        {
+          "path": "ckpt/breeze_lookup.npy",
+          "size_bytes": 604012160,
+          "sha256": "f3e3658aea85c9e5224c7b3afa93589e61f3f9afa75e4c70f727ad9c9912e53d"
+        },
+        {
+          "path": "ckpt/breeze_text-0000.safetensors",
+          "size_bytes": 252550608,
+          "sha256": "9805d2c1f150ca4de5c98ee238d432b44f6d88eb06461558e52e29f31bcce684"
+        },
+        {
+          "path": "ckpt/breeze_text-0001.safetensors",
+          "size_bytes": 236625376,
+          "sha256": "db8071ed07dd5945d6a493d181c94a7f5019a57d6350ec0e51ce0cda02fe3da3"
+        },
+        {
+          "path": "ckpt/breeze_text-0002.safetensors",
+          "size_bytes": 266107272,
+          "sha256": "bf3c9d16eabb21df1e4b328ac4b651d659442e5c1ba996fe53a2c0ca106e6e97"
+        },
+        {
+          "path": "ckpt/breeze_text-0003.safetensors",
+          "size_bytes": 264934800,
+          "sha256": "54bae17692fbb340c3c3e7dc2dc6e624494ff7bfeba9c8faa263c737fa238fde"
+        },
+        {
+          "path": "ckpt/breeze_text-0004.safetensors",
+          "size_bytes": 252541320,
+          "sha256": "26a874e5180ba9bfb8fde7ce75b37a7792ff6a0c6f94f2d7ba9efee050e9e357"
+        },
+        {
+          "path": "ckpt/breeze_text-0005.safetensors",
+          "size_bytes": 128043792,
+          "sha256": "3953f3cd76ce479a6b4aace439c1982b9d5c758719898804f612be7f51b14b56"
+        },
+        {
+          "path": "ckpt/breeze_text.mlx.json",
+          "size_bytes": 3685,
+          "sha256": "e9b93b1022d60526335ce27b0e5ee54c13bf3b429c2d793a728ff1cbad585b18"
+        },
+        {
+          "path": "ckpt/codec_metadata.json",
+          "size_bytes": 5496,
+          "sha256": "49ff4e5f41b3f3c3d044bef0ae80a3a3257268d702d474d06026f755d906ee74"
+        },
+        {
+          "path": "ckpt/config.json",
+          "size_bytes": 10149,
+          "sha256": "d33a1f6d18212cad919b2f5d98c9648d69dac7aa95eb3ec0987de116fefd71cb"
+        },
+        {
+          "path": "ckpt/mimi_encoder-0000.safetensors",
+          "size_bytes": 190213752,
+          "sha256": "f1c7a679ba7b732502146c3a8d0a6714609aefd96e978f293df56f3ddb50790b"
+        },
+        {
+          "path": "ckpt/mimi_encoder.mlx.json",
+          "size_bytes": 7026,
+          "sha256": "8a3571f0d844c2d07ef63f664c1e11846a0a27eee460476486ac943a7b0842d9"
+        },
+        {
+          "path": "ckpt/tokenizer.json",
+          "size_bytes": 33386945,
+          "sha256": "d3ec9ac3eb2392389b9f5112e85d8b43316494addb587ba7b7a9d61eac23af96"
+        },
+        {
+          "path": "third_party/Qwen/LICENSE",
+          "size_bytes": 10141,
+          "sha256": "c8858a5a76440bbca484e134cf7df46385d090dd18b2c58e650f939258802e5b"
+        }
+      ]
     }
   ]
 }

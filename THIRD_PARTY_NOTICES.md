@@ -24,7 +24,7 @@ SDK 的正常运行使用 llama.cpp 与 ONNX Runtime。需要 Torch、torchaudio
 
 ## 模型和适配来源
 
-StreamVox 接入 Qwen3-TTS、Fish Speech / S2-Pro、VoxCPM、MOSS-TTS-Nano 和 Breeze TTS 2。模型权重由模型目录提供，GGUF 与 ONNX 转换后的权重仍按原始模型许可使用。注册名、原始权利人、下载来源及商业使用范围集中记录在模型许可表。[模型许可与来源](docs/model-licenses.md)
+StreamVox 接入 Qwen3-TTS、Fish Speech / S2-Pro、VoxCPM、MOSS-TTS-Nano 和 Breeze TTS 2。模型权重由模型目录提供，转换为 GGUF、ONNX 或 MLX 的权重仍按原始模型许可使用。注册名、原始权利人、下载来源及商业使用范围集中记录在模型许可表。[模型许可与来源](docs/model-licenses.md)
 
 S2-Pro 的 [Fish Audio Research License](third_party/licenses/s2-pro-model.txt) 要求单独取得商业用途许可，并保留相应模型归属说明。Built with Fish Audio。原许可要求的声明如下。
 
@@ -42,7 +42,7 @@ S2-Pro 的 [Fish Audio Research License](third_party/licenses/s2-pro-model.txt) 
 
 > Copyright 2026 The Qwen team, Alibaba Group and the HuggingFace Inc. team. All rights reserved.
 
-`breeze-tts-2-gguf` 使用固定检查点 `3e28c5151381a722f1d8661b4118c298caa77aa4`。Qwen3 主干及深度解码器保存为 GGUF，保留十六码本嵌入和十五组位置输出头。文本、音频嵌入、深度条件投影和音频编解码器保存为 FP32 ONNX。[固定检查点](https://huggingface.co/BreezeBlue/breeze-tts-2/tree/3e28c5151381a722f1d8661b4118c298caa77aa4)
+`breeze-tts-2-gguf` 使用固定检查点 `3e28c5151381a722f1d8661b4118c298caa77aa4`。通用包的 Qwen3 主干及深度解码器保存为 GGUF，保留十六码本嵌入和十五组位置输出头。文本、音频嵌入、深度条件投影和音频编解码器保存为 FP32 ONNX。[固定检查点](https://huggingface.co/BreezeBlue/breeze-tts-2/tree/3e28c5151381a722f1d8661b4118c298caa77aa4)
 
 深度码本表先采用等价投影 `E' = E @ P.T`，把每次重复执行的线性投影合并到查表数据中。基础导出可使用 FP32 或原始 BF16，默认 ModelScope 版本再以 Q8_0 量化主干和深度生成权重。量化会引入近似误差，数值对照及任务验收范围随模型保存。
 
@@ -57,6 +57,6 @@ S2-Pro 的 [Fish Audio Research License](third_party/licenses/s2-pro-model.txt) 
 
 **Built with Fish Audio**。独立的 S2-Pro 检查点从原始权重导出，使用离线校准的投影和流式声码器。[模型许可全文](third_party/licenses/s2-pro-model.txt)。
 
-**Derived from Breeze TTS 2 by BreezeBlue and licensed for research and non-commercial use only.** 独立的 StreamVox 24k Dual Apple 检查点采用 MLX 投影、原始 FP32 参考音编码权重和分块解码器。模型目录随附 [完整许可](third_party/licenses/24k-dual-model.txt) 和变更说明。
+**Derived from Breeze TTS 2 by BreezeBlue and licensed for research and non-commercial use only.** [StreamVox 24k Realtime Apple](https://www.modelscope.cn/models/ChengHee/StreamVox-24k-Realtime-Apple) 为独立混合量化版本，保留模型目录中的 MODEL_LICENSE、NOTICE 和 Qwen 许可。原版 StreamVox 24k Dual Apple 检查点采用 MLX 投影、原始 FP32 参考音编码权重和分块解码器。模型目录随附 [完整许可](third_party/licenses/24k-dual-model.txt) 和变更说明。
 
 模型许可只适用于相应的模型材料。SDK 自有代码的 Apache-2.0 许可不授予相关模型的商业使用权。通用包和 Apple 原生包分别登记来源版本与文件摘要。详情见 [macOS 模型指南](docs/macos.md)。

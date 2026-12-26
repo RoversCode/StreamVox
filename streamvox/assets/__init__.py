@@ -2,14 +2,9 @@
 
 from __future__ import annotations
 
-from .download import (
-    DownloadCancelled,
-    DownloadProgress,
-    DownloadResult,
-    ProgressCallback,
-    download_model,
-    modelscope_safe_name,
-)
+from importlib import import_module
+from typing import TYPE_CHECKING
+
 from .manifests import DEFAULT_MODELSCOPE_REPOS
 from .model_bundle import (
     AssetEntry,
@@ -59,6 +54,34 @@ from .voice_bundle import (
     voice_manifest_path_for,
 )
 from .voice_store import VoiceStore
+
+if TYPE_CHECKING:
+    from .download import (
+        DownloadCancelled,
+        DownloadProgress,
+        DownloadResult,
+        ProgressCallback,
+        download_model,
+        modelscope_safe_name,
+    )
+
+# Avoid executing the CLI twice for "python -m streamvox.assets.download".
+_DOWNLOAD_EXPORTS = {
+    "DownloadCancelled", "DownloadProgress", "DownloadResult", "ProgressCallback",
+    "download_model", "modelscope_safe_name",
+}
+
+
+def __getattr__(name: str):
+    if name == "download" or name in _DOWNLOAD_EXPORTS:
+        module = import_module(".download", __name__)
+        return module if name == "download" else getattr(module, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | _DOWNLOAD_EXPORTS | {"download"})
+
 
 __all__ = [
     "AdapterFormat",

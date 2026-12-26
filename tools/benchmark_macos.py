@@ -58,7 +58,7 @@ def benchmark(args):
     start = time.perf_counter()
     options = {key: value for key, value in (("precision", args.precision), ("device", args.device))
                if value is not None}
-    with TTSEngine(model=args.model, **options) as engine:
+    with TTSEngine(model=args.model, variant=args.variant, **options) as engine:
         loaded = time.perf_counter()
         voice = engine.create_voice(
             "benchmark", audio_path=str(args.reference_audio), prompt_text=args.reference_text, persist=False,
@@ -66,7 +66,8 @@ def benchmark(args):
         prepared = time.perf_counter()
         report = {
             "streamvox": __version__, "macos": platform.mac_ver()[0], "arch": platform.machine(),
-            "model": engine.model, "precision": engine.precision.value, "sample_rate": engine.sample_rate,
+            "model": engine.model, "model_id": engine.model_id,
+            "precision": engine.precision.value, "sample_rate": engine.sample_rate,
             "load_and_verify_s": round(loaded - start, 3), "prepare_voice_s": round(prepared - loaded, 3),
             "backends": engine.actual_backends, "seed": args.seed, "text": args.text,
         }
@@ -101,6 +102,10 @@ def benchmark(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", required=True, help="模型名或本地完整模型目录")
+    parser.add_argument(
+        "--variant", choices=("auto", "original", "realtime"), default="auto",
+        help="保留指定模型版本，或显式选择原版或 Breeze 实时版",
+    )
     parser.add_argument("--reference-audio", required=True, type=Path)
     parser.add_argument("--reference-text", required=True)
     parser.add_argument("--text", default="先检查一下麦克风，然后打开日历。你还可以随时叫我停下来。")
@@ -125,7 +130,7 @@ def main():
     if args.json:
         args.json.parent.mkdir(exist_ok=True, parents=True)
         args.json.write_text(result + "\n", encoding="utf-8")
-        print(report["model"], report["warm_median"], args.json)
+        print(report["model_id"], report["warm_median"], args.json)
     else:
         print(result)
 

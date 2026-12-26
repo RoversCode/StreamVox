@@ -145,6 +145,14 @@ streamvox-model-manifest `
 - 启用 `fast_verify=True` 时命中同清单票据 `.streamvox_verified.json` 可毫秒级放行；
 - 返回的 `validation.variants` 会自动收集目录中符合约定的旁路优化变体（如 `*.cuda_bf16.onnx`、`*_split_heads*`、`*_subset_head*`）。[model_bundle.py](../streamvox/assets/model_bundle.py)
 
+### 同一模型何时需要独立版本
+
+若只是调整线程组、融合算子或改进缓存，且权重和使用方式不变，可在原运行时按设备与张量形状选择实现，保留通用路径。若需要另一套权重，且速度、内存和音质之间确有取舍，可提供显式 `variant`，保留基础名称的默认行为。位宽与分组记录在检查点中，用户按使用场景选择。
+
+以 [Breeze 实时版](models/breeze-tts-2-realtime.md) 为例，`engine.model` 保留音色兼容的基础名，`engine.model_id` 区分安装目录。需要同时核对[版本映射和清单标识](../streamvox/variants.py)、[下载与修复](../streamvox/assets/download.py)、[独立运行时](../streamvox/breeze_realtime/runtime.py)以及[默认调用与显式切换测试](../tests/test_apple_realtime_selection.py)。这里的 `variant` 选择整套权重，前文的 `validation.variants` 记录同一目录内的附加文件。
+
+评估新版本时，固定参考音、文本、种子和播放规则，分别报告首包、持续 RTF、缺口、资源占用和质量变化。再固定权重比较计算路径，检查音频是否一致。[对照方法](apple-evaluation.md#比较-breeze-原版实时版和投影算子)
+
 ## 3. 复用 Layer 2 Stage、`PrefixKVCache` 与 Layer 3 流水线
 
 新模型应优先组合现有 Layer 2 Stage，而非重新封装 `llama.cpp` 或 `onnxruntime`：

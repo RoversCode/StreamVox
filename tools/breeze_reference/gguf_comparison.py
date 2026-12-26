@@ -127,8 +127,9 @@ def verify_gguf_generation(
             environment["GGML_VK_DISABLE_F16"] = "1"
             path = cases / "report.json"
             try:
+                # Keep the virtualenv's interpreter symlink when changing cwd.
                 subprocess.run([
-                    str(python.resolve(strict=True)), "-m", "tools.breeze_reference.gguf_validate",
+                    str(python.absolute()), "-m", "tools.breeze_reference.gguf_validate",
                     "--model", str((destination / f"{name}.gguf").resolve(strict=True)),
                     "--cases", str(cases), "--backend", backend, "--report", str(path),
                 ], cwd=root, env=environment, check=True)

@@ -1,0 +1,1701 @@
+{
+  "hardware": "Apple M5, 16 GiB, macOS 26.4",
+  "versions": "3.1.0 / 3.1.2 + realtime v1, MLX 0.33.0",
+  "baseline": "d92f479dcc18de20af334fa6c31738dadf8a45584f3255a694c19c59fe1f1287",
+  "candidate": "44f03fa38b74432855b59e3e3564560aeb942faa86f9b3de5d1034dfe3a27477",
+  "one_pass": {
+    "start": 2.0300801252014935,
+    "n": 288,
+    "rtf": 0.6407233500319779,
+    "first": [
+      81.0775,
+      85.3546
+    ],
+    "peak": 3339.993455886841,
+    "late": 0,
+    "slow": 0
+  },
+  "orig": {
+    "samples": 288,
+    "rtf": 1.4663506397688575,
+    "supported": false,
+    "first_ms": {
+      "p50": 163.723,
+      "p95": 303.979
+    },
+    "audio_s": 775.28,
+    "elapsed_s": 1136.832324,
+    "rtf_at_least_one": 288,
+    "interruptions": 288,
+    "max_gap_ms": 2437.63,
+    "steady_ms_per_80": 114.59103637137082,
+    "rtf_p95": 1.53603115,
+    "first_p99": 318.56602
+  },
+  "fast": {
+    "samples": 288,
+    "rtf": 0.6407233500319779,
+    "supported": true,
+    "first_ms": {
+      "p50": 81.0775,
+      "p95": 85.3546
+    },
+    "audio_s": 786.4,
+    "elapsed_s": 503.8648424651474,
+    "rtf_at_least_one": 0,
+    "interruptions": 0,
+    "max_gap_ms": 0,
+    "steady_ms_per_80": 50.1705930622511,
+    "rtf_p95": 0.6535410603585963,
+    "first_p99": 92.29254999999999
+  },
+  "quality": {
+    "all": {
+      "n": 288,
+      "a": {
+        "faithful": 243,
+        "speaker": 0.720827274597569,
+        "edits": 407,
+        "chars": 8736,
+        "cer": 0.04658882783882784,
+        "repeated": 5,
+        "missed": 0
+      },
+      "b": {
+        "faithful": 233,
+        "speaker": 0.7172797217275179,
+        "edits": 498,
+        "chars": 8736,
+        "cer": 0.057005494505494504,
+        "repeated": 5,
+        "missed": 0
+      }
+    },
+    "zh": {
+      "n": 48,
+      "a": {
+        "faithful": 47,
+        "speaker": 0.6804234052736882,
+        "edits": 1,
+        "chars": 660,
+        "cer": 0.0015151515151515152,
+        "repeated": 0,
+        "missed": 0
+      },
+      "b": {
+        "faithful": 44,
+        "speaker": 0.6702525305030677,
+        "edits": 18,
+        "chars": 660,
+        "cer": 0.02727272727272727,
+        "repeated": 0,
+        "missed": 0
+      }
+    },
+    "mixed": {
+      "n": 48,
+      "a": {
+        "faithful": 28,
+        "speaker": 0.7801916997331624,
+        "edits": 183,
+        "chars": 1176,
+        "cer": 0.1556122448979592,
+        "repeated": 4,
+        "missed": 0
+      },
+      "b": {
+        "faithful": 27,
+        "speaker": 0.778959274345389,
+        "edits": 200,
+        "chars": 1176,
+        "cer": 0.17006802721088435,
+        "repeated": 1,
+        "missed": 0
+      }
+    },
+    "en": {
+      "n": 192,
+      "a": {
+        "faithful": 168,
+        "speaker": 0.7160871356446409,
+        "edits": 223,
+        "chars": 6900,
+        "cer": 0.03231884057971014,
+        "repeated": 1,
+        "missed": 0,
+        "word_edits": 79,
+        "words": 1608,
+        "wer": 0.049129353233830844
+      },
+      "b": {
+        "faithful": 162,
+        "speaker": 0.7136166313791626,
+        "edits": 280,
+        "chars": 6900,
+        "cer": 0.04057971014492753,
+        "repeated": 4,
+        "missed": 0,
+        "word_edits": 90,
+        "words": 1608,
+        "wer": 0.055970149253731345
+      }
+    }
+  },
+  "by_reference": {
+    "zh": {
+      "all": {
+        "n": 144,
+        "a": {
+          "faithful": 112,
+          "speaker": 0.7343448569168011,
+          "edits": 279,
+          "chars": 4368,
+          "cer": 0.06387362637362637,
+          "repeated": 1,
+          "missed": 0
+        },
+        "b": {
+          "faithful": 110,
+          "speaker": 0.7266728626427386,
+          "edits": 323,
+          "chars": 4368,
+          "cer": 0.07394688644688645,
+          "repeated": 4,
+          "missed": 0
+        }
+      },
+      "zh": {
+        "n": 24,
+        "a": {
+          "faithful": 24,
+          "speaker": 0.7802360435135559,
+          "edits": 0,
+          "chars": 330,
+          "cer": 0.0,
+          "repeated": 0,
+          "missed": 0
+        },
+        "b": {
+          "faithful": 24,
+          "speaker": 0.7556389043047463,
+          "edits": 0,
+          "chars": 330,
+          "cer": 0.0,
+          "repeated": 0,
+          "missed": 0
+        }
+      },
+      "mixed": {
+        "n": 24,
+        "a": {
+          "faithful": 14,
+          "speaker": 0.8317496501951629,
+          "edits": 64,
+          "chars": 588,
+          "cer": 0.10884353741496598,
+          "repeated": 0,
+          "missed": 0
+        },
+        "b": {
+          "faithful": 17,
+          "speaker": 0.831544423362979,
+          "edits": 52,
+          "chars": 588,
+          "cer": 0.08843537414965986,
+          "repeated": 0,
+          "missed": 0
+        }
+      },
+      "en": {
+        "n": 96,
+        "a": {
+          "faithful": 74,
+          "speaker": 0.698520861948022,
+          "edits": 215,
+          "chars": 3450,
+          "cer": 0.06231884057971015,
+          "repeated": 1,
+          "missed": 0,
+          "word_edits": 76,
+          "words": 804,
+          "wer": 0.0945273631840796
+        },
+        "b": {
+          "faithful": 69,
+          "speaker": 0.6932134620471766,
+          "edits": 271,
+          "chars": 3450,
+          "cer": 0.07855072463768116,
+          "repeated": 4,
+          "missed": 0,
+          "word_edits": 85,
+          "words": 804,
+          "wer": 0.10572139303482588
+        }
+      }
+    },
+    "en": {
+      "all": {
+        "n": 144,
+        "a": {
+          "faithful": 131,
+          "speaker": 0.707309692278337,
+          "edits": 128,
+          "chars": 4368,
+          "cer": 0.029304029304029304,
+          "repeated": 4,
+          "missed": 0
+        },
+        "b": {
+          "faithful": 123,
+          "speaker": 0.7078865808122972,
+          "edits": 175,
+          "chars": 4368,
+          "cer": 0.04006410256410257,
+          "repeated": 1,
+          "missed": 0
+        }
+      },
+      "zh": {
+        "n": 24,
+        "a": {
+          "faithful": 23,
+          "speaker": 0.5806107670338202,
+          "edits": 1,
+          "chars": 330,
+          "cer": 0.0030303030303030303,
+          "repeated": 0,
+          "missed": 0
+        },
+        "b": {
+          "faithful": 20,
+          "speaker": 0.5848661567013892,
+          "edits": 18,
+          "chars": 330,
+          "cer": 0.05454545454545454,
+          "repeated": 0,
+          "missed": 0
+        }
+      },
+      "mixed": {
+        "n": 24,
+        "a": {
+          "faithful": 14,
+          "speaker": 0.728633749271162,
+          "edits": 119,
+          "chars": 588,
+          "cer": 0.20238095238095238,
+          "repeated": 4,
+          "missed": 0
+        },
+        "b": {
+          "faithful": 10,
+          "speaker": 0.7263741253277992,
+          "edits": 148,
+          "chars": 588,
+          "cer": 0.25170068027210885,
+          "repeated": 1,
+          "missed": 0
+        }
+      },
+      "en": {
+        "n": 96,
+        "a": {
+          "faithful": 94,
+          "speaker": 0.7336534093412599,
+          "edits": 8,
+          "chars": 3450,
+          "cer": 0.002318840579710145,
+          "repeated": 0,
+          "missed": 0,
+          "word_edits": 3,
+          "words": 804,
+          "wer": 0.0037313432835820895
+        },
+        "b": {
+          "faithful": 93,
+          "speaker": 0.7340198007111486,
+          "edits": 9,
+          "chars": 3450,
+          "cer": 0.0026086956521739132,
+          "repeated": 0,
+          "missed": 0,
+          "word_edits": 5,
+          "words": 804,
+          "wer": 0.006218905472636816
+        }
+      }
+    }
+  },
+  "sha256_verified": true,
+  "guidance": {
+    "prompt": "请用标准普通话清楚地朗读。",
+    "cfg_scale": 1.0,
+    "sample": "English reference to Mandarin only",
+    "quality": {
+      "faithful": 24,
+      "speaker": 0.6292258228696451,
+      "edits": 0,
+      "chars": 330,
+      "cer": 0.0,
+      "repeated": 0,
+      "missed": 0
+    },
+    "performance": {
+      "samples": 24,
+      "rtf": 0.6420487475541213,
+      "supported": true,
+      "first_ms": {
+        "p50": 83.65950000000001,
+        "p95": 93.5171
+      },
+      "audio_s": 81.44,
+      "elapsed_s": 52.28845000080764,
+      "rtf_at_least_one": 0,
+      "interruptions": 0,
+      "max_gap_ms": 0,
+      "steady_ms_per_80": 50.36411167002012,
+      "rtf_p95": 0.6535568137490407,
+      "first_p99": 136.40240999999997
+    },
+    "dialogue_note": "Prompted and unprompted readings alter cadence; no guidance included in the principal benchmark."
+  },
+  "same_sdk_check": {
+    "studio": {
+      "samples": 18,
+      "rtf": 1.4365917440878377,
+      "supported": false,
+      "first_ms": {
+        "p50": 149.632,
+        "p95": 264.90434999999997
+      },
+      "audio_s": 47.36,
+      "elapsed_s": 68.036985,
+      "rtf_at_least_one": 18,
+      "interruptions": 18,
+      "max_gap_ms": 1709.02,
+      "manifest": "d92f479dcc18de20af334fa6c31738dadf8a45584f3255a694c19c59fe1f1287",
+      "sdk_mode": "standard",
+      "gpu": "Apple M5",
+      "mlx_peak_mib": 5247.050735473633,
+      "load_s": 4.856724791228771,
+      "corpus": "language",
+      "rate": 24000
+    },
+    "live": {
+      "samples": 18,
+      "rtf": 0.6377898260517798,
+      "supported": true,
+      "first_ms": {
+        "p50": 81.363,
+        "p95": 86.53224999999999
+      },
+      "audio_s": 49.44,
+      "elapsed_s": 31.532329,
+      "rtf_at_least_one": 0,
+      "interruptions": 0,
+      "max_gap_ms": 0.0,
+      "manifest": "44f03fa38b74432855b59e3e3564560aeb942faa86f9b3de5d1034dfe3a27477",
+      "sdk_mode": "realtime",
+      "gpu": "Apple M5",
+      "mlx_peak_mib": 3339.721483230591,
+      "load_s": 2.309039916843176,
+      "corpus": "language",
+      "rate": 24000
+    }
+  },
+  "before_single_kernel": {
+    "samples": 288,
+    "rtf": 0.6400164515475221,
+    "supported": true,
+    "first_ms": {
+      "p50": 82.39099999999999,
+      "p95": 85.0383
+    },
+    "audio_s": 786.4,
+    "elapsed_s": 503.30893749697134,
+    "rtf_at_least_one": 0,
+    "interruptions": 0,
+    "max_gap_ms": 0,
+    "steady_ms_per_80": 50.12548302242716,
+    "rtf_p95": 0.6539198263715192,
+    "first_p99": 87.50576
+  },
+  "microbenchmark": {
+    "before": {
+      "n": 12,
+      "rtf": 0.632427111999229,
+      "median_steady_ms": 49.56387092670187
+    },
+    "prototype": {
+      "n": 12,
+      "rtf": 0.6258906250063196,
+      "median_steady_ms": 49.11008693400221
+    }
+  },
+  "concurrent_asr": {
+    "alone": {
+      "n": 6,
+      "rtf": 0.6452145358867616,
+      "first_p50": 77.51802098937333,
+      "max_gap": 0
+    },
+    "resident": {
+      "n": 6,
+      "rtf": 0.6438266965242085,
+      "first_p50": 83.51220842450857,
+      "max_gap": 0
+    },
+    "concurrent": {
+      "n": 6,
+      "rtf": 0.7746016201510092,
+      "first_p50": 534.3341664411128,
+      "max_gap": 30.841208212077618
+    }
+  },
+  "confidence_by_utterance": {
+    "all": {
+      "n": 288,
+      "sentences": 24,
+      "voices": 6,
+      "delta_edits_rate": 0.010416666666666666,
+      "delta_voice": -0.003547552870051124,
+      "delta_edit_ci": [
+        -0.015837846079867716,
+        0.040132218292520436
+      ],
+      "delta_voice_ci": [
+        -0.01303736655666524,
+        0.00638145438696482
+      ],
+      "same": 212,
+      "better": 34,
+      "worse": 42
+    },
+    "en": {
+      "n": 192,
+      "sentences": 16,
+      "voices": 6,
+      "delta_edits_rate": 0.006840796019900498,
+      "delta_voice": -0.0024705042654782627,
+      "delta_edit_ci": [
+        -0.030934794372294374,
+        0.04882922638627818
+      ],
+      "delta_voice_ci": [
+        -0.013997027401995025,
+        0.00986454422601626
+      ],
+      "same": 148,
+      "better": 21,
+      "worse": 23
+    },
+    "zh": {
+      "n": 48,
+      "sentences": 4,
+      "voices": 6,
+      "delta_edits_rate": 0.025757575757575757,
+      "delta_voice": -0.010170874770620378,
+      "delta_edit_ci": [
+        0.0,
+        0.05303030303030303
+      ],
+      "delta_voice_ci": [
+        -0.038458173156144214,
+        0.015925815989343173
+      ],
+      "same": 43,
+      "better": 1,
+      "worse": 4
+    },
+    "mixed": {
+      "n": 48,
+      "sentences": 4,
+      "voices": 6,
+      "delta_edits_rate": 0.01445578231292517,
+      "delta_voice": -0.0012324253877733133,
+      "delta_edit_ci": [
+        -0.042,
+        0.1151685393258427
+      ],
+      "delta_voice_ci": [
+        -0.019007263950114355,
+        0.016542413174567727
+      ],
+      "same": 21,
+      "better": 12,
+      "worse": 15
+    }
+  },
+  "archived_mlx_peak_mib": 5505.14,
+  "storage_gib": {
+    "original": 5.8592795971781015,
+    "realtime": 3.9938882077112794
+  },
+  "dialogue": {
+    "original": {
+      "samples": 36,
+      "rtf": 1.4262586854103343,
+      "supported": false,
+      "first_ms": {
+        "p50": 160.2065,
+        "p95": 254.40449999999998
+      },
+      "audio_s": 131.6,
+      "elapsed_s": 187.695643,
+      "rtf_at_least_one": 36,
+      "interruptions": 36,
+      "max_gap_ms": 2596.07,
+      "edits": 1,
+      "characters": 591,
+      "seed": 60411,
+      "indices": [
+        0,
+        1,
+        2,
+        5,
+        6,
+        8,
+        9,
+        14,
+        16,
+        17,
+        25,
+        26
+      ],
+      "speaker": 0.8177835740523661,
+      "roles": [
+        "design1",
+        "design2",
+        "design3"
+      ]
+    },
+    "zh": {
+      "samples": 36,
+      "rtf": 0.6398410146882494,
+      "supported": true,
+      "first_ms": {
+        "p50": 83.5555,
+        "p95": 87.20675
+      },
+      "audio_s": 133.44,
+      "elapsed_s": 85.380385,
+      "rtf_at_least_one": 0,
+      "interruptions": 0,
+      "max_gap_ms": 0.0,
+      "edits": 0,
+      "characters": 591,
+      "seed": 60411,
+      "indices": [
+        0,
+        1,
+        2,
+        5,
+        6,
+        8,
+        9,
+        14,
+        16,
+        17,
+        25,
+        26
+      ],
+      "speaker": 0.8072176542768777,
+      "roles": [
+        "design1",
+        "design2",
+        "design3"
+      ]
+    },
+    "cross": {
+      "samples": 36,
+      "rtf": 0.6418321253602305,
+      "supported": true,
+      "first_ms": {
+        "p50": 82.759,
+        "p95": 87.29050000000001
+      },
+      "audio_s": 138.8,
+      "elapsed_s": 89.086299,
+      "rtf_at_least_one": 0,
+      "interruptions": 0,
+      "max_gap_ms": 0.0,
+      "edits": 13,
+      "characters": 591,
+      "seed": 60411,
+      "indices": [
+        0,
+        1,
+        2,
+        5,
+        6,
+        8,
+        9,
+        14,
+        16,
+        17,
+        25,
+        26
+      ],
+      "speaker": 0.5994915758388024,
+      "roles": [
+        "design4",
+        "design5",
+        "design6"
+      ]
+    },
+    "guided": {
+      "samples": 36,
+      "rtf": 0.6392266804407712,
+      "supported": true,
+      "first_ms": {
+        "p50": 85.6395,
+        "p95": 87.4725
+      },
+      "audio_s": 145.2,
+      "elapsed_s": 92.815714,
+      "rtf_at_least_one": 0,
+      "interruptions": 0,
+      "max_gap_ms": 0.0,
+      "edits": 2,
+      "characters": 591,
+      "seed": 60411,
+      "indices": [
+        0,
+        1,
+        2,
+        5,
+        6,
+        8,
+        9,
+        14,
+        16,
+        17,
+        25,
+        26
+      ],
+      "speaker": 0.6164341742041838,
+      "roles": [
+        "design4",
+        "design5",
+        "design6"
+      ]
+    },
+    "unprompted": {
+      "samples": 12,
+      "rtf": 0.638072880348653,
+      "supported": true,
+      "first_ms": {
+        "p50": 82.17750000000001,
+        "p95": 88.63239999999999
+      },
+      "audio_s": 50.480000000000004,
+      "elapsed_s": 32.209919,
+      "rtf_at_least_one": 0,
+      "interruptions": 0,
+      "max_gap_ms": 0.0,
+      "edits": 3,
+      "characters": 197,
+      "seed": 42,
+      "indices": [
+        0,
+        1,
+        2,
+        5,
+        6,
+        8,
+        9,
+        14,
+        16,
+        17,
+        25,
+        26
+      ],
+      "speaker": null,
+      "roles": [
+        null
+      ]
+    }
+  },
+  "additional_experiment_note": "Dialogues, guidance, style, ASR co-running and long samples were measured before final shape tuning, on the same weights. The principal 288-pair and same SDK columns use the last build.",
+  "additional_loads": {
+    "long": {
+      "start": 2.23220825009048,
+      "n": 9,
+      "rtf": 0.6412311002949846,
+      "first": [
+        152.953,
+        201.93779999999998
+      ],
+      "peak": 3405.846971511841,
+      "late": 0,
+      "slow": 0,
+      "max_gap_ms": 0,
+      "edits": 13,
+      "characters": 576
+    },
+    "guided_cfg_2": {
+      "start": 2.3829818330705166,
+      "n": 24,
+      "rtf": 0.702268382422648,
+      "first": [
+        107.41550000000001,
+        115.3811
+      ],
+      "peak": 3340.126756668091,
+      "late": 0,
+      "slow": 0,
+      "max_gap_ms": 39.68437505328656,
+      "edits": 3,
+      "characters": 336
+    }
+  },
+  "paired_vs_serial": {
+    "manifest": "44f03fa38b74432855b59e3e3564560aeb942faa86f9b3de5d1034dfe3a27477",
+    "trajectories": 32,
+    "unequal_lengths": 32,
+    "steps": 384,
+    "logits": 1575936,
+    "hidden": 1572864,
+    "changed_logits": 0,
+    "changed_hidden": 0,
+    "kv_identical": true,
+    "serial_ms": {
+      "n": 384,
+      "mean": 27.686645638217062,
+      "sd": 0.7743924273870142,
+      "min": 26.239125058054924,
+      "max": 31.46854182705283,
+      "p01": 26.41831846907735,
+      "p05": 26.667445828206837,
+      "p50": 27.579520363360643,
+      "p95": 29.06909824814647,
+      "p99": 30.80393392592669
+    },
+    "paired_ms": {
+      "n": 384,
+      "mean": 14.154061928517573,
+      "sd": 0.69746700904408,
+      "min": 13.22016678750515,
+      "max": 19.56087490543723,
+      "p01": 13.316138703376055,
+      "p05": 13.3659373736009,
+      "p50": 14.082833426073194,
+      "p95": 15.3863372746855,
+      "p99": 16.42585054039956
+    }
+  },
+  "fixed_codes_decoder": {
+    "samples": 32,
+    "frames": 768,
+    "snr_db": 50.83529450589162,
+    "p0p50p100": [
+      40.48397133266599,
+      50.63462473235437,
+      57.77480575409291
+    ],
+    "original_ms": 8.916849891344707,
+    "derived_ms": 4.9514224131902065
+  },
+  "realtime_tests": {
+    "language": "24 different sentences, 3 Mandarin + 3 English generated prompts, seeds 17 and 2026. Includes 36 development cases.",
+    "gap": "Max positive packet delay measured relative to first PCM plus duration of all prior packets.",
+    "rtf": "sum(elapsed_seconds) / sum(synthesized_seconds), without model load or audio device.",
+    "asr": "Qwen3-ASR, language hint, edit distance on normalized transcript. Mandarin and mixed in characters, English in words.",
+    "speaker": "CAM++ cosine with reference prompt, averaged per item. Not a listening test.",
+    "confidence_by_utterance": "Percentile interval over 5000 paired bootstrap samples of the original 24 sentences."
+  },
+  "acoustic_method": {
+    "model_sha256": "42c822767345583f03a6955ff7ae19fb57f67f4cd31a57a62675af46d15d5e1f",
+    "encoder": "9e33bfa08714e9dd2b328e4caeaa8ee912a4b5bed8482e2207e966b52aa8353d",
+    "device": "mps",
+    "resample": "soxr HQ 16000",
+    "torch": "2.7.0",
+    "onset": "first non-empty PCM plus leading inactive frames of 10 ms, threshold max(-80 dBFS, P95 RMS -35 dB), no audio device. Estimated.",
+    "acoustic_analysis": "Praat autocorrelation via parselmouth and StreamVox tools.apple_eval.metrics.acoustics",
+    "score": "UTMOS22 strong learner, raw prediction averaged across clips, not a listening panel. Reported with a paired 5000-draw percentile interval over source sentences."
+  },
+  "acoustics": {
+    "all": {
+      "n": 288,
+      "original": {
+        "lead_ms": {
+          "p50": 10.0,
+          "p95": 40.0,
+          "avg": 16.38888888888889
+        },
+        "tail_ms": {
+          "p50": 50.0,
+          "p95": 640.0,
+          "avg": 133.36805555555554
+        },
+        "onset_ms": {
+          "p50": 180.5225,
+          "p95": 321.47605,
+          "avg": 212.5171597222222
+        },
+        "rms_dbfs": {
+          "p50": -23.106061188990665,
+          "p95": -19.685905890994153,
+          "avg": -22.96672860746544
+        },
+        "dynamic_db": {
+          "p50": 21.30825166405758,
+          "p95": 27.20025908493285,
+          "avg": 21.267457369036663
+        },
+        "hnr_db": {
+          "p50": 11.009055071611051,
+          "p95": 17.758340583540534,
+          "avg": 11.300924897051871
+        },
+        "f0_median": {
+          "p50": 189.57946567795835,
+          "p95": 319.88916843155846,
+          "avg": 200.6220365174461
+        },
+        "range_st": {
+          "p50": 10.485127263780175,
+          "p95": 19.100806906975333,
+          "avg": 11.20559426955662
+        },
+        "speech_fraction": {
+          "p50": 0.8975243506493507,
+          "p95": 0.9799999999999999,
+          "avg": 0.8657489032130742
+        },
+        "utmos22": {
+          "p50": 3.65152907371521,
+          "p95": 4.292616772651672,
+          "avg": 3.576850809984737
+        },
+        "pcm16_saturated_samples": 0,
+        "total_samples": 18606720,
+        "max_peak_abs": 0.661895751953125
+      },
+      "realtime": {
+        "lead_ms": {
+          "p50": 10.0,
+          "p95": 30.0,
+          "avg": 16.041666666666668
+        },
+        "tail_ms": {
+          "p50": 60.0,
+          "p95": 672.9999999999995,
+          "avg": 138.71527777777777
+        },
+        "onset_ms": {
+          "p50": 91.9165,
+          "p95": 118.8571499999999,
+          "avg": 97.42548611111111
+        },
+        "rms_dbfs": {
+          "p50": -23.152094509915838,
+          "p95": -20.143761379610368,
+          "avg": -23.201170647904046
+        },
+        "dynamic_db": {
+          "p50": 21.421777790961794,
+          "p95": 27.340980613188215,
+          "avg": 21.49907506169034
+        },
+        "hnr_db": {
+          "p50": 11.066331664933573,
+          "p95": 16.984409204547756,
+          "avg": 11.235749652932716
+        },
+        "f0_median": {
+          "p50": 191.37876337528314,
+          "p95": 321.09419455472147,
+          "avg": 199.5162599508598
+        },
+        "range_st": {
+          "p50": 10.575719190655395,
+          "p95": 19.919753013941147,
+          "avg": 11.566843861547852
+        },
+        "speech_fraction": {
+          "p50": 0.8869318181818182,
+          "p95": 0.9733056920556921,
+          "avg": 0.8643738401395976
+        },
+        "utmos22": {
+          "p50": 3.658849835395813,
+          "p95": 4.3074787855148315,
+          "avg": 3.5546790858109794
+        },
+        "pcm16_saturated_samples": 0,
+        "total_samples": 18873600,
+        "max_peak_abs": 0.70947265625
+      },
+      "paired_utmos22_change": {
+        "delta": -0.022171724173757568,
+        "by_text_ci95": [
+          -0.06433694366779592,
+          0.023738585298673932
+        ]
+      }
+    },
+    "zh": {
+      "n": 48,
+      "original": {
+        "lead_ms": {
+          "p50": 10.0,
+          "p95": 40.0,
+          "avg": 16.458333333333332
+        },
+        "tail_ms": {
+          "p50": 60.0,
+          "p95": 749.5,
+          "avg": 216.04166666666666
+        },
+        "onset_ms": {
+          "p50": 188.619,
+          "p95": 316.98945,
+          "avg": 217.37577083333335
+        },
+        "rms_dbfs": {
+          "p50": -22.963019352432656,
+          "p95": -19.38720129553381,
+          "avg": -22.963785245674647
+        },
+        "dynamic_db": {
+          "p50": 18.54239234017816,
+          "p95": 27.83089704378109,
+          "avg": 19.382267918935923
+        },
+        "hnr_db": {
+          "p50": 10.60220944463408,
+          "p95": 14.818067833678926,
+          "avg": 10.46756787531577
+        },
+        "f0_median": {
+          "p50": 182.84301947035254,
+          "p95": 360.76711776239966,
+          "avg": 209.41329293218345
+        },
+        "range_st": {
+          "p50": 11.509908355275964,
+          "p95": 20.430130387722745,
+          "avg": 12.134264482705717
+        },
+        "speech_fraction": {
+          "p50": 0.8249198717948718,
+          "p95": 0.9510546875,
+          "avg": 0.8134666447462665
+        },
+        "utmos22": {
+          "p50": 3.0333839654922485,
+          "p95": 3.774398446083069,
+          "avg": 2.948993223408858
+        },
+        "pcm16_saturated_samples": 0,
+        "total_samples": 3384960,
+        "max_peak_abs": 0.619049072265625
+      },
+      "realtime": {
+        "lead_ms": {
+          "p50": 10.0,
+          "p95": 20.0,
+          "avg": 12.708333333333334
+        },
+        "tail_ms": {
+          "p50": 65.0,
+          "p95": 946.0,
+          "avg": 250.41666666666666
+        },
+        "onset_ms": {
+          "p50": 91.6815,
+          "p95": 103.8925,
+          "avg": 94.04314583333333
+        },
+        "rms_dbfs": {
+          "p50": -23.08526189568685,
+          "p95": -20.15437105179952,
+          "avg": -23.34644351092094
+        },
+        "dynamic_db": {
+          "p50": 19.363816225837937,
+          "p95": 28.27975320246457,
+          "avg": 19.679498444954678
+        },
+        "hnr_db": {
+          "p50": 10.673637533543236,
+          "p95": 15.430777922888982,
+          "avg": 10.978271735714308
+        },
+        "f0_median": {
+          "p50": 203.59272731880208,
+          "p95": 341.6264185718528,
+          "avg": 207.43390321758235
+        },
+        "range_st": {
+          "p50": 11.029380006839746,
+          "p95": 19.60924119763169,
+          "avg": 12.255616210362605
+        },
+        "speech_fraction": {
+          "p50": 0.8279166666666666,
+          "p95": 0.9572395833333333,
+          "avg": 0.813387763625026
+        },
+        "utmos22": {
+          "p50": 3.027160882949829,
+          "p95": 3.7051938652992247,
+          "avg": 2.99895878136158
+        },
+        "pcm16_saturated_samples": 0,
+        "total_samples": 3513600,
+        "max_peak_abs": 0.599609375
+      },
+      "paired_utmos22_change": {
+        "delta": 0.04996555795272206,
+        "by_text_ci95": [
+          -0.07555639743804932,
+          0.17548751334349313
+        ]
+      }
+    },
+    "en": {
+      "n": 192,
+      "original": {
+        "lead_ms": {
+          "p50": 10.0,
+          "p95": 30.0,
+          "avg": 16.354166666666668
+        },
+        "tail_ms": {
+          "p50": 60.0,
+          "p95": 628.9999999999998,
+          "avg": 131.77083333333334
+        },
+        "onset_ms": {
+          "p50": 177.511,
+          "p95": 325.08194999999995,
+          "avg": 206.80746875
+        },
+        "rms_dbfs": {
+          "p50": -23.216797194237664,
+          "p95": -19.74367384495914,
+          "avg": -23.073788142760687
+        },
+        "dynamic_db": {
+          "p50": 21.930939019271875,
+          "p95": 27.479099742087307,
+          "avg": 21.993513168401893
+        },
+        "hnr_db": {
+          "p50": 11.302124364134224,
+          "p95": 18.231048390399142,
+          "avg": 11.632248417148622
+        },
+        "f0_median": {
+          "p50": 191.42501960033002,
+          "p95": 311.81578201567953,
+          "avg": 200.26370836138528
+        },
+        "range_st": {
+          "p50": 10.370396059951602,
+          "p95": 19.092600503320103,
+          "avg": 10.92535390735924
+        },
+        "speech_fraction": {
+          "p50": 0.9079710144927536,
+          "p95": 0.9763621794871795,
+          "avg": 0.8685485304554036
+        },
+        "utmos22": {
+          "p50": 3.83249032497406,
+          "p95": 4.319916629791259,
+          "avg": 3.7459046629567943
+        },
+        "pcm16_saturated_samples": 0,
+        "total_samples": 11009280,
+        "max_peak_abs": 0.661895751953125
+      },
+      "realtime": {
+        "lead_ms": {
+          "p50": 10.0,
+          "p95": 38.99999999999977,
+          "avg": 17.760416666666668
+        },
+        "tail_ms": {
+          "p50": 60.0,
+          "p95": 644.4999999999999,
+          "avg": 134.21875
+        },
+        "onset_ms": {
+          "p50": 91.6625,
+          "p95": 133.87209999999996,
+          "avg": 98.56073958333333
+        },
+        "rms_dbfs": {
+          "p50": -23.191160922725693,
+          "p95": -20.195013459588548,
+          "avg": -23.274407639116248
+        },
+        "dynamic_db": {
+          "p50": 22.45695435065334,
+          "p95": 27.296119817575462,
+          "avg": 22.228041852325095
+        },
+        "hnr_db": {
+          "p50": 11.363538985735682,
+          "p95": 17.252610230661848,
+          "avg": 11.503851914563759
+        },
+        "f0_median": {
+          "p50": 192.48773986540124,
+          "p95": 318.5422345671446,
+          "avg": 199.9934190690902
+        },
+        "range_st": {
+          "p50": 10.319143828103035,
+          "p95": 20.518456936477772,
+          "avg": 11.273503853005344
+        },
+        "speech_fraction": {
+          "p50": 0.8908770161290323,
+          "p95": 0.9674436090225563,
+          "avg": 0.8677392147615093
+        },
+        "utmos22": {
+          "p50": 3.7614316940307617,
+          "p95": 4.348988151550293,
+          "avg": 3.7040931483109794
+        },
+        "pcm16_saturated_samples": 0,
+        "total_samples": 11088000,
+        "max_peak_abs": 0.6669921875
+      },
+      "paired_utmos22_change": {
+        "delta": -0.041811514645814896,
+        "by_text_ci95": [
+          -0.09013907257467507,
+          0.01012670816853636
+        ]
+      }
+    },
+    "mixed": {
+      "n": 48,
+      "original": {
+        "lead_ms": {
+          "p50": 10.0,
+          "p95": 55.99999999999994,
+          "avg": 16.458333333333332
+        },
+        "tail_ms": {
+          "p50": 50.0,
+          "p95": 136.5,
+          "avg": 57.083333333333336
+        },
+        "onset_ms": {
+          "p50": 219.69400000000002,
+          "p95": 319.0574,
+          "avg": 230.49731250000002
+        },
+        "rms_dbfs": {
+          "p50": -22.632202629058565,
+          "p95": -19.66134022213924,
+          "avg": -22.54143382807527
+        },
+        "dynamic_db": {
+          "p50": 19.99464697285243,
+          "p95": 24.791090571872807,
+          "avg": 20.24842362167646
+        },
+        "hnr_db": {
+          "p50": 10.854045723197453,
+          "p95": 16.183599596292073,
+          "avg": 10.808987838400968
+        },
+        "f0_median": {
+          "p50": 186.09510230650378,
+          "p95": 275.7296974101102,
+          "avg": 193.26409272695187
+        },
+        "range_st": {
+          "p50": 10.416116455459948,
+          "p95": 17.49022881183854,
+          "avg": 11.397885505197051
+        },
+        "speech_fraction": {
+          "p50": 0.9166057504873295,
+          "p95": 0.9923673673673673,
+          "avg": 0.9068326527105643
+        },
+        "utmos22": {
+          "p50": 3.6022902727127075,
+          "p95": 4.259814763069153,
+          "avg": 3.5284929846723876
+        },
+        "pcm16_saturated_samples": 0,
+        "total_samples": 4212480,
+        "max_peak_abs": 0.6365966796875
+      },
+      "realtime": {
+        "lead_ms": {
+          "p50": 10.0,
+          "p95": 26.499999999999986,
+          "avg": 12.5
+        },
+        "tail_ms": {
+          "p50": 40.0,
+          "p95": 96.49999999999999,
+          "avg": 45.0
+        },
+        "onset_ms": {
+          "p50": 92.994,
+          "p95": 112.0983,
+          "avg": 96.26681250000001
+        },
+        "rms_dbfs": {
+          "p50": -23.113578640019025,
+          "p95": -20.28911531627962,
+          "avg": -22.76294982003834
+        },
+        "dynamic_db": {
+          "p50": 20.00339940046978,
+          "p95": 26.516779245103148,
+          "avg": 20.40278451588698
+        },
+        "hnr_db": {
+          "p50": 10.25469923044734,
+          "p95": 14.567189094010741,
+          "avg": 10.420818523626954
+        },
+        "f0_median": {
+          "p50": 179.69802411898783,
+          "p95": 278.4429222164114,
+          "avg": 189.6899802112156
+        },
+        "range_st": {
+          "p50": 11.315779843970137,
+          "p95": 18.22585816398869,
+          "avg": 12.051431546903137
+        },
+        "speech_fraction": {
+          "p50": 0.9017094017094017,
+          "p95": 0.9873774509803922,
+          "avg": 0.9018984181665225
+        },
+        "utmos22": {
+          "p50": 3.604934811592102,
+          "p95": 4.184656405448914,
+          "avg": 3.5127431402603784
+        },
+        "pcm16_saturated_samples": 0,
+        "total_samples": 4272000,
+        "max_peak_abs": 0.70947265625
+      },
+      "paired_utmos22_change": {
+        "delta": -0.015749844412009217,
+        "by_text_ci95": [
+          -0.09251912186543147,
+          0.049925610423088074
+        ]
+      }
+    },
+    "dialogue_zh": {
+      "n": 36,
+      "original": {
+        "lead_ms": {
+          "p50": 10.0,
+          "p95": 40.0,
+          "avg": 19.444444444444443
+        },
+        "tail_ms": {
+          "p50": 60.0,
+          "p95": 465.0,
+          "avg": 131.94444444444446
+        },
+        "onset_ms": {
+          "p50": 178.8115,
+          "p95": 291.56624999999997,
+          "avg": 192.4711111111111
+        },
+        "rms_dbfs": {
+          "p50": -22.78978475733347,
+          "p95": -19.863693313760002,
+          "avg": -22.586413057327146
+        },
+        "dynamic_db": {
+          "p50": 20.34330899038686,
+          "p95": 28.70809834352175,
+          "avg": 20.975308072512853
+        },
+        "hnr_db": {
+          "p50": 11.262941482667737,
+          "p95": 15.232716898330413,
+          "avg": 10.96307432243406
+        },
+        "f0_median": {
+          "p50": 177.72793965915858,
+          "p95": 248.82663293812612,
+          "avg": 183.02881706597748
+        },
+        "range_st": {
+          "p50": 10.588873885795973,
+          "p95": 19.762287707281374,
+          "avg": 11.50417352013627
+        },
+        "speech_fraction": {
+          "p50": 0.8186755952380953,
+          "p95": 0.9355208333333334,
+          "avg": 0.7991555109196686
+        },
+        "utmos22": {
+          "p50": 3.2279365062713623,
+          "p95": 3.7867785692214966,
+          "avg": 3.1733418504397073
+        },
+        "pcm16_saturated_samples": 0,
+        "total_samples": 3158400,
+        "max_peak_abs": 0.4638671875
+      },
+      "realtime": {
+        "lead_ms": {
+          "p50": 20.0,
+          "p95": 35.0,
+          "avg": 18.333333333333332
+        },
+        "tail_ms": {
+          "p50": 65.0,
+          "p95": 595.0,
+          "avg": 135.0
+        },
+        "onset_ms": {
+          "p50": 100.1225,
+          "p95": 121.80275,
+          "avg": 101.87072222222221
+        },
+        "rms_dbfs": {
+          "p50": -23.174130204001067,
+          "p95": -20.01442632920142,
+          "avg": -22.84287708149868
+        },
+        "dynamic_db": {
+          "p50": 20.777025253475408,
+          "p95": 29.11214926020386,
+          "avg": 21.380133084390806
+        },
+        "hnr_db": {
+          "p50": 11.678442906793514,
+          "p95": 15.02804636982624,
+          "avg": 11.338611923255106
+        },
+        "f0_median": {
+          "p50": 173.8261771100316,
+          "p95": 257.6745924111619,
+          "avg": 185.4047083522679
+        },
+        "range_st": {
+          "p50": 10.536064410931541,
+          "p95": 18.820632653539402,
+          "avg": 10.92977894727823
+        },
+        "speech_fraction": {
+          "p50": 0.7765625,
+          "p95": 0.9477028917910448,
+          "avg": 0.7763548182418444
+        },
+        "utmos22": {
+          "p50": 3.2547460794448853,
+          "p95": 3.7218257188796997,
+          "avg": 3.190180891089969
+        },
+        "pcm16_saturated_samples": 0,
+        "total_samples": 3202560,
+        "max_peak_abs": 0.45751953125
+      },
+      "paired_utmos22_change": {
+        "delta": 0.01683904065026187,
+        "by_text_ci95": [
+          -0.09755622860458162,
+          0.14964061909251744
+        ]
+      }
+    }
+  },
+  "verified_replay": {
+    "identical_pcm_files": 288,
+    "original_checksums_verified": 38
+  },
+  "english_guidance": {
+    "instruction": "Speak in clear, natural English.",
+    "quality": {
+      "faithful": 68,
+      "speaker": 0.7056177116281895,
+      "edits": 251,
+      "chars": 3450,
+      "cer": 0.0727536231884058,
+      "repeated": 3,
+      "missed": 0,
+      "word_edits": 84,
+      "words": 804,
+      "wer": 0.1044776119402985
+    }
+  },
+  "sdk_3_2_projection_control": {
+    "sdk": "3.2.0 working tree",
+    "device": "Apple M5, 16 GiB, macOS 26.4, Python 3.12.13 arm64, MLX 0.33.0",
+    "scope": "Uncontrolled desktop load. One process per seed, corpus and mode. Initialization excluded. Start playback with first nonempty chunk. No reference voice. No failed or slow utterances removed.",
+    "order": "Seeds 17 and 60411: dialogue MLX then realtime, style realtime then MLX. Seeds 2026 and 42: style MLX then realtime, dialogue realtime then MLX. All original runs followed the realtime tests.",
+    "seeds": [
+      17,
+      2026,
+      42,
+      60411
+    ],
+    "script": "tools.apple_eval.breeze_realtime",
+    "modes": {
+      "original": "--standard, Apple BF16",
+      "mlx": "--mlx-projections, same realtime checkpoint with MLX projections and serial backbone CFG",
+      "rt": "realtime, specialized Metal projections and paired backbone CFG when guided"
+    },
+    "manifests": {
+      "breeze-tts-2-gguf": "d92f479dcc18de20af334fa6c31738dadf8a45584f3255a694c19c59fe1f1287",
+      "breeze-tts-2-realtime-apple": "44f03fa38b74432855b59e3e3564560aeb942faa86f9b3de5d1034dfe3a27477"
+    },
+    "projection_storage_bytes": {
+      "source": "Sum all layer projection tensors (qkv, out, gate/up and down) including tables or quantization metadata. Per-frame estimate counts the backbone once and depth 15 times. Not measured DRAM traffic.",
+      "breeze-tts-2-gguf": {
+        "backbone": 2818572288,
+        "depth": 510590976
+      },
+      "breeze-tts-2-realtime-apple": {
+        "backbone": 1321205760,
+        "depth": 215744512
+      }
+    },
+    "dialogue": {
+      "indices": [
+        0,
+        2,
+        3,
+        4,
+        6,
+        8,
+        9,
+        16
+      ],
+      "cfg_scale": 1,
+      "original": {
+        "n": 32,
+        "elapsed_s": 210.202708,
+        "audio_s": 111.52,
+        "rtf": 1.884888,
+        "median_clip_rtf": 1.643318,
+        "first_ms_p50": 312.33,
+        "first_ms_p95": 986.93,
+        "late_over_80ms": 32,
+        "max_gap_ms": 6890.08,
+        "faster_than_playback": 0,
+        "mean_interval_ms": 137.9528,
+        "rtf_by_seed": [
+          2.619599,
+          1.601418,
+          1.776833,
+          1.633464
+        ],
+        "wav_hashes_sha256": "df6b42ca89f30b97a56749ff8641be095c4050eb34d7da56b8a5ff0598f0b64a",
+        "supported": false
+      },
+      "mlx": {
+        "n": 32,
+        "elapsed_s": 104.090834,
+        "audio_s": 122.0,
+        "rtf": 0.853204,
+        "median_clip_rtf": 0.811389,
+        "first_ms_p50": 125.71,
+        "first_ms_p95": 441.52,
+        "late_over_80ms": 2,
+        "max_gap_ms": 450.23,
+        "faster_than_playback": 30,
+        "mean_interval_ms": 62.3073,
+        "rtf_by_seed": [
+          1.022275,
+          0.680041,
+          0.815833,
+          0.805385
+        ],
+        "wav_hashes_sha256": "cb979be0ff3df4d96717c8cec2c0776916a6e04bdc05edfa2f4140fa3260ba13",
+        "supported": false
+      },
+      "rt": {
+        "n": 32,
+        "elapsed_s": 99.050227,
+        "audio_s": 122.0,
+        "rtf": 0.811887,
+        "median_clip_rtf": 0.800259,
+        "first_ms_p50": 114.75,
+        "first_ms_p95": 375.26,
+        "late_over_80ms": 3,
+        "max_gap_ms": 295.06,
+        "faster_than_playback": 29,
+        "mean_interval_ms": 62.2753,
+        "rtf_by_seed": [
+          0.849931,
+          0.64534,
+          0.816436,
+          0.902773
+        ],
+        "wav_hashes_sha256": "cb979be0ff3df4d96717c8cec2c0776916a6e04bdc05edfa2f4140fa3260ba13",
+        "supported": false
+      },
+      "paired_control": {
+        "wav_checked": 32,
+        "wav_byte_identical": 32,
+        "rt_faster": 18,
+        "median_speedup": 1.0087
+      }
+    },
+    "style": {
+      "indices": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7
+      ],
+      "cfg_scale": 2,
+      "mlx": {
+        "n": 32,
+        "elapsed_s": 89.400006,
+        "audio_s": 84.96,
+        "rtf": 1.05226,
+        "median_clip_rtf": 0.986866,
+        "first_ms_p50": 138.4,
+        "first_ms_p95": 329.57,
+        "late_over_80ms": 7,
+        "max_gap_ms": 2742.38,
+        "faster_than_playback": 19,
+        "mean_interval_ms": 80.1019,
+        "rtf_by_seed": [
+          0.985154,
+          0.857779,
+          1.223359,
+          1.139357
+        ],
+        "wav_hashes_sha256": "716b6e63ac3497c10430b1b9ebb4192b65a74911e9a4ec71cf734a45d547a1a5",
+        "supported": false
+      },
+      "rt": {
+        "n": 32,
+        "elapsed_s": 74.159254,
+        "audio_s": 84.96,
+        "rtf": 0.872873,
+        "median_clip_rtf": 0.825536,
+        "first_ms_p50": 132.12,
+        "first_ms_p95": 358.74,
+        "late_over_80ms": 7,
+        "max_gap_ms": 933.92,
+        "faster_than_playback": 26,
+        "mean_interval_ms": 65.9713,
+        "rtf_by_seed": [
+          0.849603,
+          0.694996,
+          1.118794,
+          0.821253
+        ],
+        "wav_hashes_sha256": "716b6e63ac3497c10430b1b9ebb4192b65a74911e9a4ec71cf734a45d547a1a5",
+        "supported": false
+      },
+      "paired_control": {
+        "wav_checked": 32,
+        "wav_byte_identical": 32,
+        "rt_faster": 26,
+        "median_speedup": 1.2111
+      }
+    },
+    "additional_fusion_probe": {
+      "scope": "Research prototype only. Same realtime weights. Fuse 4-bit gate/up projection with SwiGLU and 4-bit down projection with residual addition, one vector per call, four SIMD groups. Retain fallback paths. No change to 3.2.0 kernels.",
+      "frame_method": "Random 2048-element hidden vectors, seed 988, top-k 50, temperature 0.9, single branch. Four warmup frames per mode excluded. Six modes interleaved. Both runs restart the same generator, so the observations overlap.",
+      "depth": [
+        {
+          "measured_frames": 120,
+          "depth_ms_p50": 43.04252,
+          "fused_depth_ms_p50": 41.39623,
+          "paired_delta_ms_p50": -1.03731,
+          "faster": 75,
+          "changed_codes": 0
+        },
+        {
+          "measured_frames": 240,
+          "depth_ms_p50": 38.07865,
+          "fused_depth_ms_p50": 37.82573,
+          "paired_delta_ms_p50": -0.29908,
+          "faster": 140,
+          "changed_codes": 0
+        }
+      ],
+      "utterance_method": "Alternating stock/fused (ABBA) in a single warm engine, synthetic design1, single branch. corpus.tsv indices in first run, reversed in second run.",
+      "indices": [
+        0,
+        1,
+        3,
+        4,
+        5,
+        6,
+        8,
+        9,
+        13,
+        14,
+        16,
+        17,
+        19,
+        21,
+        22,
+        24
+      ],
+      "seed_1387": {
+        "pairs": 16,
+        "frames": 744,
+        "pcm_float32_identical": 16,
+        "faster": 12,
+        "rtf": {
+          "stock": 0.7842711,
+          "fused": 0.7588493
+        },
+        "first_ms_p50": {
+          "stock": 98.707,
+          "fused": 104.236
+        },
+        "median_speedup": 1.02312
+      },
+      "seed_71": {
+        "pairs": 16,
+        "frames": 777,
+        "pcm_float32_identical": 16,
+        "faster": 5,
+        "rtf": {
+          "stock": 0.7744895,
+          "fused": 0.7827772
+        },
+        "first_ms_p50": {
+          "stock": 103.926,
+          "fused": 105.02
+        },
+        "median_speedup": 0.98355
+      },
+      "total": {
+        "pairs": 32,
+        "frames": 1521,
+        "pcm_float32_identical": 32,
+        "faster": 17,
+        "rtf": {
+          "stock": 0.7792742,
+          "fused": 0.7710728
+        },
+        "first_ms_p50": {
+          "stock": 101.405,
+          "fused": 105.02
+        },
+        "median_speedup": 1.0117
+      }
+    }
+  }
+}

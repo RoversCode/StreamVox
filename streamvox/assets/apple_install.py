@@ -95,6 +95,7 @@ def reuse(current, others, asset, target, check_cancelled):
 
 def preserve_local_files(current: Path, stage: Path, check_cancelled):
     """只迁移目标端的非模型文件。新旧模型各自独立，不克隆源端的用户数据。"""
+    from ..variants import manifest_id
     from .model_bundle import load_local_manifest, normalize_safe_relative_path
     from .pinned_download import LEGAL_ASSET_NAMES
 
@@ -110,7 +111,7 @@ def preserve_local_files(current: Path, stage: Path, check_cancelled):
         raise ValueError("旧版清单不能是符号链接")
     if manifest.is_file():
         old = load_local_manifest(current)
-        if old.get("model") != current.name:
+        if manifest_id(old) != current.name:
             raise ValueError("本地清单与安装目标不匹配，请检查模型目录")
         for asset in old.get("assets", []):
             name = normalize_safe_relative_path(asset["path"])

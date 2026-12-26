@@ -39,6 +39,7 @@ def test_top_level_exports_and_builtin_registry_complete() -> None:
     """顶层包与内置注册表必须完整暴露 6 个五层模型家族及公开类型。"""
     for symbol in (
         "TTSEngine",
+        "list_model_variants",
         "VoiceProfile",
         "VoiceReference",
         "AdapterMount",

@@ -12,6 +12,7 @@ from .assets.voice_bundle import AdapterMount, MountedAdapter, VoiceProfile, Voi
 from .backends.device import PrecisionPolicy
 from .engine import TTSEngine
 from .pipeline.telemetry import StreamTelemetry
+from .variants import list_model_variants
 from .version import __version__
 
 __all__ = [
@@ -23,4 +24,5 @@ __all__ = [
     "VoiceProfile",
     "VoiceReference",
     "__version__",
+    "list_model_variants",
 ]

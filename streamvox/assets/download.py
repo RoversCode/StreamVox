@@ -11,6 +11,7 @@ import shutil
 from typing import Any, Sequence
 from uuid import uuid4
 
+from ..variants import family_id, manifest_id
 from .manifests import DEFAULT_MODELSCOPE_REPOS
 from .model_bundle import (
     OPTIONAL_RUNTIME_ASSET_ROLES,
@@ -77,13 +78,13 @@ def download_model(
     Args:
         model: 注册模型名。
         source: 下载源标识，当前仅支持 `modelscope`。
-        target: 模型保存根目录，最终落盘路径为 `<target>/<model>`。
+        target: 模型保存根目录，最终落盘路径为 `<target>/<安装 ID>`。实时版单独存放。
         progress_callback: 可选阶段进度回调。
         cancel_event: 可选线程事件，置位后在安全边界取消并保留下载缓存。
         cache_dir: 可选持久下载缓存目录，省略时为 `<target>/.streamvox-download-cache`。
         revision: 固定版本下载使用的完整 40 位 Git 提交哈希。
         expected_manifest_sha256: 固定版本下载使用的预期远端清单 64 位 SHA256。
-        variant: auto 按设备选择，apple 固定 Mac 检查点，universal 恢复通用包。
+        variant: auto 按设备选择，original 明确使用原版，apple 固定 Mac 检查点，realtime 单独安装特化版，universal 恢复通用包。
         local_snapshot: 已预下载的 Apple 模型目录，完全离线，仅安装 SDK 固定的文件。
 
     Returns:
@@ -100,6 +101,15 @@ def download_model(
 
     from .apple import choose
     pin = choose(model, variant, revision, expected_manifest_sha256)
+    if variant == "realtime":
+        # All cache, lock, repair and publish paths use the variant ID, never the family alias.
+        from ..variants import select_id
+
+        model = select_id(model, variant)
+        if not pin or pin["model_id"] != model:
+            raise ValueError("实时版与指定的固定检查点不匹配")
+    if not pin and family_id(model) != model:
+        raise ValueError("未找到兼容此版本的 Apple 检查点，请核对设备、版本及 Metal 支持")
     if local_snapshot is not None and not pin:
         raise ValueError("离线安装仅支持 SDK 已登记的 Apple 检查点")
     repo_id = DEFAULT_MODELSCOPE_REPOS.get(model)
@@ -305,10 +315,7 @@ def load_manifest(model_dir: str | Path, model: str, source: str) -> dict[str, A
         返回校验通过的清单字典。
     """
     manifest = load_local_manifest(model_dir)
-    manifest_model = manifest.get("model")
-    if not isinstance(manifest_model, str) or not manifest_model.strip():
-        raise ValueError("manifest is missing a valid model field")
-    if manifest_model != model:
+    if manifest_id(manifest) != model:
         raise ValueError("manifest model mismatch")
     if not _manifest_supports_source(manifest=manifest, source=source):
         raise ValueError(f"manifest does not support source: {source}")
@@ -517,7 +524,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--source", default="modelscope")
     parser.add_argument("--target", default="./ckpts")
     parser.add_argument("--revision")
-    parser.add_argument("--variant", choices=("auto", "apple", "universal"), default="auto")
+    parser.add_argument(
+        "--variant", choices=("auto", "original", "apple", "realtime", "universal"), default="auto",
+        help="auto 按设备选择，original 选择原版，realtime 单独安装 Breeze 的 Apple Silicon 实时版。"
+             "apple 和 universal 分别指定 Apple 原生包和通用包。",
+    )
     parser.add_argument("--expected-manifest-sha256")
     return parser
 

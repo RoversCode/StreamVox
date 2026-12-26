@@ -118,8 +118,13 @@ def recommended(model: str) -> dict | None:
 
 def choose(model: str, variant: str, revision: str | None, digest: str | None) -> dict | None:
     """显式通用提交不重定向，独立 Mac 提交只允许使用 SDK 内固定的清单。"""
+    if variant in {"original", "realtime"}:
+        from ..variants import select_id
+
+        model = select_id(model, variant)
+        variant = "apple" if variant == "realtime" else "auto"
     if variant not in {"auto", "universal", "apple"}:
-        raise ValueError("variant 只能选择 auto、apple 或 universal")
+        raise ValueError("variant 只能选择 auto、original、apple、realtime 或 universal")
     if variant == "universal":
         return None
     if revision is None and variant == "auto":

@@ -1,10 +1,16 @@
 # Apple Silicon 检查点与对照实验
 
-[3.1 实测和精度选择](apple-results.md) · [运行与升级](macos.md) · [许可](model-licenses.md) · [来源和提交](../tools/apple_checkpoints/sources.json) · [构建摘要](../tools/apple_checkpoints/recipes.json)
+[实测和精度选择](apple-results.md) · [运行与升级](macos.md) · [许可](model-licenses.md) · [来源和提交](../tools/apple_checkpoints/sources.json) · [构建摘要](../tools/apple_checkpoints/recipes.json)
 
 **Built with Fish Audio**。S2-Pro 适用 [Fish Audio Research License](https://huggingface.co/fishaudio/s2-pro/blob/1de9996b6be38b745688de084d87a5633f714e4e/LICENSE.md)。
 
 **Derived from Breeze TTS 2 by BreezeBlue and licensed for research and non-commercial use only.** 见[原始许可](https://huggingface.co/BreezeBlue/Breeze-TTS-2/blob/3e28c5151381a722f1d8661b4118c298caa77aa4/LICENSE)。模型、实现和第三方评估资源各自遵守上游条件。
+
+## 比较 Breeze 原版、实时版和投影算子
+
+只测合成速度时，在已安装权重的 Mac 上执行[三组对照命令](models/breeze-tts-2-realtime.md#复测)即可，无需下方的 Torch 环境。原版与实时版的差异包含权重、计算精度、声码器和专用内核。要单独比较投影实现，在同一实时版目录上分别启用和省略 `--mlx-projections`。分别测单路朗读和双路引导，轮换执行顺序，核对清单、种子、音频摘要、RTF 与缺口。
+
+下方的 Breeze 导出、精度筛选及双分支重放实验针对原版或标明的实验检查点。实时版由固定的 Apple BF16 原版[离线转换](models/breeze-tts-2-realtime.md#离线转换)。两条路径的实验数据分别见[原版报告](apple-results.md)和[实时版对照](models/breeze-tts-2-realtime-results.md)。
 
 ## 分开安装运行环境与评测环境
 
