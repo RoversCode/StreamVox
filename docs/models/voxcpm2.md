@@ -4,7 +4,7 @@
 
 VoxCPM2 输出 48 kHz 高采样率单声道 `float32` 语音，注册名为 `voxcpm2-gguf`。它同时支持用自然语言文字设计声音、单参考音色克隆以及沿参考音频续写，适合既要高音质又要灵活控声的应用。
 
-在符合条件的 Apple Silicon 设备上，3.1 首次按名称安装会选择 [VoxCPM2 Apple 权重](https://www.modelscope.cn/models/ChengHee/StreamVox-VoxCPM2-Apple)。语言模型复用通用 Q8_0 GGUF，由 llama.cpp Metal 直接读取。MLX 使用预排布的参考音编码、局部网络与音频解码参数。扩散时间表保持不变。参见 [macOS 指南](../macos.md)。
+在符合条件的 Apple Silicon 设备上，首次按模型名安装到空目录时，SDK 会选择 [VoxCPM2 Apple 权重](https://www.modelscope.cn/models/ChengHee/StreamVox-VoxCPM2-Apple)。语言模型复用通用 Q8_0 GGUF，由 llama.cpp Metal 直接读取。MLX 使用预排布的参考音编码、局部网络与音频解码参数。扩散时间表保持不变。参见 [macOS 指南](../macos.md)。
 
 通用仓库 `ChengHee/voxcpm2-gguf` 已附带通过数值验证的 CUDA BF16 加速权重，在 NVIDIA 显卡上初始化时传入 `precision=PrecisionPolicy.NATIVE_BF16` 即可自动启用，无需手动转换。默认转换权重采用 Apache-2.0 许可，详情见 [模型许可与来源](../model-licenses.md)。
 
@@ -37,6 +37,8 @@ VoxCPM2 输出 48 kHz 高采样率单声道 `float32` 语音，注册名为 `vox
 
 ### 用文字设计声音（`mode="text"`）
 
+以下为 NVIDIA CUDA 配置。Apple Silicon 或 CPU 上请使用 `TTSEngine(model="voxcpm2-gguf")`，由引擎选择平台默认精度。
+
 ```python
 import numpy as np
 import soundfile as sf
@@ -60,31 +62,34 @@ with TTSEngine(
 ### 参考音色克隆（`mode="ref"`）与续写（`mode="continuation"`）
 
 ```python
-# 1. 参考音色克隆（可配合 control_text 微调表达）
-voice = engine.create_voice(
-    voice_id="demo_role",
-    audio_path="reference.wav",
-    persist=False,
-)
-chunks = list(engine.stream(
-    text="您好，您的订单已经发货，预计明天下午送达。",
-    voice=voice,
-    mode="ref",
-    control_text="语速稍快，声音明亮，语气亲切。",
-))
+from streamvox import TTSEngine
 
-# 2. 沿参考音频续写（需填写准确的 prompt_text）
-cont_voice = engine.create_voice(
-    voice_id="cont_role",
-    audio_path="reference.wav",
-    prompt_text="今天我们先讨论两个问题。",
-    persist=False,
-)
-chunks = list(engine.stream(
-    text="接下来，我们继续讨论第三个问题。",
-    voice=cont_voice,
-    mode="continuation",
-))
+with TTSEngine(model="voxcpm2-gguf") as engine:
+    # 1. 参考音色克隆（可配合 control_text 微调表达）
+    voice = engine.create_voice(
+        voice_id="demo_role",
+        audio_path="reference.wav",
+        persist=False,
+    )
+    ref_chunks = list(engine.stream(
+        text="您好，您的订单已经发货，预计明天下午送达。",
+        voice=voice,
+        mode="ref",
+        control_text="语速稍快，声音明亮，语气亲切。",
+    ))
+
+    # 2. 沿参考音频续写（需填写准确的 prompt_text）
+    cont_voice = engine.create_voice(
+        voice_id="cont_role",
+        audio_path="reference.wav",
+        prompt_text="今天我们先讨论两个问题。",
+        persist=False,
+    )
+    continued = list(engine.stream(
+        text="接下来，我们继续讨论第三个问题。",
+        voice=cont_voice,
+        mode="continuation",
+    ))
 ```
 
 ## 3. 常用参数
@@ -105,7 +110,7 @@ chunks = list(engine.stream(
 
 ## 4. 自定义 LoRA 音色
 
-VoxCPM2 支持为 **`base_lm`**、**`residual_lm`**（`gguf_lora`）和 **`locdit`**（`onnx_adapter` 或 `onnx_fixed_slot`）三个阶段挂载自定义 LoRA 音色包：
+通用包可为 `base_lm` 和 `residual_lm` 挂载 `gguf_lora`，为 `locdit` 挂载 `onnx_adapter` 或 `onnx_fixed_slot`。Apple 原生包用 MLX 执行 LocDiT，使用该阶段的 ONNX 适配器需切换到兼容的通用包。
 
 - 底座常驻零重载，切换音色或调节缩放系数时前缀缓存自动隔离；
 - 仅挂载 `kind="lora"` 的纯 LoRA 音色包时无需提供参考录音，引擎会自动进入 `text` 模式；
@@ -115,14 +120,14 @@ VoxCPM2 支持为 **`base_lm`**、**`residual_lm`**（`gguf_lora`）和 **`locdi
 
 ## 5. 实测速度与资源占用
 
-测试环境：Windows 11、RTX 4090 24 GB、Intel Core i7-13700KF，CUDA，`mode="ref"`，`seed=42`（完整数据见 [performance-phase1.json](../performance-phase1.json)）。
+[Mac 实测](../../README.md#mac-首包与统一内存)使用 3.2.0 正式包和原生权重。下面是 [Windows 历史基准](../performance-phase1.json)（2.1.2 开发版，Windows 11，RTX 4090，i7-13700KF）。每个模式预热一次，首包和 RTF 取接下来三次的中位数。显存为相对加载前的峰值增量。使用 CUDA、`mode="ref"` 和 `seed=42`。
 
 | 精度档位 | 初始化 | 首包延迟 (TTFB) | RTF | 实时倍率 | 显存增量 |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| `PrecisionPolicy.LOSSLESS`（FP32 ONNX） | 4.40 s | 37.0 ms | 0.177 | 5.6× | +5.60 GiB |
-| `PrecisionPolicy.NATIVE_BF16`（推荐，开箱即用） | **4.24 s** | **33.2 ms** | **0.155** | **6.5×** | **+4.83 GiB** |
+| `PrecisionPolicy.LOSSLESS`（FP32 ONNX） | 4.40 s | 36.9 ms | 0.177 | 5.6× | +5.60 GiB |
+| `PrecisionPolicy.NATIVE_BF16`（显式启用） | **4.24 s** | **33.2 ms** | **0.155** | **6.5×** | **+4.83 GiB** |
 
-推荐预留 8 GB 显存与 12 GB 内存。如果你使用的是自行导出的纯 FP32 模型目录，可按 [离线权重优化 — VoxCPM2](../asset-optimization.md#5-voxcpm2自建目录生成-cuda-bf16-变体) 手动补齐 BF16 文件。
+Windows 通用包建议预留 8 GB 显存与 12 GB 内存。如果你使用的是自行导出的纯 FP32 模型目录，可按 [离线权重优化 — VoxCPM2](../asset-optimization.md#5-voxcpm2自建目录生成-cuda-bf16-变体) 手动补齐 BF16 文件。
 
 ## 6. 参考与致谢
 

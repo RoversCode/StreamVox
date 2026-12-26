@@ -4,7 +4,7 @@
 
 Qwen3-TTS 是轻量、多语言的参考音色克隆模型，输出 24 kHz 单声道 `float32` 音频。StreamVox 内置 `qwen3-tts-clone-0.6b-gguf` 和 `qwen3-tts-clone-1.7b-gguf` 两个规格，接口完全一致，默认转换权重均采用 Apache-2.0 许可。[模型许可与来源](../model-licenses.md)
 
-在符合条件的 Apple Silicon 设备上，3.1 首次按名称安装会选择 [0.6B](https://www.modelscope.cn/models/ChengHee/StreamVox-Qwen3-TTS-0.6B-Apple) 或 [1.7B](https://www.modelscope.cn/models/ChengHee/StreamVox-Qwen3-TTS-1.7B-Apple) 的原生权重。Metal 直接按索引读取 BF16 投影参数，使用 FP32 累加。两种尺寸分别维护音色和上下文。参考音编码、声纹、生成与流式波形解码均走 GPU。参见 [macOS 指南](../macos.md)。
+在符合条件的 Apple Silicon 设备上，首次按模型名安装到空目录时，SDK 会选择 [0.6B](https://www.modelscope.cn/models/ChengHee/StreamVox-Qwen3-TTS-0.6B-Apple) 或 [1.7B](https://www.modelscope.cn/models/ChengHee/StreamVox-Qwen3-TTS-1.7B-Apple) 的原生权重。Metal 直接按索引读取 BF16 投影参数，使用 FP32 累加。两种尺寸分别维护音色和上下文。参考音编码、声纹、生成与流式波形解码均走 GPU。参见 [macOS 指南](../macos.md)。
 
 ## 1. 支持语言
 
@@ -39,16 +39,17 @@ with TTSEngine(model="qwen3-tts-clone-0.6b-gguf", device="auto") as engine:
         text="您好，您的订单已经发货，预计明天下午送达。",
         voice=voice,
         language="chinese",
-        first_chunk_frames=6,  # 可选：设 6 可把首包延迟压低近一半（默认 12）
     ))
     sf.write("qwen-clone.wav", np.concatenate(chunks), engine.sample_rate)
 ```
+
+Apple 原生因果解码器默认先连续交付 6 个 160 ms 短包，再改为 320 ms 一包。显式传 `first_chunk_frames=6` 会把首包触发条件从 2 帧提高到 6 帧，并改变后续分包。这里的 160 ms 是包内音频时长。实际等待时间见 [Mac 首包实测](../../README.md#mac-首包与统一内存)。
 
 把 `persist=True` 传给 `create_voice()` 会把音色保存到本地仓库，后续运行直接传 `voice="order_voice"` 即可复用，无需重新编码参考音频。
 
 ## 3. 克隆模式与常用参数
 
-- **`icl=False`（默认，xvec 模式）**：只提取说话人音色向量，`prompt_text` 可省略，首包最快。
+- **`icl=False`（默认，xvec 模式）**：合成时使用说话人向量，`prompt_text` 可省略。
 - **`icl=True`（ICL 模式）**：同时参考原音频的韵律和完整转写，要求 `prompt_text` 与录音逐字一致，音色和语感通常更贴近原声。
 
 初始化默认上下文长度 `n_ctx=4096`（允许范围 `4096..32768`）。
@@ -57,7 +58,7 @@ with TTSEngine(model="qwen3-tts-clone-0.6b-gguf", device="auto") as engine:
 | --- | --- | --- |
 | `language` | `"auto"` | 目标语种（见上表；非中文建议显式传入）。 |
 | `icl` | `False` | 是否开启带上下文的 ICL 克隆模式。 |
-| `first_chunk_frames` | `12` | 首块触发解码帧数，设 `6` 可把首包延迟压低约 30%–45%，后续稳态保持 12 帧/块。 |
+| `first_chunk_frames` | 按后端选择 | 通用包默认 12 帧，可试 6 帧。Apple 原生因果解码器默认 2 帧，建议省略这个参数。 |
 | `temperature` / `top_p` / `top_k` / `min_p` | `0.9` / `1.0` / `50` / `0.0` | 主干采样参数。 |
 | `repeat_penalty` / `penalty_last_n` | `1.05` / `128` | 重复惩罚系数与惩罚窗口。 |
 | `sub_temperature` / `sub_top_p` / `sub_top_k` | `0.9` / `1.0` / `50` | 深度码本采样参数。 |
@@ -72,23 +73,25 @@ with TTSEngine(model="qwen3-tts-clone-0.6b-gguf", device="auto") as engine:
 Qwen3-TTS 支持为 **`talker`** 和 **`predictor`** 挂载 `gguf_lora` 或 `soft_embedding` 音色包：
 
 - 支持纯 LoRA 音色（`kind="lora"`，无需参考音频）、混合音色以及单次请求多 LoRA 叠加；
-- 切换音色或调节 `scale` 时前缀缓存会自动隔离，不会串音。
+- 切换音色或调节 `scale` 时前缀缓存会自动隔离。
 
 打包与加载步骤见 [使用指南 — 自定义 LoRA](../usage.md#2-使用自定义-lora-音色包)。
 
 ## 5. 实测速度与规格选型
 
-测试环境：Windows 11、RTX 4090 24 GB、Intel Core i7-13700KF，CUDA，默认 `LOSSLESS` 档位（完整数据见 [performance-phase1.json](../performance-phase1.json)）。
+[Mac 实测](../../README.md#mac-首包与统一内存)使用 3.2.0 正式包和原生权重。下面是 [Windows 历史基准](../performance-phase1.json)（2.1.2 开发版，Windows 11，RTX 4090，i7-13700KF）。每个模式预热一次，首包和 RTF 取接下来三次的中位数。显存为相对加载前的峰值增量。使用 CUDA 和 `lossless`。
 
 | 型号 | 克隆模式 | 首包延迟（12 帧 / 6 帧） | RTF | 实时倍率 | 显存增量 | 推荐配置 |
 | --- | --- | ---: | ---: | ---: | ---: | --- |
 | `0.6B` | xvec | 141.4 ms / **78.3 ms** | 0.151 / **0.148** | 6.6× / **6.7×** | +1.56 GiB | 3 GB 显存 / 5 GB 内存 |
 | `0.6B` | ICL | 175.8 ms / **109.6 ms** | 0.152 / 0.151 | 6.6× / 6.6× | +1.56 GiB | 3 GB 显存 / 5 GB 内存 |
-| `1.7B` | xvec | 176.5 ms / **124.2 ms** | **0.163** / 0.187 | **6.1×** / 5.4× | +2.21 GiB | 4 GB 显存 / 6 GB 内存 |
-| `1.7B` | ICL | 216.1 ms / **130.9 ms** | 0.180 / 0.178 | 5.6× / 5.6× | +2.21 GiB | 4 GB 显存 / 6 GB 内存 |
+| `1.7B` | xvec | 176.5 ms / **124.2 ms** | **0.163** / 0.187 | **6.1×** / 5.3× | +2.21 GiB | 4 GB 显存 / 6 GB 内存 |
+| `1.7B` | ICL | 216.1 ms / **130.9 ms** | 0.180 / 0.178 | 5.5× / 5.6× | +2.21 GiB | 4 GB 显存 / 6 GB 内存 |
+
+这次测试的内存采样工具未能记录默认包的进程工作集。另一次启用拆头权重的 CUDA 测试记录了 **0.6B 进程峰值 2.67 GiB、显存增量 1.65 GiB**，**1.7B 分别为 3.72 GiB 和 2.32 GiB**。两者 xvec 12 帧首包分别为 173.3 ms 和 216.6 ms。这组内存只适用于拆头配置。
 
 - **怎么选 0.6B 还是 1.7B**：低显存、追求更高并发选 0.6B；更看重音色还原和长句自然度选 1.7B。
-- **关于优化变体**：在独立 NVIDIA CUDA 显卡上直接使用默认下载包即可获得最佳速度；如果部署在纯 CPU 或 DirectML 上，可查阅 [离线权重优化 — Qwen3 拆头](../asset-optimization.md#3-qwen3-tts低带宽设备拆头按硬件按需选用)。
+- **关于优化变体**：在上述 4090 对照中，使用默认包时 12 帧首包更快，显存增量更低；如果部署在纯 CPU 或 DirectML 上，可查阅 [离线权重优化 — Qwen3 拆头](../asset-optimization.md#3-qwen3-tts低带宽设备拆头按硬件按需选用)。
 
 ## 6. 参考与致谢
 

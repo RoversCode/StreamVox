@@ -2,9 +2,9 @@
 
 [返回 README](../README.md) · [使用文档](usage.md) · [模型适配](model-adapter-guide.md)
 
-本页覆盖 StreamVox 从源码开发、分层测试、离线资产转换门禁到 Windows 发行归档的完整流程。开发环境运行 SDK 源码与单测，离线导出环境承载需要 Torch 的上游参考转换，发行环境从确定的源码提交构建归档，三者依赖边界相互独立。
+StreamVox 3.2.0 提供 Windows x64 和 macOS 15+ arm64 的 CPython 3.12 wheel。Windows 归档携带 DLL，Mac 归档携带支持 Metal 的 llama.cpp 动态库。自有 Python 模块以可读源码分发。源码发行包（sdist）含 Windows 运行库，Linux x86_64 请从 Git 仓库配合 Linux 共享库运行。
 
-StreamVox 3.2.0 的 [Apple Silicon 构建](macos.md) 使用 Metal 和 MLX。以下 Windows 发行流程面向 **Windows x64 / CPython 3.12**，Python 模块以可读源码分发，平台标签固定为 **`cp312-none-win_amd64`**（`none` 表示无 CPython 扩展 ABI 依赖，`win_amd64` 对应随包分发的原生动态库）。源码归档（sdist）携带同一套 DLL，可在同类环境中直接重建 wheel。Linux x86_64 直接从仓库源码与 Linux `.so` 共享库运行。
+[开发环境](#macos-开发环境) · [测试命令](#测试矩阵与验证命令) · [模型资源测试](#模型资源测试) · [发行构建](#发行构建) · [模型仓库维护](modelscope-hub-cheatsheet.md)
 
 ## 仓库结构与分支策略
 
@@ -17,6 +17,7 @@ streamvox/
   __init__.py                # 顶层公开导出与 OpenMP 幂等兼容注入
   engine.py                  # TTSEngine 统一门面
   variants.py                # 公开版本、安装 ID 和音色兼容的基础模型名
+  realtime.py                # 记录起播和供音缺口，评估持续播放
   breeze_realtime/           # Apple 实时版的离线校准、转换、Metal 投影和命令行
   backends/                  # Layer 1：device/cuda/core_native.py/llama(runtime,lora)/ort(session,graph_runner,lora)
   stages/                    # Layer 2：autoregressive/depth_predictor/flow_dit/prefix_cache/sampler/gpu_ops/vocoder
@@ -24,7 +25,7 @@ streamvox/
   families/                  # Layer 4：base/registry/builtin/text_processing + 5 大模型家族与 config/*.yaml
   assets/                    # Layer 5：model_bundle/voice_bundle/voice_store/download/pinned_download/safetensors_io
   utils/                     # 日志、Mel 与计时工具
-  bin/                       # Windows 原生 llama.cpp DLL（公开 Git 省略，由 native_assets 恢复；允许共存可选 streamvox_core）
+  bin/                       # 平台原生运行库，未收入 Git，由对应平台的准备工具恢复
   build_matrix.py / package_release.py / release_matrix.py / native_assets.py ...
 native/
   streamvox_core/            # 可选纯 C-ABI 原生紧循环加速库源码（CMakeLists.txt、include/、src/、tests/）
@@ -35,14 +36,16 @@ tools/
   convert_assets/            # 零额外依赖离线资产转换 CLI（4 个子命令）
   breeze_reference/          # Breeze 独立 Torch 导出与数值对照工具
   voxcpm2_reference/         # VoxCPM2 参考导出与 LocDiT 对照工具
-  benchmark_streamvox_models.py / resource_probe.py / regenerate_manifest.py
+  apple_eval/                # Apple 逐包采集、资源、音质和精度对照
+  benchmark_macos.py / benchmark_streamvox_models.py / resource_probe.py
+  build_macos_wheel.py / assemble_release.py / attach_windows_release.py
 tests/                       # 分层单测、原生核心桥接、家族单测与发行契约测试
 docs/                        # 使用指南、模型指南、进阶优化、架构文档与实测记录
 ```
 
 ## macOS 开发环境
 
-Apple Silicon 支持从源码运行及本地 wheel 打包。参见 [macOS 指南](macos.md)。Mac 归档按目标架构单独构建和核验，Windows 发布流程保持原有平台检查。
+依照 [macOS 指南](macos.md#安装)准备源码环境和 Metal 运行库。评测正式包时在独立环境运行，并检查 `streamvox.__file__`，防止工作区源码覆盖已安装的 wheel。
 
 3.2.0 增加 `TTSEngine(..., variant=...)`、`engine.model_id`、`list_model_variants()` 和 `breeze-realtime` 命令。模型清单里的 `min_sdk` 记录该权重格式所需的最低 SDK 版本，和新接口引入的版本分别维护。只调整计算内核时无需重发相同的权重。
 
@@ -161,77 +164,65 @@ uv run --no-sync python tools/benchmark_streamvox_models.py --help
 
 ## 离线资产转换与验证门禁
 
-`tools.convert_assets.cli` 的四个子命令均内建 `--verify` 数值/字节验证门禁，转换失败或未达阈值直接非零退出；所有转换均保持原始模型目录不动。详细用法见 [离线权重优化指南](asset-optimization.md)，完整实测结果归档于 [performance-phase1.json](performance-phase1.json)。
-
-| 子命令 | 适用对象 | `--verify` 验证门禁 | 实测通过结果 |
-| --- | --- | --- | --- |
-| `moss-to-gguf` | MOSS ONNX → `starcoder2` GGUF | ONNX vs llama.cpp 全局隐藏态余弦相似度（F16 `>= 0.9999`，Q8_0 `>= 0.999`）+ 局部解码检查 | F16: `0.99999996`；Q8_0: `0.999975` |
-| `onnx-cuda-bf16` | VoxCPM2 `locdit`/`locenc`、Breeze `text_encoder_trunk` | ORT 1.21.1 `CUDAExecutionProvider` FP32 vs BF16 实测余弦相似度 `>= 0.999` 且输出全有限 | LocDiT: `0.999980`；LocEnc: `0.999945`；Breeze 文本主干: `0.999901` |
-| `split-gguf-heads` | S2-Pro Slow、Qwen3 Predictor、Breeze Depth | llama.cpp `b8683` 加载瘦身 GGUF + 外置头对拍，余弦相似度 `>= 0.9999` | S2-Pro: `1.000000`（`max_abs=0.0`）；Qwen3 0.6B/1.7B: `0.999934` / `0.999991`；Breeze Depth: `0.999994` |
-| `pack-breeze` | Breeze 290 碎片权重合并为 ModelBundle v2 | 逐张量核对全部 290 个权重的字节级 SHA256 等价性 | 290/290 字节等价，文件数 316 → 23 |
+通用包的四个转换子命令、`--verify` 校验项和实测阈值统一见[离线权重优化指南](asset-optimization.md)。Apple 检查点的转换、复测和离线评估依赖见 [Apple 评测指南](apple-evaluation.md)。需要 PyTorch 的离线工具请另建环境。
 
 ## 发行构建
 
-发行输入包含确定的公开 `master` 40 位提交号、Windows x64 CPython 3.12 环境与固定原生归档：
+从确定的 `master` 提交构建，记录 40 位提交号。文档合入后，分支可能继续前移。复核已发布的版本请检出对应标签，并对照附件中的 `release-metadata.json`。
+
+### Windows 构建与安装验证
+
+在 GitHub Actions 手动运行 [Build streamvox_core (C-ABI v1)](../.github/workflows/build-streamvox-core.yml)，选择 `master` 并开启 `windows_sdk`，其余输入保留为空。检查运行的 `head_sha`。下载成功任务的 `streamvox-windows-sdk`，包含一个 Windows wheel、一个 sdist、`SHA256SUMS.txt` 和 `release-metadata.json`。
+
+在 Windows 本地复核时，也可从已准备好的源码环境构建到独立目录。以下命令与工作流使用相同的发布入口。
 
 ```powershell
-git rev-parse HEAD
+$commit = git rev-parse HEAD
 git status --short
-
-# 生成 wheel 与 sdist
-uv run --no-sync python -m streamvox.package_release --project-root . --python .venv/Scripts/python.exe --source-commit <公开仓库40位提交> --native-cache .artifacts/native/b8683
-
-# 或一次性生成构建产物、SHA256SUMS.txt 与 release-metadata.json
-uv run --no-sync python -m streamvox.release_matrix --project-root . --python .venv/Scripts/python.exe --source-commit <公开仓库40位提交> --native-cache .artifacts/native/b8683
+.\.venv\Scripts\python.exe -m streamvox.release_matrix --source-commit $commit --release-dir dist/windows-release
+$packages = Get-ChildItem dist/windows-release -File | Where-Object { $_.Name -match '(\.whl|\.tar\.gz)$' }
+.\.venv\Scripts\python.exe -m twine check --strict $packages.FullName
 ```
 
-`package_release` 会核对解释器平台、要求 `--source-commit` 精确等于 `HEAD` 且无已跟踪未提交修改、经 `git archive` 导出干净源码至暂存目录、恢复固定原生 DLL 后执行 `python -m build --sdist --wheel --no-isolation`，并审计 Python 源码摘要、三种 llama 后端、许可材料与平台标签，最终产出 `streamvox-3.2.0-cp312-none-win_amd64.whl` 与 `streamvox-3.2.0.tar.gz`。
-
-发布前检查与干净环境验收：
-
-```powershell
-uv run --no-sync python -m twine check dist/windows-py312/3.2.0/artifacts/*
-```
-
-1. 在干净 Windows x64 CPython 3.12 环境中安装最终 wheel 及选定 ONNX 依赖组，核对导入路径、原生 DLL、依赖边界与示例入口；
-2. 准备目标模型目录与合法参考音频，在目标后端完成端到端流式合成并记录输出与资源峰值；
-3. 解包最终 sdist，在干净构建环境中运行 `python -m build --wheel`，验证重建 wheel 仍产出相同标签 `cp312-none-win_amd64` 且功能一致。
-
-## 可选原生核心（`streamvox_core`）分发契约
-
-当前发行包通过 `tests/test_release_contract.py` 强制守护 `cp312-none-win_amd64` 标签：所有自有逻辑以可读 Python 源码发布，不编译 CPython 扩展模块（`.pyd` / `.so` C-API 扩展）。
-
-可选纯 C-ABI 原生加速层的 C++17 源码位于 [native/streamvox_core/](../native/streamvox_core/README.md)，Python `ctypes` 桥接位于 `streamvox/backends/core_native.py`。`DepthPredictorStage`、`SplitHeadProjector`、`UnifiedSampler` 与四个离散深度家族（Qwen3、Breeze、S2-Pro、MOSS-TTS-Nano）会在初始化时自动探测 `load_native_core()`，可用时启用单次整帧 C 紧循环与原始 Q8_0 拆头 GEMV；Windows/Linux 双平台构建、CTest 与静态导入表门禁由 `.github/workflows/build-streamvox-core.yml` 自动化守护，并严格遵守以下分发契约：
-
-1. **纯 C-ABI 边界**：所有导出符号采用稳定 `extern "C"` 接口（冻结 C-ABI v1），仅通过 `ctypes` 从 Python 加载，**严禁链接 `python312.lib`、`llama.dll`、`cudart`、`cublas` 或引入 pybind11 / Cython / CPython C-API 扩展**；
-2. **维持 `cp312-none-win_amd64` 标签**：`setup.py` 的 `StreamVoxBdistWheel` 继续保持 `none` ABI 标签，确保单份原生库不绑定 CPython 内部结构体布局；
-3. **独立可选清单与零开销优雅降级**：`streamvox_core` 产物与摘要由独立可选清单 `streamvox-core-manifest.json` 单独记录，**绝不纳入**必选的 `NATIVE_DLL_SHA256` 与 `streamvox/bin/native-manifest.json`；`streamvox.native_assets` 放行 `streamvox_core.dll` / `libstreamvox_core.so` / `streamvox-core-manifest.json` 在 `streamvox/bin/` 中的旁路共存；缺失或 ABI 不匹配时自动无感回退至等价的纯 Python / NumPy / cuBLAS 实现。
-
-## 模型资源测试
-
-`tools/benchmark_streamvox_models.py` 通过公开 `TTSEngine` 入口测量初始化、音色准备、首包延迟、完整合成耗时及物理 GPU 显存 / 进程内存峰值：
-
-```powershell
-uv run --no-sync python tools/benchmark_streamvox_models.py --model ckpts/voxcpm2-gguf --model-key voxcpm2 --physical-gpu-index 0 --skip-make-prompt --stream-kwargs-json '{"mode":"text","control_text":"清晰、平静的成年女声。"}'
-```
-
-报告默认写入 `tests/output/`。每份基准记录应同时保存模型目录清单摘要、SDK 提交、llama.cpp 版本、硬件环境、实际后端、`PrecisionPolicy`、输入文本、参考长度、采样参数与预热策略。
-
-## 当前验收边界
-
-单元测试、安装验收、转换数值门禁、人工试听与性能测量分别回答不同问题，每类结论均须附带模型版本、精度策略、后端与输入范围：
-
-- **全家族基准与转换记录**：覆盖 5 大家族共 10 项离线资产转换与 17 个隔离基准用例（RTX 4090 + i7-13700KF，Windows 11），详细记录见 [performance-phase1.json](performance-phase1.json)。
-- **Breeze Q8_0 有损任务验收**：已完成固定语料内容复核与人工试听，同时保留严格数值超限审计（`strict_numerical_gates_passed=false`、`numerical_equivalence_claimed=false`），未宣称 Q8_0 数学等价。[Breeze Q8 性能](models/breeze-tts-2.md#5-当前-q8-性能) · [原始验收记录](models/breeze-tts-2-validation.json)
-- 更换权重版本、计算后端、精度策略、长上下文或新硬件后，应针对受影响维度重新执行验证与试听。
-
+工作流在全新环境安装 Windows wheel，检查依赖、导入位置和原生库。要发布新的性能数据，还需在对应硬件上用真实模型[单独测量](#模型资源测试)。
 
 ### 组合 Windows 与 macOS 发行包
 
-在最终 master 提交上手动运行已有的 `Build streamvox_core` 工作流，勾选 `windows_sdk`。该选项单独在 Windows x64 上构建并检查 SDK wheel 和 sdist，附件保存在本次运行的 `streamvox-windows-sdk` 产物中。默认的原生核心工作流不受影响。
-
-把 Windows 产物解压到一个空目录，例如 `.artifacts/windows`。在相同提交的 Apple Silicon 工作区运行下列命令。工具分别检查 Windows 与 macOS 包中的 Python 源码、原生库及许可，再把三个包与统一的摘要清单输出到新的目录。
+把 Windows 的四个文件解压到空目录 `.artifacts/windows`。在 Apple Silicon 上检出与 Windows 构建相同的提交，保持工作区干净。`--outdir` 需要指向尚未创建的目录。
 
 ```sh
 .venv/bin/python -m tools.assemble_release --windows .artifacts/windows --outdir dist/combined
+.venv/bin/python -m twine check --strict dist/combined/*.whl dist/combined/*.tar.gz
+(cd dist/combined && shasum -a 256 -c SHA256SUMS.txt)
 ```
+
+组合工具核对 Windows 包的来源与源码摘要，在本机生成 Mac wheel，并为三个包生成统一的校验文件和元数据。分别用正式包在隔离环境验证安装、后端和合成。检查 sdist 能否在 Windows 上重建相同平台标签的 wheel。
+
+发布时让标签和 GitHub Release 指向构建提交。草稿中需要两个 wheel、sdist 和两份统一清单。若已上传 Mac wheel 及统一清单，可在同一工作流填写 `windows_run` 和 `release_tag`，用[附件核验工具](../tools/attach_windows_release.py)补齐同一提交的 Windows wheel 和 sdist。核验草稿后再公开。发布事件会另外构建 Windows、Linux 可选原生库及其独立清单。
+
+## 可选原生核心（`streamvox_core`）分发契约
+
+Windows wheel 标签为 `cp312-none-win_amd64`，Apple Silicon wheel 为 `cp312-none-macosx_15_0_arm64`。可选核心通过 C ABI 调用，两种 wheel 均不依赖 CPython 扩展 ABI。
+
+C++17 源码见 [native/streamvox_core](../native/streamvox_core/README.md)，Python 通过 [ctypes](../streamvox/backends/core_native.py) 加载。CI 构建 Windows 和 Linux 库，执行 CTest 和导入表检查。`streamvox_core.dll`、`libstreamvox_core.so` 的摘要单独保存在 `streamvox-core-manifest.json`，不列入必需的 llama.cpp 运行库清单。核心缺失或 ABI 不匹配时，SDK 可以回退到对应的 Python、NumPy 或 cuBLAS 路径。
+
+## 模型资源测试
+
+从[跨平台首包示例](usage.md#测量首包与连续性)开始。固定 SDK、权重清单、硬件、实际后端、精度、参考音、文本、随机种子、预热和分包策略。每个模型使用独立进程，分别记录加载、建音色、首次请求和热请求。测量时直接消费音频，不在每一包到来时播放、写盘或打印。
+
+- **Mac** 用 [benchmark_macos](macos.md#检查延迟和连续性)测单句，或按 [3.2.0 批量复测](apple-evaluation.md#复测-320-的首包与资源)记录多句时序和内存。MLX 分配、进程驻留内存与整机 GPU 内存有重叠。
+- **Windows** 记录合成进程工作集峰值。在 Python 进程运行期间，可在另一个 PowerShell 窗口用 `(Get-Process -Id 1234).PeakWorkingSet64 / 1GB` 查看 GiB 数值，将 `1234` 换成实际的进程号。NVIDIA 机器可在加载前启动 `nvidia-smi --query-gpu=index,memory.used --format=csv -lms 150`，按同一张卡的最大读数减去加载前读数。其他进程也会影响整卡读数。
+- **Linux** 可用 [benchmark_streamvox_models.py](../tools/benchmark_streamvox_models.py) 测量本地模型。[进程树 RSS 采样](../tools/resource_probe.py)读取 Linux `/proc`，在 Windows 和 macOS 上不能把返回的 0 当作有效内存数据。
+
+```sh
+.venv/bin/python tools/benchmark_streamvox_models.py \
+  --model ckpts/voxcpm2-gguf --model-key voxcpm2 --physical-gpu-index 0 \
+  --skip-make-prompt --text "请打开窗户。" \
+  --stream-kwargs-json '{"mode":"text","control_text":"清晰、平静的成年女声。"}'
+```
+
+## 历史数据与验收范围
+
+- [Windows 2.1.2 开发版](performance-phase1.json)保存 10 项离线转换和 17 个基准用例。`benchmark_cases` 包含每个进程的原始读数，`comparison_summary` 的不同条目可能引用不同启动条件。默认 Qwen、默认 S2-Pro 等早期用例的工作集采样失效，详见各自的 `measurement_note`。
+- [Windows 2.0.0 基线](performance-2.0.0.json)只用于历史回归，没有采集内存峰值。
+- [Breeze 通用 Q8 验收](models/breeze-tts-2-validation.json)保留了严格数值超限记录。任务试听、数值误差和吞吐分别核对。Apple 版本见[精度与声学对照](models/breeze-tts-2-realtime-results.md)。

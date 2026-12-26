@@ -34,22 +34,23 @@ with TTSEngine(model="breeze-tts-2-gguf", variant="realtime") as engine:
 
 基础模型名中的 `gguf` 沿用历史命名。Apple 原版保留原始生成权重，通用包默认采用 Q8_0。若已安装通用包，按名称加载原版会继续复用原目录。实时版有独立目录，首次使用只需下载实时版。两版的参考音色格式相同，默认音色库分开。
 
-在 M5 16 GB 的 288 组对照中，原版总 RTF 为 1.466，实时版为 0.641。英文参考音读中文时，转写编辑数从 1/330 增至 18/330。建议优先用目标语种的参考音，跨语种场景先试听，也可以试用普通话指令。参见[实时版安装与调用](breeze-tts-2-realtime.md)、[速度与音质对照](breeze-tts-2-realtime-results.md)和[设备要求](../macos.md)。
+在 M5 16 GB 的 288 组历史对照中，原版总 RTF 为 1.466，实时版为 0.641。英文参考音读中文时，转写编辑数从 1/330 增至 18/330。建议优先用目标语种的参考音，跨语种场景先试听，也可以试用普通话指令。参见[实时版安装与调用](breeze-tts-2-realtime.md)、[速度与音质对照](breeze-tts-2-realtime-results.md)和[设备要求](../macos.md)。
 
 ### 通用模型（`master` 分支）
 
-使用通用路径时，引擎会从 [ChengHee/Breeze-TTS-2-GGUF](https://www.modelscope.cn/models/ChengHee/Breeze-TTS-2-GGUF) 自动下载默认 Q8_0 模型包并完成 SHA256 校验，兼容全部版本 SDK。
+使用通用路径时，引擎会从 [ChengHee/Breeze-TTS-2-GGUF](https://www.modelscope.cn/models/ChengHee/Breeze-TTS-2-GGUF) 自动下载默认 Q8_0 模型包并校验运行资产。已有本地目录时，先检查 `engine.model_dir` 和 `engine.actual_backends` 确认加载来源。
 
 ### CUDA 优化包（`v2-q8-max` 分支）
 
-如果你希望更快的启动速度（热启动约 4.4 秒）和更低的显存占用（节省约 1.26 GiB），推荐先用 `download_model()` 拉取 `v2-q8-max` 优化分支（已合并 290 个零散权重并内置 CUDA BF16 文本主干与拆头权重）：
+NVIDIA CUDA 用户可以把 `v2-q8-max` 的固定提交下载到独立目录。此版本合并了 290 个文本权重，并提供 CUDA BF16 文本主干和拆分的输出头。Mac 的 `variant="realtime"` 使用另一套权重。
 
 ```python
 from streamvox.assets.download import download_model
 
 bundle = download_model(
     model="breeze-tts-2-gguf",
-    target="./ckpts",
+    target="./ckpts-cuda",
+    variant="universal",
     revision="cf43d037879fb7c878d8a71ed63f39c2a7974f04",
     expected_manifest_sha256="8c46bc569f9157df091115f55efca1aae2d6aaba8d3ae1704764a5fbefa50d7b",
 )
@@ -93,22 +94,24 @@ with TTSEngine(
 Breeze 克隆要求提供一条参考音频和完整对应的 `prompt_text`：
 
 ```python
-voice = engine.create_voice(
-    voice_id="breeze_voice",
-    audio_path="reference.wav",
-    prompt_text="这里必须是整段参考音频的准确转录。",
-    persist=True,
-    overwrite=True,
-)
-chunks = list(engine.stream(
-    text="很高兴再次听到你的声音。",
-    voice=voice,
-    instruction="语速放慢，语气克制而认真。",
-    cfg_scale=4.0,
-))
+from streamvox import TTSEngine
+
+with TTSEngine(model="breeze-tts-2-gguf") as engine:
+    voice = engine.create_voice(
+        voice_id="breeze_voice",
+        audio_path="reference.wav",
+        prompt_text="这里必须是整段参考音频的准确转录。",
+        persist=False,
+    )
+    chunks = list(engine.stream(
+        text="很高兴再次听到你的声音。",
+        voice=voice,
+        instruction="语速放慢，语气克制而认真。",
+        cfg_scale=4.0,
+    ))
 ```
 
-> 加载已保存的音色时，可在发起请求前调用 `engine.preload_voice("breeze_voice")` 预热参考前缀，避免把预热算入首包等待。
+若需跨进程复用，把 `persist` 设为 `True`。加载已保存的音色时，可在发起请求前调用 `engine.preload_voice("breeze_voice")` 预热参考前缀。
 
 ### 显存紧张时把文本编码器放到 CPU
 
@@ -155,18 +158,20 @@ with TTSEngine(model="breeze-tts-2-gguf", device="gpu:0", registry=registry) as 
 
 通用包支持为 **`backbone`** 和 **`depth`** 挂载 `gguf_lora` 或 `soft_embedding`，并允许与内置 `[S0]..[S9]` 槽位（打包时用 `streamvox-voice pack --trigger-slot "[S1]"` 绑定，或请求时用 `speaker_slot` 覆盖）以及 `cfg_scale != 1.0` 同时启用，跨音色前缀缓存自动隔离。两套 Apple 检查点均不支持通用 GGUF LoRA。打包与加载方式见 [使用指南 — 自定义 LoRA](../usage.md#2-使用自定义-lora-音色包)。
 
-## 5. 当前 Q8 性能
+## 5. Windows Q8 基准
 
-测试环境：Windows 11、RTX 4090 24 GB、Intel Core i7-13700KF，CUDA + `NATIVE_BF16`，固定 `seed=42`、`max_new_tokens=300`（完整数据见 [performance-phase1.json](../performance-phase1.json) 与 [历史验收记录](breeze-tts-2-validation.json)）。
+[Mac 实测](../../README.md#mac-首包与统一内存)使用 3.2.0 正式包和原生权重。下面是 [Windows 历史基准](../performance-phase1.json)（2.1.2 开发版，Windows 11，RTX 4090，i7-13700KF）。每个模式预热一次，首包和 RTF 取接下来三次的中位数。显存为相对加载前的峰值增量。使用 CUDA、`native_bf16`、`seed=42` 和 `max_new_tokens=300`。
 
 | 资产包与模式 | 初始化 | 首包延迟（2 帧 / 1 帧） | RTF | 实时倍率 | 显存增量 |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| 默认 `master` · 声音设计（CFG=4） | 6.44 s | 78.2 ms / 47.9 ms | 0.362 / 0.369 | 2.8× / 2.7× | +6.28 GiB |
-| 默认 `master` · 参考克隆（CFG=1） | 6.44 s | 69.5 ms / 41.7 ms | 0.326 / 0.328 | 3.1× / 3.1× | +6.28 GiB |
-| **`v2-q8-max` · 声音设计（CFG=4）** | **4.40 s**（热） | **76.8 ms / 46.8 ms** | **0.357 / 0.355** | **2.8×** | **+5.01 GiB** |
+| 通用 Q8 · 声音设计（CFG=4） | 6.44 s | 78.2 ms / 47.9 ms | 0.362 / 0.369 | 2.8× / 2.7× | +6.28 GiB |
+| 通用 Q8 · 参考克隆（CFG=1） | 6.44 s | 69.5 ms / 41.7 ms | 0.326 / 0.328 | 3.1× / 3.1× | +6.28 GiB |
+| **`v2-q8-max` · 声音设计（CFG=4）** | **4.40 s**（热） | **76.8 ms / 55.2 ms** | **0.357 / 0.359** | **2.8×** | **+5.01 GiB** |
 | **`v2-q8-max` · 参考克隆（CFG=1）** | **4.40 s**（热） | **69.3 ms / 42.4 ms** | **0.324 / 0.313** | **3.1× / 3.2×** | **+5.01 GiB** |
 
-规格建议预留 12 GB 显存和 16 GB 内存（使用 `v2-q8-max` + `NATIVE_BF16` 短句实测显存增量约 5.01 GiB，参考克隆编码耗时约 0.48 s）。如果手里已有默认目录、想离线原地生成 `v2-q8-max`，见 [离线权重优化 — Breeze](../asset-optimization.md#4-breeze-tts-2本地生成-v2-q8-max-优化目录)。
+表中 `v2-q8-max` 两行来自同一进程，初始化时命中了快速校验记录。另一次全量校验的进程初始化用时 6.79 s，声音设计的 2 帧和 1 帧热首包分别为 96.7 和 46.8 ms。两组都预热了合成请求。初始化差异也包括校验方式和文件缓存。
+
+Windows 通用包建议预留 12 GB 显存和 16 GB 内存。已有通用目录时可以[在新目录中构建优化包](../asset-optimization.md#4-breeze-tts-2本地生成-v2-q8-max-优化目录)。
 
 ## 6. 固定来源与上游导出（高级）
 

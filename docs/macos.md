@@ -1,6 +1,6 @@
 # 在 Apple Silicon 上流式合成
 
-[返回首页](../README.md) · [实测与音质报告](apple-results.md) · [合成接口](usage.md) · [权重许可](model-licenses.md)
+[返回首页](../README.md) · [3.2.0 首包和统一内存](../README.md#mac-首包与统一内存) · [实测与音质报告](apple-results.md) · [合成接口](usage.md) · [权重许可](model-licenses.md)
 
 使用 macOS 15 或更高版本和原生 arm64 CPython 3.12。独立安装不需要 NearMate、PyTorch 或 CUDA。做 Breeze 对话可直接看[原版与实时版的选择](#用同一接口选择原版或实时版)。
 
@@ -34,7 +34,7 @@ from contextlib import closing
 import soundfile as sf
 from streamvox import TTSEngine
 
-with TTSEngine(model="s2-pro-4b-gguf") as engine:
+with TTSEngine(model="qwen3-tts-clone-0.6b-gguf") as engine:
     print(engine.precision.value, engine.actual_backends)
     voice = engine.create_voice(
         "demo", audio_path="reference.wav",
@@ -55,12 +55,12 @@ with TTSEngine(model="s2-pro-4b-gguf") as engine:
 
 3.2.0 把 Breeze TTS 2 的两个 Apple 检查点接到同一个 `TTSEngine`。两版都输出 24 kHz 单声道音频，每帧 80 ms。下列选项适用于首次按名称安装、满足对应硬件条件的 Mac。
 
-| 用途 | 传给引擎的 `variant` | 安装 ID | 文件大小 | M5 16 GB 实测总 RTF |
+| 用途 | 传给引擎的 `variant` | 安装 ID | 文件大小 | M5 历史对照 RTF |
 | --- | --- | --- | ---: | ---: |
 | 保留原始生成权重、离线合成、跨语种对照 | 省略或 `"original"` | `breeze-tts-2-gguf` | 5.86 GiB | 1.466 |
 | 优先连续播放，可接受发音、停顿和音色变化 | `"realtime"` | `breeze-tts-2-realtime-apple` | 3.99 GiB | 0.641 |
 
-数字来自[同机分时的 288 组对照](models/breeze-tts-2-realtime-results.md)。实时版混合量化并使用专用 Metal 投影，权重已预转换。已有原版的用户无须自行量化。两版均限研究和非商业使用。
+表中的 RTF 来自 [3.1.0 原版与 3.1.2 独立扩展的 288 组对照](models/breeze-tts-2-realtime-results.md)。[3.2.0 正式包复测](apple-results.md#320-正式包)使用不同的参考音、语料和负载。实时版混合量化并使用专用 Metal 投影，权重已预转换。已有原版的用户无须自行量化。两版均限研究和非商业使用。
 
 ```python
 from streamvox import TTSEngine, list_model_variants
@@ -143,7 +143,7 @@ download_model(
 
 Qwen3-TTS 把每 262,144 个投影参数中出现的 BF16 位模式存成字典，用 12 位地址查表。Metal 在矩阵乘法中直接取值，加载时无须展开整块矩阵。投影矩阵的存储减少 23.4%，可逐位还原。文本投影结果离线保存为 FP32，流式声码器使用 FP32。无损指投影权重的存储，整条语音链路仍受后端计算顺序和采样影响。Talker 和预测器均支持相应的 GGUF LoRA 注意力、前馈和输出投影，适配器矩阵使用 F16、BF16 或 F32。通用包的加载方式维持不变。
 
-在 M5 16 GB 的[整机测试](apple-results.md)中，MOSS、两款 Qwen3-TTS 和 VoxCPM2 均能持续跟上播放。S2-Pro 和原版 Breeze 需要预先合成或留出较长缓冲。需要 S2-Pro、Breeze 或 MOSS 的自定义 GGUF LoRA、外接子集头或 VoxCPM2 的 LocDiT LoRA 时，请选择兼容的通用包并显式设置 `precision="lossless"`。
+在 M5 16 GB 的[实测](apple-results.md#320-正式包)中，MOSS 和 Qwen 0.6B 延迟较低。Qwen 1.7B 和 Breeze 实时版受负载影响，建议按实际应用测量供音缺口。S2-Pro 和原版 Breeze 建议预合成。需要 S2-Pro、Breeze 或 MOSS 的自定义 GGUF LoRA、外接子集头或 VoxCPM2 的 LocDiT LoRA 时，请选择兼容的通用包并显式设置 `precision="lossless"`。
 
 **Built with Fish Audio**。S2-Pro 仅限研究和非商业使用，见 [Fish Audio Research License](https://huggingface.co/fishaudio/s2-pro/blob/1de9996b6be38b745688de084d87a5633f714e4e/LICENSE.md)。
 
@@ -153,7 +153,7 @@ Qwen3-TTS 把每 262,144 个投影参数中出现的 BF16 位模式存成字典�
 
 ## MOSS 音色与句尾
 
-新版 Apple 检查点补回了 OpenMOSS 用户回合起始标记。旧版通用包与早期 Apple 包的用户前缀缺少这个标记。对照同一参考音时，应先记录模型清单的 SHA-256、种子、文本和分句方式。换人、打断或更新参考音后，不能沿用上一句生成的音频上下文。
+当前 Apple 检查点包含 OpenMOSS 用户回合起始标记。旧版通用包与早期 Apple 包的用户前缀缺少这个标记。对照同一参考音时，应先记录模型清单的 SHA-256、种子、文本和分句方式。换人、打断或更新参考音后，不能沿用上一句生成的音频上下文。
 
 在 MLX 的 MOSS 音色克隆模式下，遇到偶尔漏掉后半句或末尾重复说话，可以单独试用下列选项。
 
@@ -202,4 +202,4 @@ done
 .venv/bin/python -m tools.build_macos_wheel
 ```
 
-本地签名适用于本机开发验证。正式对外分发前应完成目标发布渠道的签名、安装和运行验收。
+3.2.0 的 Mac wheel 使用本机签名的动态库。单独构建结果可用于本地验证。向 GitHub 发布两个平台的安装包时，按[双平台发行流程](development.md#组合-windows-与-macos-发行包)核对同一个源码提交和校验文件。

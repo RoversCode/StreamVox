@@ -6,6 +6,39 @@
 
 **Derived from Breeze TTS 2 by BreezeBlue and licensed for research and non-commercial use only.** 见[原始许可](https://huggingface.co/BreezeBlue/Breeze-TTS-2/blob/3e28c5151381a722f1d8661b4118c298caa77aa4/LICENSE)。模型、实现和第三方评估资源各自遵守上游条件。
 
+## 复测 3.2.0 的首包与资源
+
+[正式包结果与测试边界](apple-results.md#320-正式包) · [按请求记录](performance-macos-3.2.0.json) · [快速测单句](macos.md#检查延迟和连续性)
+
+此项测量只需要已安装的 3.2.0 Mac wheel、相应的 Apple 原生模型目录和仓库中的 [generate.py](../tools/apple_eval/generate.py)。在仓库根目录用独立环境的 Python 和 `-I` 运行，避免误用工作区的 SDK。先检查 `streamvox.__file__` 和各模型 `manifest.json` 的摘要。模型文件均已提前安装，下载时间不参与测量。
+
+### 固定输入与运行顺序
+
+- 用 VoxCPM2 Apple 的 `mode="text"` 生成一条 7.52 秒的虚构普通话参考音，所有测试共用同一份 PCM16 WAV 和转写。生成参数与 SHA-256 见记录的 `reference`。不需要真人录音。若改用其他已获授权的输入，标明新的摘要和时长。
+- 第一次按 MOSS、Qwen 0.6B、Qwen 1.7B、VoxCPM2、Breeze 实时版、Breeze 原版、S2-Pro 的顺序，使用种子 42。第二次倒序，使用种子 2026。每次每款单独启动进程，创建、保存并预加载音色。保留 GPU 内核与文件系统缓存，无并行合成任务。
+- [语料](../tools/apple_eval/corpus.tsv)从 0 开始编号。第 0 条是每个进程的首次请求，其余 20 条为热请求。使用默认分包。MOSS 传 `{"mode":"voice_clone"}`，两款 Qwen 传 `{"language":"chinese","icl":false}`，VoxCPM2 传 `{"mode":"ref"}`，Breeze 和 S2-Pro 不额外传参。
+- 首包以第一块非空 PCM 到达计，RTF 计到流耗尽。每句按首包即播计算累计缺口。脚本在结束计时后才拼接音频和写 WAV，所有完成的慢样本都参与统计。
+
+### 采集一次运行
+
+在 `voices.json` 中准备一个对象组成的数组。对象包含 `id`（例如 `demo`）、`gender`、`reference`（WAV 绝对路径）、`sha256` 和 `prompt`（逐字转写）。音频、缓存和本地路径不纳入公开记录。以下命令测 MOSS 第一轮，其他轮次替换模型目录、输出目录、种子与参数。每次使用新的输出目录。
+
+```sh
+PY=.venv/bin/python
+CKPTS="${STREAMVOX_HOME:-$HOME/.streamvox}/ckpts"
+"$PY" -I -c 'import streamvox; print(streamvox.__version__, streamvox.__file__)'
+"$PY" -I tools/apple_eval/generate.py \
+  --model "$CKPTS/moss-tts-nano-onnx" --output .artifacts/bench/42-moss \
+  --voices "$PWD/voices.json" --speakers 0 --seeds 42 --strict \
+  --sentences 0,1,2,5,6,7,8,9,13,14,15,16,17,21,22,23,24,25,26,29,30 \
+  --options '{"mode":"voice_clone"}' --macmon "$(command -v macmon)"
+"$PY" -m tools.apple_eval.resources .artifacts/bench/42-moss --out .artifacts/stats
+```
+
+测试使用 macmon 0.12.2 采集整机 GPU 指标。未安装时删去 `--macmon` 及其参数，仍可测首包和 MLX 分配。`resources` 单个目录的 `rtf_total` 包含首次请求。复算首页的热请求指标时，先从两个进程各去掉 `ordinal=0`，再将 40 个首包合并取线性插值 P50、P95，并将 40 个耗时之和除以 40 个音频时长之和。峰值按两个进程取较大值。
+
+下文的权重转换、精度评估和音质对照属于独立实验，可能使用不同的测试集、SDK 版本和依赖。
+
 ## 比较 Breeze 原版、实时版和投影算子
 
 只测合成速度时，在已安装权重的 Mac 上执行[三组对照命令](models/breeze-tts-2-realtime.md#复测)即可，无需下方的 Torch 环境。原版与实时版的差异包含权重、计算精度、声码器和专用内核。要单独比较投影实现，在同一实时版目录上分别启用和省略 `--mlx-projections`。分别测单路朗读和双路引导，轮换执行顺序，核对清单、种子、音频摘要、RTF 与缺口。
