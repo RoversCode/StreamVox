@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
+from contextlib import nullcontext
+from dataclasses import replace
 from pathlib import Path
-from typing import Mapping
 
 import numpy as np
 
@@ -128,7 +130,7 @@ class Qwen3Vocoder:
     Args:
         model_path: ``qwen3_tts_decoder.fp16.onnx`` 文件路径。
         session_config: Layer 1 ONNX 会话配置（绑定独立非阻塞 ``CudaStream``）。
-        cuda_stream: 可选独立 CUDA 流；CUDA 后端时推荐传入以与主干 AR 并发重叠。
+        cuda_stream: 可选独立 CUDA 流，用于声码器执行与音频异步回传。
         sample_rate: 输出音频采样率，默认 24000 Hz。
         chunk_size: 单次前向最大帧数，默认 12 帧。
     """
@@ -150,6 +152,11 @@ class Qwen3Vocoder:
         self._cuda_stream = cuda_stream
         if not use_mlx and session_config is None:
             raise ValueError("ONNX decoder requires a session configuration")
+        if session_config is not None and session_config.backend in {"cuda", "tensorrt"}:
+            # cuDNN 9.1 为动态一维卷积选择 NCD1 计划时可能失败。仅在本解码器上
+            # 将补齐的维度放到长度之前，保留 TF32 与精度设置。
+            session_config = replace(session_config, cudnn_conv1d_pad_to_nc1d=True)
+        self._device_sync_scope = session_config.device_sync_scope if session_config is not None else nullcontext
         self._runner: OrtGraphRunner | _AppleDecoder | None = (
             _AppleDecoder(model_path, causal=causal) if use_mlx
             else OrtGraphRunner(model_path, session_config, stream=cuda_stream)
@@ -190,12 +197,12 @@ class Qwen3Vocoder:
             error.add_note(f"Qwen3Vocoder 故障后排空 CUDA 流失败，执行器已毒化禁止复用：{cleanup_error}")
 
     def _init_cuda_async_resources(self) -> None:
-        """初始化独立 CUDA 流专属 RunOptions 与锁页回传缓冲，彻底禁止整卡 cudaDeviceSynchronize。"""
+        """初始化独立 CUDA 流的 RunOptions 与锁页回传缓冲。"""
         import onnxruntime as ort
 
         assert self._cuda_stream is not None
         opts = ort.RunOptions()
-        # 严禁 ORT 调用 CUDAExecutionProvider::Sync()(cudaDeviceSynchronize)，避免与主线程 ggml CUDA Graph 捕获冲突（CUDA 900）。
+        # 关闭常规的执行结束同步。cuDNN 执行计划失败时的同步不受该选项控制。
         opts.add_run_config_entry("disable_synchronize_execution_providers", "1")
         self._cuda_run_options = opts
         self._valid_pinned = self._cuda_stream.allocate_host((1,), np.int64)
@@ -337,7 +344,7 @@ class Qwen3Vocoder:
         raise ValueError(f"Qwen3Vocoder 期望码本形状为 [N, 16]，实际为 {arr.shape}。")
 
     def _run_cuda_stream_isolated(self, feeds: dict[str, object]) -> tuple[np.ndarray, dict[str, object]]:
-        """在独立非阻塞 CUDA 流上执行 IO Binding 并通过锁页缓冲异步回传波形，零整卡同步。"""
+        """在独立非阻塞 CUDA 流上执行 IO Binding 并通过锁页缓冲异步回传波形。"""
         assert self._runner is not None and self._runner.session is not None
         assert self._cuda_stream is not None and self._valid_pinned is not None
 
@@ -359,7 +366,10 @@ class Qwen3Vocoder:
             for name in self._runner.output_names:
                 binding.bind_output(name, "cuda", self._runner.device_id)
 
-            session.run_with_iobinding(binding, self._cuda_run_options)  # type: ignore[attr-defined]
+            # ORT 1.21.1 的 cudnn_fe_call.cc 在生成错误信息时会调用 cudaDeviceSynchronize。
+            # 即使随后能重选计划，同卡正在捕获的 GGML 图也会失效（CUDA 900/901）。
+            with self._device_sync_scope():
+                session.run_with_iobinding(binding, self._cuda_run_options)  # type: ignore[attr-defined]
             outputs = dict(zip(self._runner.output_names, binding.get_outputs(), strict=True))
 
             # 仅异步拷回 8 字节 valid_samples 并精准同步本流（不阻塞/不干扰主线程 ggml CUDA Graph 捕获）。
@@ -412,15 +422,16 @@ class Qwen3Vocoder:
         if self._cuda_run_options is not None and self._cuda_stream is not None:
             audio, outputs = self._run_cuda_stream_isolated(feeds)
         else:
-            outputs = self._runner.run(feeds, keep_outputs_on_device=self._keep_state_on_device)
-            # 仅将 8 字节 valid_samples 与有效波形取回主机，19 组状态保持显存 OrtValue 原地乒乓。
-            valid_arr = _to_host_array(outputs["valid_samples"]).reshape(-1)
-            valid_samples = max(0, int(valid_arr[0])) if valid_arr.size > 0 else 0
-            if valid_samples > 0:
-                wav_full = _to_host_array(outputs["final_wav"])
-                audio = np.ascontiguousarray(wav_full[0, :valid_samples], dtype=np.float32)
-            else:
-                audio = np.empty((0,), dtype=np.float32)
+            # 无独立流时，IOBinding 同步和同步回传也需要避开同卡捕获。
+            with self._device_sync_scope():
+                outputs = self._runner.run(feeds, keep_outputs_on_device=self._keep_state_on_device)
+                valid_arr = _to_host_array(outputs["valid_samples"]).reshape(-1)
+                valid_samples = max(0, int(valid_arr[0])) if valid_arr.size > 0 else 0
+                if valid_samples > 0:
+                    wav_full = _to_host_array(outputs["final_wav"])
+                    audio = np.ascontiguousarray(wav_full[0, :valid_samples], dtype=np.float32)
+                else:
+                    audio = np.empty((0,), dtype=np.float32)
 
         next_states: dict[str, object] = {}
         for in_name, out_name in STATE_IO_PAIRS:
@@ -454,7 +465,9 @@ class Qwen3Vocoder:
         if self.backend == "mlx":
             snapshot = {name: np.asarray(self._state_values[name]).copy() for name in STATE_INPUT_NAMES}
         else:
-            snapshot = {name: _to_host_array(self._state_values[name]) for name in STATE_INPUT_NAMES}
+            # 预热和创建音色会在此同步读取 OrtValue，避开其他引擎正在捕获的图。
+            with self._device_sync_scope():
+                snapshot = {name: _to_host_array(self._state_values[name]) for name in STATE_INPUT_NAMES}
         skipped = self._skip_samples
         if self.causal:
             snapshot.update(self._runner.snapshot())

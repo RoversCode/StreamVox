@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import ctypes
 import os
-from threading import RLock
+from collections.abc import Iterator
+from contextlib import contextmanager
+from threading import Condition, RLock
 
 import numpy as np
 
 from streamvox_runtime import initialize_nvidia_runtime
 from streamvox_runtime.native_loader import nvidia_library_directories
-
 
 CUDA_MEMCPY_HOST_TO_DEVICE = 1
 CUDA_MEMCPY_DEVICE_TO_HOST = 2
@@ -24,6 +25,62 @@ CUBLAS_TF32_TENSOR_OP_MATH = 3
 _CUDA_STREAM_NON_BLOCKING = 1
 _CUDA_EVENT_DISABLE_TIMING = 2
 _CUDA_HOST_ALLOC_PORTABLE = 1
+
+
+class CudaGraphGuard:
+    """同卡 CUDA 图捕获与上下文同步互斥。
+
+    GGML 可能在任意一次解码中捕获新图。允许多个引擎同时解码，直到有线程
+    请求设备同步。此时先排空已有解码，暂缓新解码。调用原生库期间不持有条件锁。
+    """
+
+    def __init__(self) -> None:
+        self._condition = Condition()
+        # 独立标记使登记前后发生中断时都能安全清理，避免误减其他线程的计数。
+        self._captures: set[object] = set()
+        self._syncs: set[object] = set()
+
+    @contextmanager
+    def may_capture(self) -> Iterator[None]:
+        token = object()
+        try:
+            with self._condition:
+                while self._syncs:
+                    self._condition.wait()
+                self._captures.add(token)
+            yield
+        finally:
+            with self._condition:
+                self._captures.discard(token)
+                if not self._captures and self._syncs:
+                    self._condition.notify_all()
+
+    @contextmanager
+    def may_synchronize(self) -> Iterator[None]:
+        token = object()
+        try:
+            with self._condition:
+                self._syncs.add(token)
+                while self._captures:
+                    self._condition.wait()
+            yield
+        finally:
+            with self._condition:
+                self._syncs.discard(token)
+                if not self._syncs:
+                    self._condition.notify_all()
+
+
+_graph_guards: dict[int, CudaGraphGuard] = {}
+_graph_guards_lock = RLock()
+
+
+def cuda_graph_guard(device_id: int) -> CudaGraphGuard:
+    """同进程共享 CUDA 主上下文的引擎必须按设备协调。"""
+    with _graph_guards_lock:
+        if device_id not in _graph_guards:
+            _graph_guards[device_id] = CudaGraphGuard()
+        return _graph_guards[device_id]
 
 
 class CudaRuntime:

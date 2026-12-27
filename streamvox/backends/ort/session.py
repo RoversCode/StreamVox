@@ -2,14 +2,20 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal, Sequence
+from typing import Literal
 
 import numpy as np
 
-from streamvox_runtime import ensure_single_onnxruntime_distribution, initialize_nvidia_runtime
+from streamvox_runtime import (
+    ensure_single_onnxruntime_distribution,
+    initialize_nvidia_runtime,
+)
 
+from ..cuda import cuda_graph_guard
 from ..device import PrecisionPolicy, _is_tensorrt_library_loadable
 
 
@@ -32,6 +38,13 @@ class OrtSessionConfig:
     cudnn_conv_algo_search: str = "HEURISTIC"
     cudnn_conv_use_max_workspace: bool = False
     external_cpu_initializers: dict[str, np.ndarray] | None = None
+    cudnn_conv1d_pad_to_nc1d: bool = False
+
+    def device_sync_scope(self) -> AbstractContextManager[None]:
+        """TensorRT 会话也注册 CUDA EP，两个后端都可能同步整个设备。"""
+        if self.backend in {"cuda", "tensorrt"}:
+            return cuda_graph_guard(self.device_id).may_synchronize()
+        return nullcontext()
 
 
 class OrtSessionFactory:
@@ -108,7 +121,9 @@ class OrtSessionFactory:
             options.add_external_initializers(names, values)
 
         providers = OrtSessionFactory._build_providers(config, options)
-        session = ort.InferenceSession(str(Path(model_path)), sess_options=options, providers=providers)
+        # CUDAExecutionProvider 构造时会执行 cudaDeviceSynchronize，保护其他引擎正在捕获的图。
+        with config.device_sync_scope():
+            session = ort.InferenceSession(str(Path(model_path)), sess_options=options, providers=providers)
         OrtSessionFactory.verify_session_provider(session, providers)
         return session
 
@@ -132,6 +147,8 @@ class OrtSessionFactory:
             # ORT 1.21.1 CUDA EP 默认开启 TF32，必须按配置显式声明，避免无意改变精度基线。
             "use_tf32": "1" if config.use_tf32 else "0",
         }
+        if config.cudnn_conv1d_pad_to_nc1d:
+            cuda_options["cudnn_conv1d_pad_to_nc1d"] = "1"
         if config.enable_cuda_graph:
             cuda_options["enable_cuda_graph"] = "1"
         if config.cuda_stream_ptr is not None:
