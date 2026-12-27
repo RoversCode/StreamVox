@@ -1,4 +1,4 @@
-"""ZONOS3-Mini 单流推理，沿用官方 embedding 模式的延迟码本和 steering 约定。"""
+"""ZONOS3-Mini 单流推理，支持声纹、完整原声与分类器自由引导。"""
 
 from __future__ import annotations
 
@@ -8,10 +8,15 @@ import time
 import numpy as np
 
 from .backbone import Backbone, State
-from .sampling import CODEBOOKS, TEXT_PAD, Undelay, sample
+from .sampling import CODEBOOKS, TEXT_PAD, PartialFrames, Undelay, sample
 from .speaker import SpeakerEncoder
 from .vocoder import ZonosVocoder
 from .weights import Checkpoint, Ops
+
+
+def guided_logits(conditional, unconditional, scale):
+    """两条分支先各自完成 softcap，合并后只采样一次。"""
+    return unconditional + np.float32(scale) * (conditional - unconditional)
 
 
 class Steering:
@@ -88,32 +93,72 @@ class ZonosNetwork:
         if prompt_latent is not None or prompt_text is not None:
             raise ValueError("ZONOS3 需要有效声纹")
         lm = self.backbone
-        text = normalize_text(text, options["language"], self.normalizer)
-        rows = lm.prompt(text, has_speaker=embedding is not None)
+        if options["text_normalization"]:
+            text = normalize_text(text, options["language"], self.normalizer)
+        reference = options["speaker_reference_codes"]
+        prefix = len(reference) + CODEBOOKS - 1 if reference is not None else 0
+        silence = options["silence_prefill_frames"]
+        rows = lm.prompt(
+            text, has_speaker=embedding is not None, reference=reference, silence_frames=silence
+        )
         budget = min(options["max_frames"] + CODEBOOKS - 1, lm.context - len(rows) + 1)
         if budget < CODEBOOKS:
-            raise ValueError("ZONOS3 上下文不足，请缩短文本或增大 n_ctx")
+            raise ValueError("ZONOS3 上下文不足，请缩短参考音和文本或增大 n_ctx")
         speaker, hidden = self.steering.resolve(embedding, options["controls"])
         deltas = {i: self.ops.xp.array(v) for i, v in hidden.items()}
         state = State()
-        logits = lm.forward(rows, state, speaker=speaker, buckets=options["condition_buckets"])
+        twin = None
+        buckets = options["condition_buckets"]
+        scale = options["speaker_cfg_scale"]
+        if scale != 1:
+            twin = State(slot=1)
+            # 去掉声纹行或整段参考前缀，条件行全部设成 unknown，表演方向保持一致。
+            twin_logits = lm.forward(rows[prefix or 1 :], twin, buckets={})
+            twin_deltas = deltas
+        elif options["controls_cfg_scale"] != 1:
+            if not hidden or speaker is None:
+                raise ValueError("controls_cfg_scale 需要声纹和至少一个有效的表演控制")
+            scale = options["controls_cfg_scale"]
+            twin = State(slot=1)
+            twin_logits = lm.forward(rows, twin, speaker=speaker, buckets=buckets)
+            twin_deltas = {}
+        logits = lm.prefill(rows, state, speaker=speaker, buckets=buckets, prefix=prefix)
         if telemetry is not None:
             telemetry.prefill_ms = (time.perf_counter() - started) * 1000
         rng = np.random.RandomState(options["seed"])
         history = np.empty((budget, CODEBOOKS + 1), dtype=np.int32)
         history[:, -1] = TEXT_PAD
-        delay = Undelay()
-        for row in rows[-3:]:
-            delay.push(row[:-1])
+        partial = options["stream_codebooks"] < CODEBOOKS
+        if partial:
+            delay = PartialFrames(
+                budget + silence,
+                codebooks=options["stream_codebooks"],
+                first=options["prefix_frames"],
+                first_only=options["stream_codebooks_scope"] == "first",
+            )
+            delay.limit = budget + silence - CODEBOOKS + 1
+        else:
+            delay = Undelay()
+
+        def accept(row):
+            result = delay.push(row)
+            if partial:
+                return result
+            return () if result is None else (result,)
+
+        for row in rows[len(rows) - silence :]:
+            yield from accept(row[:-1])
         for i in range(budget):
             if cancel.is_cancelled:
                 return
             # 各列提早产生的 EOS 对应参考静音，至少保留一帧生成内容。
+            if twin is not None:
+                logits = guided_logits(logits, twin_logits, scale)
             codes = sample(logits, history[:i, :-1], options, rng, block_stop=1 - i)
             history[i, :-1] = codes
-            frame = delay.push(codes)
-            if frame is not None:
-                yield frame
+            yield from accept(codes)
             if delay.finished or i + 1 == budget or cancel.is_cancelled:
                 return
             logits = lm.forward(history[i : i + 1], state, deltas=deltas)
+            if twin is not None:
+                twin_logits = lm.forward(history[i : i + 1], twin, deltas=twin_deltas)

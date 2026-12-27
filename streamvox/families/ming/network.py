@@ -15,13 +15,16 @@ from .vocoder import MingVocoder
 from .weights import Weights
 
 
-def prompt_ids(encode, prompt, text, instruction, prompt_text, patch_count):
+def prompt_ids(encode, prompt, text, instruction, prompt_text, patch_count, *, speakers=1):
     """逐字段编码，避免 BPE 跨越训练样本中独立编码的边界。"""
     ids = encode("<|im_start|>system\nYou are a helpful assistant.<|im_end|>\n")
     ids += encode("<|im_start|>user\n") + encode(prompt)
-    ids += encode("  speaker_1:") + encode("<|vision_start|>")
-    speaker_index = len(ids)
-    ids += encode("<|vision_pad|>") + encode("<|vision_end|>\n")
+    positions = []
+    for index in range(speakers):
+        ids += encode(f"  speaker_{index + 1}:") + encode("<|vision_start|>")
+        positions.append(len(ids))
+        ids += encode("<|vision_pad|>") + encode("<|vision_end|>\n")
+    speaker_index = positions[0] if speakers == 1 else (positions or None)
     ids += encode(" Text input:\n")
     if patch_count:
         ids += encode(prompt_text)
@@ -95,17 +98,34 @@ class MingNetwork:
     def inputs(self, text, embedding, prompt_latent, prompt_text, options):
         w, xp = self.w, self.w.xp
         n = 0 if prompt_latent is None else len(prompt_latent)
-        ids, pos = prompt_ids(self._tokens, options["prompt"], text, options["instruction"], prompt_text, n)
+        ids, pos = prompt_ids(
+            self._tokens,
+            options["prompt"],
+            text,
+            options["instruction"],
+            prompt_text,
+            n,
+            speakers=options.get("speaker_slots", 1),
+        )
         if len(ids) >= self.context:
             raise ValueError(
                 f"Ming 输入已占用 {len(ids)} 个位置，上限 {self.context}，请缩短文本、指令或参考音频"
             )
-        if embedding is None:
-            spk = xp.zeros((1, 1, 896), dtype=w.dtype)
-        else:
-            spk = w.linear("spk_head", xp.array(embedding).reshape(1, 192)).astype(w.dtype)[None]
         word = w.words(ids[: len(ids) - n])[None]
-        parts = [word[:, :pos], spk, word[:, pos + 1 :]]
+        parts = []
+        start = 0
+        if pos is not None:
+            positions = pos if isinstance(pos, list) else [pos]
+            if embedding is None:
+                spk = xp.zeros((1, 1, 896), dtype=w.dtype)
+            else:
+                spk = w.linear("spk_head", xp.array(embedding).reshape(len(positions), 192)).astype(
+                    w.dtype
+                )[None]
+            for i, position in enumerate(positions):
+                parts.extend((word[:, start:position], spk[:, i : i + 1]))
+                start = position + 1
+        parts.append(word[:, start:])
         history = xp.zeros((1, 1, 64), dtype=w.dtype)
         if n:
             latent = xp.array(prompt_latent, dtype=w.dtype)[None]
@@ -122,6 +142,8 @@ class MingNetwork:
         schedule = self.flow.schedule(options["flow_steps"])
         for step in range(budget):
             if cancel.is_cancelled:
+                return
+            if step > 24 and self.vocoder.silence is not None and self.vocoder.silence.exhausted:
                 return
             h = self.backbone(x, state)[:, -1:]
             if step == 0 and telemetry is not None:

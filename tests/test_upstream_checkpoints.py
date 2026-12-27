@@ -120,5 +120,56 @@ def test_cancel_and_symlink_do_not_publish(tiny_checkpoint):
 
 def test_cli_can_install_an_unmodified_local_snapshot(tiny_checkpoint):
     source, target, _ = tiny_checkpoint
-    assert download.main(["--model", "ZONOS3", "--target", str(target), "--local-snapshot", str(source)]) == 0
+    assert (
+        download.main(["--model", "ZONOS3", "--target", str(target), "--local-snapshot", str(source)]) == 0
+    )
     validate_local_bundle(target / ZONOS, ZONOS)
+
+
+def test_optional_preset_install_leaves_base_manifest_reusable(tiny_checkpoint, monkeypatch):
+    from streamvox.assets import zonos3
+
+    source, target, _ = tiny_checkpoint
+    assets = {
+        "gguf/zac-encoder.gguf": b"encoder",
+        "gguf/ssl-teacher.gguf": b"teacher",
+        "gguf/voices/zh/demo.codes.npy": b"preset",
+    }
+    for name, data in assets.items():
+        path = source / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+    monkeypatch.setattr(zonos3, "FILES", {k: (len(v), sha256(v).hexdigest()) for k, v in assets.items()})
+    kw = {"model": "ZONOS3", "local_snapshot": source, "target": target}
+    base = download.download_model(**kw)
+    manifest = (base.target_dir / "manifest.json").read_bytes()
+    progress = []
+    result = download.download_model(**kw, include_presets=True, progress_callback=progress.append)
+    assert (result.target_dir / "ckpt/gguf/voices/zh/demo.codes.npy").read_bytes() == b"preset"
+    assert not (result.target_dir / "ckpt/gguf/zac-encoder.gguf").exists()
+    assert progress[-1].phase == "complete" and sum(p.phase == "complete" for p in progress) == 1
+    result = download.download_model(**kw, include_reference_encoder=True)
+    assert (result.target_dir / "ckpt/gguf/zac-encoder.gguf").read_bytes() == b"encoder"
+    assert (result.target_dir / "manifest.json").read_bytes() == manifest
+    validate_local_bundle(result.target_dir, ZONOS)
+    assert (result.target_dir / "ckpt/gguf/voices/zh/demo.codes.npy").exists()
+
+
+def test_optional_automatic_download_fetches_only_requested_features(tmp_path, monkeypatch):
+    from streamvox.assets import pinned_download, upstream, zonos3
+
+    name = zonos3.preset_file("Meilin", "embedding")
+    payload = b"only this file"
+    monkeypatch.setitem(zonos3.FILES, name, (len(payload), sha256(payload).hexdigest()))
+    calls = []
+
+    def fetch(_session, endpoint, revision, asset, destination, check, progress):
+        assert endpoint.endswith("Zyphra/ZONOS3-Mini/repo")
+        assert revision == upstream.REVISIONS[ZONOS]
+        calls.append(asset["path"])
+        destination.write_bytes(payload)
+
+    monkeypatch.setattr(pinned_download, "_fetch", fetch)
+    for _ in range(2):
+        assert zonos3.ensure(tmp_path, [name]) == [tmp_path / name]
+    assert calls == [name]

@@ -30,10 +30,13 @@ KERNEL void sem_embed(const int *codes,const float *table,const float *bias,floa
     int i=blockIdx.x*N+T;
     x[i]=table[codes[(i/768)*10]*768+i%768]+bias[i%768];
 }
-KERNEL void res_embed(const int *codes,const float *table,const float *bias,float *x){
+KERNEL void res_embed(const int *codes,const float *table,const float *bias,const float *dropped,float *x){
     int i=blockIdx.x*N+T,j=i%1024;
     float a=x[i]+bias[j];
-    for(int k=0;k<9;k++)a+=table[(k*4096+codes[(i/1024)*10+1+k])*1024+j];
+    for(int k=0;k<9;k++){
+        int id=codes[(i/1024)*10+1+k];
+        a+=id<0?-dropped[1024*k+j]:table[(k*4096+id)*1024+j];
+    }
     x[i]=a;
 }
 // Pointwise layers on both sides of a causal, seven-tap depthwise convolution.
@@ -85,6 +88,9 @@ class CudaZac(ZonosVocoder):
                 raise ValueError("ZAC 频谱偏置形状不符")
         res = np.stack([f.array(f"res.{i}.table") for i in range(9)])
         lane.weight("res.table", res.astype(np.float32, copy=False))
+        lane.weight(
+            "res.dropped", np.stack([f.array(f"res.{i}.bias") for i in range(9)]).astype(np.float32)
+        )
         lane.weight(
             "res.bias", f.array("res.bias").astype(np.float32, copy=False) + f.array("sem_head.out.bias")
         )
@@ -152,7 +158,16 @@ class CudaZac(ZonosVocoder):
             self._conv(f"sem_head.{i}", x)
         y = lane.tensor("zac.res", (n, 1024))
         lane.linear(x, "sem_head.out.weight", y)
-        lane.kernel("res_embed", y.size // 256, 256, codes, lane["res.table"], lane["res.bias"], y)
+        lane.kernel(
+            "res_embed",
+            y.size // 256,
+            256,
+            codes,
+            lane["res.table"],
+            lane["res.bias"],
+            lane["res.dropped"],
+            y,
+        )
         stride = 1
         for idx, (heads, layers, context, patch, dim) in enumerate(self.stages):
             p = f"stage.{idx}"

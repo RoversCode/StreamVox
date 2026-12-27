@@ -23,6 +23,7 @@ class State:
     kv: dict = field(default_factory=dict)
     conv: dict = field(default_factory=dict)
     recurrent: dict = field(default_factory=dict)
+    slot: int = 0
 
 
 def _delta_cpu(q, k, v, decay, beta, state):
@@ -57,7 +58,9 @@ class Backbone:
         self.qk_eps = f.meta("attention.qk_norm_epsilon")
         self.softcap = f.meta("logit_softcap")
         self.silence = np.array(f.meta("silence_frame"), dtype=np.int32)
-        self.conditions = dict(zip(f.meta("condition.names"), f.meta("condition.bucket_counts"), strict=True))
+        self.conditions = dict(
+            zip(f.meta("condition.names"), f.meta("condition.bucket_counts"), strict=True)
+        )
         self.heads = f.meta("attention.head_count")
         self.kv_heads = f.meta("attention.head_count_kv")
         self.dim = f.meta("head_dim")
@@ -95,15 +98,21 @@ class Backbone:
                 self.weights[name] = ops.matrix(f, name, head=name == "output.weight")
         ops.evaluate(self.tables, [w.tensor if isinstance(w, Packed) else w for w in self.weights.values()])
 
-    def prompt(self, text, *, has_speaker=True):
+    def prompt(self, text, *, has_speaker=True, reference=None, silence_frames=3):
+        if reference is not None and has_speaker:
+            raise ValueError("原声参考与声纹槽互斥")
         tokens = [2] + [i + 4 for i in self.tokenizer.encode(text, add_special_tokens=False).ids] + [3]
         start = int(has_speaker) + len(self.conditions)
-        # 可选声纹、三个条件、目标文本、三行错位静音。这里没有参考语音的声学码。
-        rows = np.full((start + len(tokens) + 3, CODEBOOKS + 1), PAD, np.int32)
+        rows = np.full((start + len(tokens) + silence_frames, CODEBOOKS + 1), PAD, np.int32)
         rows[:, -1] = TEXT_PAD
         rows[start : start + len(tokens), -1] = tokens
-        for j in range(3):
-            rows[-3 + j, : j + 1] = self.silence[: j + 1]
+        for j in range(silence_frames):
+            width = min(j + 1, CODEBOOKS)
+            rows[-silence_frames + j, :width] = self.silence[:width]
+        if reference is not None:
+            from .reference import reference_prefix
+
+            rows = np.concatenate((reference_prefix(reference), rows))
         return rows
 
     def _linear(self, p, x, experts=None):
@@ -172,7 +181,9 @@ class Backbone:
         if self.ops.metal:
             from .gdn_metal import gated_delta
 
-            y, mem = gated_delta((q * d**-0.5)[None], k[None], v[None], decay[None], beta[None], memory[None])
+            y, mem = gated_delta(
+                (q * d**-0.5)[None], k[None], v[None], decay[None], beta[None], memory[None]
+            )
             y, state.recurrent[i] = y[0], mem[0]
         else:
             y, state.recurrent[i] = _delta_cpu(q * d**-0.5, k, v, decay, beta, memory)
@@ -253,7 +264,30 @@ class Backbone:
         )
         return logits
 
-    def forward(self, rows, state, *, speaker=None, buckets=None, deltas=None):
+    def _save_prefix(self, state):
+        # 张量的后续更新会替换字典条目，不原地修改已有数组。
+        return State(state.position, dict(state.kv), dict(state.conv), dict(state.recurrent))
+
+    def _restore_prefix(self, saved, state):
+        state.position = saved.position
+        state.kv.update(saved.kv)
+        state.conv.update(saved.conv)
+        state.recurrent.update(saved.recurrent)
+
+    def prefill(self, rows, state, *, speaker, buckets, prefix):
+        """只缓存最近一段原声前缀。条件、文本、采样状态均在每句重新计算。"""
+        if prefix:
+            key = rows[:prefix].tobytes()
+            if getattr(self, "_prefix_key", None) == key:
+                self._restore_prefix(self._prefix_state, state)
+            else:
+                self._prefix_key = None
+                self.forward(rows[:prefix], state, condition_start=None)
+                self._prefix_state = self._save_prefix(state)
+                self._prefix_key = key
+        return self.forward(rows[prefix:], state, speaker=speaker, buckets=buckets)
+
+    def forward(self, rows, state, *, speaker=None, buckets=None, deltas=None, condition_start=0):
         xp, tables = self.xp, self.tables
         if state.position + len(rows) > self.context:
             raise ValueError("ZONOS3 输入超出上下文窗口")
@@ -262,15 +296,23 @@ class Backbone:
             logits = self._metal_frame(ids, state, deltas)
         else:
             x = self._embed(ids)
-            if state.position == 0:
+            if condition_start is not None and (state.position == 0 or buckets is not None):
                 if speaker is not None:
                     x[0] = (
-                        self._linear("speaker_proj", xp.array(speaker)[None])[0] + tables["speaker_proj.bias"]
+                        self._linear("speaker_proj", xp.array(speaker)[None])[0]
+                        + tables["speaker_proj.bias"]
                     )
                 for j, (key, unknown) in enumerate(self.conditions.items()):
-                    x[j + int(speaker is not None)] = tables[f"cond_embd.{j}.weight"][
+                    x[condition_start + j + int(speaker is not None)] = tables[f"cond_embd.{j}.weight"][
                         (buckets or {}).get(key, unknown)
                     ]
+            # CPU 按位置索引专家会展开大矩阵。分批预填充避免随参考时长线性增长。
+            if not self.ops.metal and len(x) > 32:
+                for start in range(0, len(x), 32):
+                    block = x[start : start + 32]
+                    logits = self._layers(block, state, deltas)
+                    state.position += len(block)
+                return np.asarray(logits)
             logits = self._layers(x, state, deltas)
         state.position += len(rows)
         self.ops.evaluate(

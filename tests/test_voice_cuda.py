@@ -17,7 +17,9 @@ def test_voice_libraries_do_not_require_cudnn(tmp_path, monkeypatch):
     monkeypatch.setattr(native_loader.site, "getsitepackages", lambda: [str(tmp_path)])
     monkeypatch.setattr(native_loader.sys, "prefix", str(tmp_path))
     monkeypatch.delenv("STREAMVOX_NVIDIA_LIB_DIRS", raising=False)
-    expected = [tmp_path / "nvidia" / package / "bin" for package in ("cuda_runtime", "cublas", "cuda_nvrtc")]
+    expected = [
+        tmp_path / "nvidia" / package / "bin" for package in ("cuda_runtime", "cublas", "cuda_nvrtc")
+    ]
     for folder in [*expected, tmp_path / "nvidia" / "cudnn" / "bin"]:
         folder.mkdir(parents=True)
     assert native_loader.nvidia_library_directories(consumer="voice_cuda") == tuple(expected)
@@ -305,3 +307,26 @@ def test_buffer_view_validation():
     for shape, offset in [((17,), 0), ((4,), 13), ((4,), -1), ((1, -1), 0)]:
         with pytest.raises(ValueError):
             buffer.view(shape, offset)
+
+
+@real
+def test_reference_cuda_projection_and_windowed_convolution():
+    from streamvox.backends.voice_cuda import Lane
+    from streamvox.families.zonos3.cuda_reference import ReferenceOps
+    from streamvox.families.zonos3.reference import ReferenceMath
+
+    rng = np.random.default_rng(342)
+    host = ReferenceMath(False)
+    with Lane(0) as lane:
+        gpu = ReferenceOps(lane)
+        x = rng.standard_normal((32800, 4), dtype=np.float32)
+        src = gpu.upload("src", x, rounded=True)
+        np.testing.assert_array_equal(lane.read(src), host.round(x))
+        for taps, stride, dilation in [(7, 1, 9), (8, 4, 1), (1, 1, 1)]:
+            weight = rng.standard_normal((taps, 8, 4), dtype=np.float32)
+            bias = rng.standard_normal(8, dtype=np.float32)
+            dest = lane.tensor("out", (len(x) // stride, 8))
+            gpu.conv(src, weight, bias, dest, stride, dilation)
+            expected = host.causal(host.round(x), host.round(weight), stride, dilation)
+            expected = host.round(host.round(expected) + host.round(bias))
+            np.testing.assert_allclose(lane.read(dest), expected, rtol=0.009, atol=1e-5)

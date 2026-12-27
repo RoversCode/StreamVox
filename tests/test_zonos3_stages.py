@@ -22,8 +22,9 @@ def test_language_conditions_and_sampling_controls():
     for invalid in ({"speaking_rate": 30}, {"loudness": -1}, {"x": 1}, {"fmax": True}):
         with pytest.raises(ValueError):
             family.normalize_synthesize_kwargs(condition_buckets=invalid)
+    assert family.normalize_synthesize_kwargs(speaker_mode="reference")["mode"] == "reference"
     with pytest.raises(ValueError):
-        family.normalize_synthesize_kwargs(speaker_mode="reference")
+        family.normalize_synthesize_kwargs(speaker_mode="reference", mode="embedding")
 
 
 def test_exponential_noise_matches_fixed_release_seed_and_is_isolated():
@@ -167,3 +168,56 @@ def test_zonos_groups_leading_trim_without_changing_explicit_chunking():
     assert normalize(trim_leading_silence=False)["chunk_policy"].first_trigger_frames == 2
     assert normalize(first_chunk_frames=3)["chunk_policy"].first_trigger_frames == 3
     assert normalize(chunk_frames=5)["chunk_policy"].first_trigger_frames == 2
+
+
+def test_optional_early_decode_waits_for_first_chunk_then_uses_complete_codes():
+    from streamvox.families.zonos3.sampling import PartialFrames
+
+    frames = PartialFrames(20, codebooks=2, first=4, first_only=True)
+    out = []
+    for i in range(20):
+        row = np.array([100 * (i - j) + j if i >= j else 4097 for j in range(10)], np.int32)
+        out.extend(frames.push(row))
+        if i == 3:
+            assert not out
+        if i == 4:
+            assert len(out) == 4
+            np.testing.assert_array_equal(out[0], [0, 1, 2, 3, 4, -1, -1, -1, -1, -1])
+            np.testing.assert_array_equal(out[3], [300, 301, -1, -1, -1, -1, -1, -1, -1, -1])
+        if i == 12:
+            assert len(out) == 4
+    np.testing.assert_array_equal(out[3], [300, 301, -1, -1, -1, -1, -1, -1, -1, -1])
+    np.testing.assert_array_equal(out[4], np.arange(400, 410))
+    assert len(out) == 11
+
+
+def test_early_decode_never_emits_padding_or_end_as_a_semantic_code():
+    from streamvox.families.zonos3.sampling import PartialFrames
+
+    frames = PartialFrames(12, codebooks=1, first=3, first_only=False)
+    out = []
+    for i in range(12):
+        row = np.zeros(10, np.int32)
+        if i >= 5:
+            row[i - 5] = 4096
+        out.extend(frames.push(row))
+        if frames.finished:
+            break
+    assert len(out) == 5 and np.all(np.stack(out)[:, 0] == 0)
+    assert np.all(np.stack(out) < 4096)
+
+
+def test_decode_option_validation_uses_full_codebooks_by_default():
+    norm = default_registry.get("zonos3-mini-gguf").normalize_synthesize_kwargs
+    assert norm()["stream_codebooks"] == 10
+    assert norm(stream_codebooks=1, stream_codebooks_scope="all")["stream_codebooks"] == 1
+    assert not norm(stream_decode="whole")["stream"]
+    for kw in (
+        {"stream_codebooks": 0},
+        {"stream_codebooks": 11},
+        {"stream_codebooks_scope": "unknown"},
+        {"stream_decode": "other"},
+        {"stream_decode": "whole", "stream_codebooks": 1},
+    ):
+        with pytest.raises(ValueError):
+            norm(**kw)

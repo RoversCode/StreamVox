@@ -86,12 +86,12 @@ class CudaBackbone(Backbone):
                     if lane[p + name].size != size:
                         raise ValueError(f"{p}{name} 形状不符")
 
-    def _delta(self, x, p, y):
+    def _delta(self, x, p, y, slot):
         lane = self.lane
         n = x.shape[0]
         a = lane.tensor("gdn.a", (n, 2056))
-        history = lane.tensor(p + "conv", (3, 1536))
-        memory = lane.tensor(p + "memory", (4, 128, 128))
+        history = lane.tensor(f"state.{slot}.{p}conv", (3, 1536))
+        memory = lane.tensor(f"state.{slot}.{p}memory", (4, 128, 128))
         qkv = lane.tensor("gdn.qkv", (n, 1536))
         factors = lane.tensor("gdn.factors", (n, 8))
         lane.linear(x, p + "gdn_in.weight", a)
@@ -112,12 +112,12 @@ class CudaBackbone(Backbone):
         lane.kernel("delta_rule", 128, 128, qkv, factors, memory, y, self.position, n)
         lane.kernel("gate_gdn", 4 * n, 128, a, y, lane[p + "gdn_norm.weight"])
 
-    def _global(self, x, p, y):
+    def _global(self, x, p, y, slot):
         lane = self.lane
         n = x.shape[0]
         qkv = lane.tensor("lm.qkv", (n, 768))
         q = lane.tensor("lm.q", (n, 512))
-        kv = lane.tensor(p + "kv", (self.context, 256))
+        kv = lane.tensor(f"state.{slot}.{p}kv", (self.context, 256))
         gate = lane.tensor("lm.gate", (n, 16))
         lane.linear(x, p + "attn_gate.weight", gate)
         lane.linear(x, p + "attn_qkv", qkv)
@@ -155,11 +155,13 @@ class CudaBackbone(Backbone):
             name = p + "ffn_" + kind + "_exps.weight"
             return lane[name], lane[name + ".scale"]
 
-        lane.kernel("expert_gate", hidden.size // 4, 128, *expert("gate"), *expert("up"), ids, latent, hidden)
+        lane.kernel(
+            "expert_gate", hidden.size // 4, 128, *expert("gate"), *expert("up"), ids, latent, hidden
+        )
         lane.kernel("expert_down", result.size // 4, 128, *expert("down"), ids, probs, hidden, result)
         lane.linear(result, p + "ffn_latent_up.weight", out)
 
-    def _build(self, inputs, logits, directions):
+    def _build(self, inputs, logits, directions, slot):
         lane = self.lane
         n = inputs.shape[0]
         bank = lane.tensor("lm.bank", (23, n, 1024))
@@ -193,9 +195,9 @@ class CudaBackbone(Backbone):
             p = f"blk.{i}."
             mix(2 * i, p + "attn_norm.weight")
             if (i + 1) % 4:
-                self._delta(x, p, y)
+                self._delta(x, p, y, slot)
             else:
-                self._global(x, p, y)
+                self._global(x, p, y, slot)
             lane.linear(y, p + "attn_output.weight", source(2 * i + 1))
             mix(2 * i + 1, p + "ffn_norm.weight")
             if not i:
@@ -210,7 +212,33 @@ class CudaBackbone(Backbone):
         if logits is not None:
             lane.linear(x.view((1, 1024), (n - 1) * 1024), "output.weight", logits)
 
-    def forward(self, rows, state, *, speaker=None, buckets=None, deltas=None):
+    def _copy_prefix(self, slot, length, *, save):
+        lane = self.lane
+        lane.stream.activate()
+        for layer in range(self.layers):
+            entries = (
+                (("conv", (3, 1536)), ("memory", (4, 128, 128)))
+                if (layer + 1) % 4
+                else (("kv", (self.context, 256)),)
+            )
+            for key, shape in entries:
+                name = f"blk.{layer}.{key}"
+                buffer = lane.tensor(f"state.{slot}.{name}", shape)
+                if key == "kv":
+                    buffer = buffer.view((length, 256))
+                other = lane.tensor("reference." + name, buffer.shape)
+                src, dst = (buffer, other) if save else (other, buffer)
+                lane.stream.copy_d2d_async(dst.ptr, src.ptr, src.nbytes)
+
+    def _save_prefix(self, state):
+        self._copy_prefix(state.slot, state.position, save=True)
+        return state.position
+
+    def _restore_prefix(self, saved, state):
+        self._copy_prefix(state.slot, saved, save=False)
+        state.position = saved
+
+    def forward(self, rows, state, *, speaker=None, buckets=None, deltas=None, condition_start=0):
         lane = self.lane
         if not len(rows) or state.position < 0 or state.position + len(rows) > self.context:
             raise ValueError("ZONOS3 输入超出上下文窗口")
@@ -219,13 +247,14 @@ class CudaBackbone(Backbone):
         for i in range(1, 10):
             x += tables[f"audio_embd.{i}.weight"][rows[:, i]]
         x += tables["text_embd.weight"][rows[:, -1]]
-        if state.position == 0:
+        if condition_start is not None and (state.position == 0 or buckets is not None):
             if speaker is not None:
                 x[0] = (
-                    np.einsum("ij,j->i", tables["speaker_proj.weight"], speaker) + tables["speaker_proj.bias"]
+                    np.einsum("ij,j->i", tables["speaker_proj.weight"], speaker)
+                    + tables["speaker_proj.bias"]
                 )
             for i, (key, unknown) in enumerate(self.conditions.items()):
-                x[i + int(speaker is not None)] = tables[f"cond_embd.{i}.weight"][
+                x[condition_start + i + int(speaker is not None)] = tables[f"cond_embd.{i}.weight"][
                     (buckets or {}).get(key, unknown)
                 ]
         directions = tuple(sorted(deltas or ()))
@@ -240,8 +269,8 @@ class CudaBackbone(Backbone):
             lane.write(inputs, part)
             lane.write(self.position, np.asarray([state.position], np.int32))
             last = logits if start + 64 >= len(x) else None
-            key = ("lm", directions) if len(part) == 1 else None
-            lane.run(key, partial(self._build, inputs, last, directions))
+            key = ("lm", state.slot, directions) if len(part) == 1 else None
+            lane.run(key, partial(self._build, inputs, last, directions, state.slot))
             state.position += len(part)
         result = lane.read(logits).reshape(10, -1)
         return self.softcap * np.tanh(result / self.softcap)

@@ -104,3 +104,84 @@ def test_ming_grows_audio_buffer_before_large_packets():
     assert policy.first_chunk_frames == 2
     assert policy.second_chunk_frames == 2 and policy.second_chunk_count >= 2
     assert policy.steady_frames == 4
+
+
+@pytest.mark.parametrize(
+    "task,fields,key,expected",
+    [
+        ("BASIC", {"speed": "慢速", "pitch": "中", "volume": "高"}, "语速", "慢速"),
+        ("emotion", {"emotion": "happy"}, "情感", "高兴"),
+        ("Dialect", {"dialect": "cantonese"}, "dialect", "cantonese"),
+        ("IP", {"ip": "UK_George"}, "IP", "UK_George"),
+        ("VOICE_DESIGN", {"style": "一位温柔的女声"}, "风格", "一位温柔的女声"),
+        ("style", {"style": "轻松自然"}, "风格", "轻松自然"),
+    ],
+)
+def test_ming_native_task_captions(task, fields, key, expected):
+    import json
+
+    family = default_registry.get("ming-3.0-tts-0.5b")
+    opts = family.normalize_synthesize_kwargs(task=task, controls=fields)
+    item = json.loads(opts["instruction"])["audio_sequence"][0]
+    assert item[key] == expected
+    assert list(item)[-2:] == ["BGM", "ip" if key == "dialect" else "IP"]
+    assert "Target language" not in opts["prompt"]
+
+
+def test_ming_unconditioned_and_multiple_speaker_slots():
+    from streamvox.families.ming.network import prompt_ids
+
+    def encode(text):
+        return [151654] if text == "<|vision_pad|>" else list(map(ord, text))
+
+    ids, pos = prompt_ids(encode, "prompt", "文本", None, "原声", 4, speakers=0)
+    assert pos is None and 151654 not in ids and ids[-4:] == [151705] * 4
+    ids, positions = prompt_ids(encode, "prompt", "文本", None, None, 0, speakers=2)
+    assert len(positions) == 2 and [ids[i] for i in positions] == [151654, 151654]
+
+
+def test_ming_aliases_presets_freeform_and_conflicts():
+    import json
+
+    norm = default_registry.get("ming-3.0-tts-0.5b").normalize_synthesize_kwargs
+    for task in ("seed", "TTS", "plain", "MULTILINGUAL", "multilingual-tts"):
+        assert "Target language: Chinese." in norm(task=task, language_id="Chinese")["prompt"]
+    assert norm(task="freeform", instruction="  轻轻地读。 ")["instruction"] == "轻轻地读。"
+    assert json.loads(norm(preset="灵小柔")["instruction"])["audio_sequence"][0]["IP"] == "灵小柔"
+    data = norm(task="emotion", emotion="sad", instruction_schema="en")
+    assert json.loads(data["instruction"])["audio_sequence"][0]["emotion"] == "悲伤"
+    for bad in [
+        {"task": "MULTILINGUAL"},
+        {"task": "podcast"},
+        {"task": "IP"},
+        {"task": "FREEFORM"},
+        {"task": "BASIC", "controls": {"style": "轻轻地"}},
+        {"task": "VOICE_DESIGN", "instruction": "温柔"},
+        {"task": "plain", "emotion": "happy"},
+        {"language_id": "ja", "language": "fr"},
+        {"use_zero_spk_emb": True, "use_spk_emb": True},
+        {"use_spk_emb": 1},
+        {"preset": "灵小柔", "controls": {"ip": "UK_George"}},
+    ]:
+        with pytest.raises((TypeError, ValueError)):
+            norm(**bad)
+
+
+def test_streaming_tail_keeps_first_audio_pauses_and_quiet_endings():
+    from streamvox.families.ming.vocoder import SilenceTail
+
+    speech = np.full(4410, 0.2, np.float32)
+    pause = np.zeros(4410 * 7, np.float32)
+    audio = np.concatenate((speech, pause, speech, np.zeros(4410 * 9, np.float32)))
+    for step in (1024, 3969, 4410, 14112, len(audio)):
+        state = SilenceTail()
+        parts = [state.push(audio[i : i + step]) for i in range(0, len(audio), step)]
+        assert parts[0].size >= min(step, 3969)
+        assert not state.exhausted
+        np.testing.assert_array_equal(np.concatenate(parts), audio[: 12 * 4410])
+        assert not state.push(np.zeros(4410 * 15, np.float32)).size and state.exhausted
+    state = SilenceTail()
+    state.push(speech)
+    state.push(np.full(44100 * 3, 0.0007, np.float32))
+    assert not state.exhausted
+    assert state.push(speech).size > 44100 * 2

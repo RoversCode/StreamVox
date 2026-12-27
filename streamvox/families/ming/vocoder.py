@@ -56,6 +56,43 @@ class OverlapAdd:
         return wave / np.maximum(envelope, 1e-11)
 
 
+class SilenceTail:
+    """按 100 ms 检测句尾。先发出 300 ms，句中再次开口时原样补回剩余停顿。"""
+
+    frame = 4410
+    keep = 3 * frame
+
+    def __init__(self):
+        self.pending = np.empty(0, np.float32)
+        self.partial = np.empty(0, np.float32)
+        self.seen = self.sent = self.active_end = self.silent = 0
+
+    @property
+    def exhausted(self):
+        # 仅处理 stop head 未触发且模型持续生成近乎数字零的情况。
+        return self.active_end > 0 and self.silent >= 20
+
+    def push(self, pcm, final=False):
+        if not pcm.size and not final:
+            return pcm
+        analysis = np.concatenate((self.partial, pcm)) if self.partial.size else pcm
+        size = len(analysis) // self.frame * self.frame
+        for frame in analysis[:size].reshape(-1, self.frame):
+            self.seen += self.frame
+            amp = np.abs(frame)
+            if amp.mean() > 1e-3:
+                self.active_end = self.seen
+            self.silent = self.silent + 1 if amp.max() < 2e-4 else 0
+        self.partial = analysis[size:].copy()
+        if final and self.partial.size and np.abs(self.partial).mean() > 1e-3:
+            self.active_end = self.seen + len(self.partial)
+        data = np.concatenate((self.pending, pcm)) if self.pending.size else pcm
+        n = min(len(data), self.active_end + self.keep - self.sent)
+        self.sent += n
+        self.pending = data[n:].copy()
+        return data[:n]
+
+
 class MingVocoder:
     sample_rate = 44100
 
@@ -65,8 +102,9 @@ class MingVocoder:
         self.window = weights.as_numpy(weights["audio.decoder.head.istft.window"])
 
     def reset(self, initial_state=None):
-        if initial_state:
+        if initial_state and set(initial_state) != {"trim_silence"}:
             raise ValueError("Ming 仅支持从句首解码")
+        self.silence = SilenceTail() if initial_state and initial_state["trim_silence"] else None
         self.state = {}
         self.interp = Interpolator(self.w.xp)
         self.ola = OverlapAdd(self.window)
@@ -76,6 +114,10 @@ class MingVocoder:
         return self.w.linear("audio.decoder.head.out", y)[0]
 
     def decode_chunk(self, codes_or_latent, *, frame_offset, is_final=False):
+        pcm = self._decode(codes_or_latent, is_final)
+        return self.silence.push(pcm, is_final) if self.silence is not None else pcm
+
+    def _decode(self, codes_or_latent, is_final):
         w, xp = self.w, self.w.xp
         if len(codes_or_latent):
             x = w.linear("audio.decoder.fc1", xp.array(codes_or_latent, dtype=w.dtype))
@@ -100,4 +142,4 @@ class MingVocoder:
         return {}
 
     def close(self):
-        self.state = self.interp = self.ola = None
+        self.state = self.interp = self.ola = self.silence = None

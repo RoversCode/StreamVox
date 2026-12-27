@@ -23,6 +23,11 @@ def main() -> int:
     parser.add_argument("--voice-bundle", type=Path, default=None, help="可选本地 VoiceBundle v2 目录（支持 L1/L2 LoRA/混合音色）。")
     parser.add_argument("--reference-audio", type=Path, default=None, help="自行准备且有权使用的参考音频。")
     parser.add_argument("--reference-text", default="", help="参考语音的转写。ZONOS3 和 Ming 声纹模式可省略，Ming 续读需要。")
+    parser.add_argument("--mode", choices=("embedding", "reference", "continuation"),
+                        help="声纹、ZONOS3 原声参考或 Ming 续读。")
+    parser.add_argument("--preset", help="ZONOS3 预设名或 Ming 内置角色，如 Meilin 或 灵楷。")
+    parser.add_argument("--task", help="Ming 任务，如 VOICE_DESIGN、FREEFORM、IP。")
+    parser.add_argument("--instruction", help="Ming 的自由指令。")
     parser.add_argument("--text", required=True, help="需要合成的文本。")
     parser.add_argument("--output", type=Path, default=Path("output.wav"), help="输出 WAV 文件路径。")
     parser.add_argument("--device", default="auto", help="auto、cpu、gpu 或 gpu:设备编号。")
@@ -65,6 +70,14 @@ def main() -> int:
         parser.error(f"合成参数不是有效的 JSON：{exc}")
     if not isinstance(stream_kwargs, dict):
         parser.error("--stream-kwargs-json 必须是 JSON 对象。")
+    for key in ("mode", "preset", "task", "instruction"):
+        value = getattr(args, key)
+        if value is not None:
+            if key in stream_kwargs:
+                parser.error(f"请只提供一次 {key}。")
+            stream_kwargs[key] = value
+    if stream_kwargs.get("preset") is not None and (args.reference_audio or args.voice_bundle):
+        parser.error("预设、参考录音和本地音色包只能选择一种。")
     if {"text", "voice"}.intersection(stream_kwargs):
         parser.error("text 和 voice 由示例本身提供，请勿在 JSON 参数中重复指定。")
 
@@ -84,11 +97,15 @@ def main() -> int:
             voice = engine.register_voice(args.voice_bundle)
             engine.preload_voice(voice)
         elif args.reference_audio is not None:
+            creation = {}
+            if model == "zonos3-mini-gguf" and stream_kwargs.get("speaker_mode",stream_kwargs.get("mode")) == "reference":
+                creation["speaker_mode"] = "reference"
             voice = engine.create_voice(
                 voice_id="example_voice",
                 audio_path=str(args.reference_audio),
                 prompt_text=args.reference_text or None,
                 persist=False,
+                **creation,
             )
         else:
             voice = None

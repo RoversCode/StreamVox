@@ -405,7 +405,7 @@ class Lane:
         )
 
     def linear(self, x, weight, y):
-        w = self[weight]
+        w = weight if isinstance(weight, Buffer) else self[weight]
         if (
             len(x.shape) != 2
             or len(w.shape) != 2
