@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "streamvox"
-version = "3.3.0"
+version = "3.4.0"
 description = "Local streaming text-to-speech SDK with llama.cpp, ONNX Runtime and MLX on Apple Silicon."
 readme = "README.md"
 requires-python = ">=3.12,<3.13"
@@ -20,6 +20,7 @@ classifiers = [
 ]
 dependencies = [
     "cn2an==0.5.23",
+    "filelock>=3.17,<4",
     "gguf==0.18.0",
     "hyperpyyaml>=1.2.3",
     "inflect==7.5.0",

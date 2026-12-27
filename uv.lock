@@ -1104,11 +1104,12 @@ sdist = { url = "https://files.pythonhosted.org/packages/66/b7/4a1bc231e0681ebf3
 
 [[package]]
 name = "streamvox"
-version = "3.3.0"
+version = "3.4.0"
 source = { editable = "." }
 dependencies = [
     { name = "audioread" },
     { name = "cn2an" },
+    { name = "filelock" },
     { name = "gguf" },
     { name = "hyperpyyaml" },
     { name = "inflect" },
@@ -1165,6 +1166,7 @@ dev = [
 requires-dist = [
     { name = "audioread", specifier = ">=3,<4" },
     { name = "cn2an", specifier = "==0.5.23" },
+    { name = "filelock", specifier = ">=3.17,<4" },
     { name = "gguf", specifier = "==0.18.0" },
     { name = "hyperpyyaml", specifier = ">=1.2.3" },
     { name = "inflect", specifier = "==7.5.0" },

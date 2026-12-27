@@ -5,7 +5,7 @@ from pathlib import Path
 import re
 
 
-SDK_VERSION = "3.3.0"
+SDK_VERSION = "3.4.0"
 
 
 def _read_source_project_version() -> str | None:

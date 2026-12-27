@@ -1,6 +1,6 @@
 # 同一音色换情绪，ZONOS3 和 Ming 双平台实测
 
-[返回首页](../README.md) · [逐条数据](performance-voices-3.3.0.json) · [测试输入](../tools/voice_cases.json) · [复测脚本](../tools/benchmark_voices.py)
+[返回首页](../README.md) · [3.4.0 分模式首包和内存](voice-modes.md) · [逐条数据](performance-voices-3.3.0.json) · [测试输入](../tools/voice_cases.json) · [复测脚本](../tools/benchmark_voices.py)
 
 想换表演方式时，先用默认声纹模式。想调耳语、语速或沙哑程度，可以试 [ZONOS3-Mini](models/zonos3-mini.md)。想写一句自然语言指导，或让说话人在某个位置叹气、笑出来，可以试 [Ming 3.0 TTS 0.5B](models/ming-3.0-tts.md)。两个模型都可以复用同一条录音，声音像不像同一个人仍受情绪、文字和种子影响。
 

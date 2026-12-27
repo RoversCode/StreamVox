@@ -1,6 +1,6 @@
 # StreamVox 在 Apple M5 上的推理与音质
 
-3.3.0 新增的两款声纹模型在 Apple Silicon 上的速度、控制效果与复测方法见 [ZONOS3 和 Ming 双平台实测](voice-results.md)。
+ZONOS3 和 Ming 的实测请看[两端的首包、开口与内存](voice-modes.md)，想对比情绪和角色稳定性可以看[多音色对照](voice-results.md)。本页保留 3.2.0 的历史记录。
 
 [安装与回退](macos.md) · [测试步骤](apple-evaluation.md) · [权重清单及摘要](../streamvox/assets/apple-models.json) · [模型许可](model-licenses.md)
 

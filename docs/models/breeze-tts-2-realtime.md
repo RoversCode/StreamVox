@@ -14,11 +14,11 @@
 
 使用 macOS 15 或更高版本、原生 arm64 CPython 3.12 和支持 BF16 SIMD 的 Metal 设备。3.2.0 已集成推理和命令行工具。已安装的实时版模型可以复用。从公开的 3.1.2 wheel 或旧的独立扩展升级时，建议新建环境，避免同名文件冲突。
 
-从 [v3.3.0 Releases](https://github.com/RoversCode/StreamVox/releases/tag/v3.3.0) 下载 macOS arm64 wheel，在文件所在目录执行下列命令。若使用[仓库源码](../macos.md#安装)，完成环境准备后从下载命令开始。实时版权重约 3.99 GiB，可以直接下载，无须安装原版。最后一条命令会新建一个 WAV 文件。
+从 [v3.4.0 Releases](https://github.com/RoversCode/StreamVox/releases/tag/v3.4.0) 下载 macOS arm64 wheel，在文件所在目录执行下列命令。若使用[仓库源码](../macos.md#安装)，完成环境准备后从下载命令开始。实时版权重约 3.99 GiB，可以直接下载，无须安装原版。最后一条命令会新建一个 WAV 文件。
 
 ```sh
 uv venv --python 3.12
-uv pip install ./streamvox-3.3.0-cp312-none-macosx_15_0_arm64.whl
+uv pip install ./streamvox-3.4.0-cp312-none-macosx_15_0_arm64.whl
 .venv/bin/python -m streamvox.assets.download \
   --model breeze-tts-2-gguf --variant realtime --target "${STREAMVOX_HOME:-$HOME/.streamvox}/ckpts"
 .venv/bin/python -m streamvox.breeze_realtime say "我在听，接着说吧。" --wav demo.wav
