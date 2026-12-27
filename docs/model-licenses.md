@@ -10,7 +10,7 @@ StreamVox 自有代码采用 Apache-2.0。安装包（wheel）提供代码和原
 
 下表列出 SDK 注册名、官方来源、默认下载位置及权重的主要许可范围。前五行依据 2026-10-16 的来源核对记录，Breeze 依据固定检查点和 2026-11-06 的发布记录。部署时保存所选提交携带的完整许可文件，更换权重来源或提交后重新核对。
 
-| SDK 模型 | 原始来源与权利人 | 默认转换仓库 | 权重许可与商业范围 |
+| SDK 模型 | 原始来源与权利人 | 默认下载仓库 | 权重许可与商业范围 |
 | --- | --- | --- | --- |
 | `qwen3-tts-clone-0.6b-gguf` | [Qwen3-TTS](https://github.com/QwenLM/Qwen3-TTS)，Alibaba Cloud / Qwen Team | [ChengHee/qwen3-tts-clone-0.6b-gguf](https://modelscope.cn/models/ChengHee/qwen3-tts-clone-0.6b-gguf) | Apache-2.0，商业使用按完整条款履行义务。 |
 | `qwen3-tts-clone-1.7b-gguf` | [Qwen3-TTS](https://github.com/QwenLM/Qwen3-TTS)，Alibaba Cloud / Qwen Team | [ChengHee/qwen3-tts-clone-1.7b-gguf](https://modelscope.cn/models/ChengHee/qwen3-tts-clone-1.7b-gguf) | Apache-2.0，商业使用按完整条款履行义务。 |
@@ -18,6 +18,10 @@ StreamVox 自有代码采用 Apache-2.0。安装包（wheel）提供代码和原
 | `voxcpm2-gguf` | [VoxCPM2](https://huggingface.co/openbmb/VoxCPM2) / [VoxCPM](https://github.com/OpenBMB/VoxCPM)，OpenBMB | [ChengHee/voxcpm2-gguf](https://modelscope.cn/models/ChengHee/voxcpm2-gguf) | Apache-2.0，商业使用按完整条款履行义务。 |
 | `moss-tts-nano-onnx` | [MOSS-TTS-Nano](https://github.com/OpenMOSS/MOSS-TTS-Nano) / [100M 权重](https://huggingface.co/OpenMOSS-Team/MOSS-TTS-Nano-100M)，OpenMOSS Team、Fudan University、SII、MOSI | [ChengHee/moss-tts-nano-onnx](https://modelscope.cn/models/ChengHee/moss-tts-nano-onnx) | Apache-2.0，商业使用按完整条款履行义务。 |
 | `breeze-tts-2-gguf` | [BreezeBlue/breeze-tts-2](https://huggingface.co/BreezeBlue/breeze-tts-2/tree/3e28c5151381a722f1d8661b4118c298caa77aa4)，BreezeBlue | [ChengHee/Breeze-TTS-2-GGUF](https://www.modelscope.cn/models/ChengHee/Breeze-TTS-2-GGUF) | 模型权重、衍生模型及自托管输出仅供研究与非商业用途，完整条款见模型目录的 `MODEL_LICENSE`。 |
+| `zonos3-mini-gguf` | [Zyphra / ZONOS3-Mini](https://huggingface.co/Zyphra/ZONOS3-Mini) | [Zyphra/ZONOS3-Mini](https://modelscope.cn/models/Zyphra/ZONOS3-Mini) | Apache-2.0 |
+| `ming-3.0-tts-0.5b` | [inclusionAI / Ming 3.0 TTS](https://huggingface.co/inclusionAI/Ming-3.0-tts-0.5B) | [inclusionAI/Ming-3.0-tts-0.5B](https://modelscope.cn/models/inclusionAI/Ming-3.0-tts-0.5B) | MIT |
+
+ZONOS3-Mini 和 Ming 3.0 TTS 共用各自上游的原始权重，固定提交及文件摘要见[下载清单](../streamvox/assets/upstream.py)。
 
 ## Apple Silicon 模型变体
 

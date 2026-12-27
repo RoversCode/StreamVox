@@ -2,7 +2,9 @@
 
 [Breeze TTS 2 选型](breeze-tts-2.md) · [Mac 安装与设备要求](../macos.md) · [速度与音质实测](breeze-tts-2-realtime-results.md) · [ModelScope 权重](https://www.modelscope.cn/models/ChengHee/StreamVox-24k-Realtime-Apple)
 
-实时版适合在 Apple Silicon 上逐句对话。它和原版共用 `TTSEngine` 与参考音色格式，各自安装权重。两版都生成 16 个声学码本，解码为 24 kHz 单声道波形。实时版使用有损混合量化，可能改变发音、停顿和音色。跨语种克隆建议先对照原版试听。
+实时版适合在 Apple Silicon 上逐句对话。提交文字后，`TTSEngine` 会逐块返回合成语音，不接收麦克风音频流做实时变声。两版共用参考音色格式，都支持[声音设计、参考克隆、表演指导和副语言事件](breeze-tts-2.md#如何控制音色和表演)。
+
+两版各自安装权重，都生成 16 个声学码本，解码为 24 kHz 单声道波形。实时版使用有损混合量化，可能改变发音、停顿和音色。跨语种克隆建议先对照原版试听。
 
 **Derived from Breeze TTS 2 by BreezeBlue and licensed for research and non-commercial use only.** 权重及输出的使用范围见随模型提供的 `MODEL_LICENSE` 和 `NOTICE`。SDK 代码采用 Apache-2.0。
 
@@ -12,11 +14,11 @@
 
 使用 macOS 15 或更高版本、原生 arm64 CPython 3.12 和支持 BF16 SIMD 的 Metal 设备。3.2.0 已集成推理和命令行工具。已安装的实时版模型可以复用。从公开的 3.1.2 wheel 或旧的独立扩展升级时，建议新建环境，避免同名文件冲突。
 
-从 [v3.2.1 Releases](https://github.com/RoversCode/StreamVox/releases/tag/v3.2.1) 下载 macOS arm64 wheel，在文件所在目录执行下列命令。若使用[仓库源码](../macos.md#安装)，完成环境准备后从下载命令开始。实时版权重约 3.99 GiB，可以直接下载，无须安装原版。最后一条命令会新建一个 WAV 文件。
+从 [v3.3.0 Releases](https://github.com/RoversCode/StreamVox/releases/tag/v3.3.0) 下载 macOS arm64 wheel，在文件所在目录执行下列命令。若使用[仓库源码](../macos.md#安装)，完成环境准备后从下载命令开始。实时版权重约 3.99 GiB，可以直接下载，无须安装原版。最后一条命令会新建一个 WAV 文件。
 
 ```sh
 uv venv --python 3.12
-uv pip install ./streamvox-3.2.1-cp312-none-macosx_15_0_arm64.whl
+uv pip install ./streamvox-3.3.0-cp312-none-macosx_15_0_arm64.whl
 .venv/bin/python -m streamvox.assets.download \
   --model breeze-tts-2-gguf --variant realtime --target "${STREAMVOX_HOME:-$HOME/.streamvox}/ckpts"
 .venv/bin/python -m streamvox.breeze_realtime say "我在听，接着说吧。" --wav demo.wav

@@ -11,8 +11,8 @@ def test_release_is_readable_source_without_python_extension_abi():
     """原生 DLL 不应伪装成需要 CPython 扩展接口的模块。"""
     targets = list_targets()
     assert len(targets) == 1
-    assert targets[0].wheel_filename == "streamvox-3.2.1-cp312-none-win_amd64.whl"
-    assert targets[0].sdist_filename == "streamvox-3.2.1.tar.gz"
+    assert targets[0].wheel_filename == "streamvox-3.3.0-cp312-none-win_amd64.whl"
+    assert targets[0].sdist_filename == "streamvox-3.3.0.tar.gz"
 
 
 def test_source_archive_declares_documentation_evidence():
@@ -24,6 +24,8 @@ def test_source_archive_declares_documentation_evidence():
     project_root = Path(__file__).resolve().parents[1]
     declarations = (project_root / "MANIFEST.in").read_text(encoding="utf-8").splitlines()
 
+    assert "include tools/voice_cases.json" in declarations
+    assert "include docs/performance-voices-3.3.0.json" in declarations
     assert "include docs/performance-2.0.0.json" in declarations
     assert "include docs/performance-phase1.json" in declarations
     assert "include docs/performance-macos-3.2.0.json" in declarations
