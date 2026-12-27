@@ -4,9 +4,20 @@ StreamVox 是一个本地运行的 Python 流式语音合成（TTS）库。传�
 
 按模型选择 llama.cpp、ONNX Runtime、专用 CUDA 算子或 NumPy，Apple Silicon 支持 MLX 和 Metal。**推理无需 PyTorch**。首次按名称加载且本地没有对应模型时，SDK 从 ModelScope 下载并校验权重。模型就绪后可离线运行。
 
-**StreamVox 3.3.0** 新增 [ZONOS3-Mini](docs/models/zonos3-mini.md) 和 [Ming 3.0 TTS 0.5B](docs/models/ming-3.0-tts.md)。同一条参考录音可以配不同情绪，默认无需转写。两个模型都支持 Apple Silicon 上的 Metal 和 Windows 上的 NVIDIA CUDA，输出 44.1 kHz 音频。[查看两平台实测与音色对照](docs/voice-results.md)
+**3.4.0 新增完整参考和更多声音控制。** 想让同一个人换一种情绪，先试只取声纹。喜欢原录音的停顿和咬字，用 [ZONOS3 完整参考](docs/models/zonos3-mini.md#用自己的录音)。有准确转写，想让下一句接上前文，用 [Ming 续读](docs/models/ming-3.0-tts.md#用同一个音色对照)。**手边没有录音**，也可以直接听[预设和声音设计](#没有录音也能试听)。
 
-支持 CPython 3.12，适用于 Windows x64 和 [macOS 15+ Apple Silicon](docs/macos.md)。Linux x86_64 可从源码运行。两个平台的安装包和校验文件见 [v3.3.0 Releases](https://github.com/RoversCode/StreamVox/releases/tag/v3.3.0)。[从 2.x 或 3.x 升级](docs/migration-3.md) · [SDK 许可证](LICENSE) · [模型许可](docs/model-licenses.md)
+| 模型和用法 | Mac M5 首包 → 开口 | MLX 峰值 | Windows 4090 首包 → 开口 | 显存增量峰值 |
+| --- | ---: | ---: | ---: | ---: |
+| ZONOS3 · 只取声纹 | 85 → 176 ms | 2.00 GiB | 27 → 120 ms | 2.19 GiB |
+| ZONOS3 · 完整参考 | 84 → 176 ms | 3.11 GiB | 28 → 121 ms | 2.75 GiB |
+| Ming · 只取声纹 | 85 → 131 ms | 2.80 GiB | 19 → 61 ms | 3.11 GiB |
+| Ming · 录音加转写续读 | 110 → 254 ms | 3.08 GiB | 28 → 179 ms | 4.02 GiB |
+
+**首包相近，听见人声的时间可能差不少。** Mac 上只取声纹，两款模型都约 85 ms 拿到第一块音频，Ming 的开口中位数早了约 45 ms。生成长段落时，ZONOS3 在这两台机器上都更快。表中时间取音色准备好后的中位数，开口计入音频开头的静音。内存峰值包含建音色，磁盘上的模型大小另计。
+
+[建音色要等多久](#建一次音色要多久) · [Mac 首句、P95 和内存](#mac-首包与统一内存) · [Windows 首句、P95 和显存](#windows-首包与显存) · [逐句数据与复测](docs/voice-modes.md)
+
+支持 CPython 3.12，适用于 Windows x64 和 [macOS 15+ Apple Silicon](docs/macos.md)。Linux x86_64 可从源码运行。两个平台的安装包和校验文件见 [v3.4.0 Releases](https://github.com/RoversCode/StreamVox/releases/tag/v3.4.0)。[从 2.x 或 3.x 升级](docs/migration-3.md) · [SDK 许可证](LICENSE) · [模型许可](docs/model-licenses.md)
 
 ## 文档导航
 
@@ -16,7 +27,7 @@ StreamVox 是一个本地运行的 Python 流式语音合成（TTS）库。传�
 
 ## 模型怎么选
 
-**同一个音色换情绪**可以试试 `TTSEngine("ZONOS3")` 和 `TTSEngine("Ming-3.0-TTS")`。两者默认只用参考声纹，无需转写。ZONOS3 可以调耳语、语速和声音质感，Ming 支持自由指令、笑声、叹气和带转写的续读。[同一段录音的调用示例](docs/usage.md#用同一个音色换情绪)
+**同一个音色换情绪**　[ZONOS3-Mini](docs/models/zonos3-mini.md) 可以调耳语、语速和声音质感，还能混合两个声纹。[Ming 3.0 TTS 0.5B](docs/models/ming-3.0-tts.md) 可以写表演指令，在文字里放笑声、叹气等标签，也能说粤语和川渝方言。两者都能用一段录音建立角色，无需转写。[用同一条录音比较](docs/usage.md#用同一个音色换情绪)
 
 **对话先看首包，再看后续音频能否跟上播放。** 优先试 MOSS-TTS-Nano。需要多语言克隆时先试 Qwen3-TTS 0.6B，想用文字设计音色可用 VoxCPM2。在 Mac 上用 Breeze TTS 2 做对话时，建议对比原版和实时版。
 
@@ -27,8 +38,8 @@ StreamVox 是一个本地运行的 Python 流式语音合成（TTS）库。传�
 | [`qwen3-tts-clone-1.7b-gguf`](docs/models/qwen3-tts-clone.md) | 24 kHz | 多语言克隆，侧重音色还原 | 12 GiB | 4 GB 显存，6 GB 内存 | Apache-2.0 |
 | [`voxcpm2-gguf`](docs/models/voxcpm2.md) | 48 kHz | 文字设计音色、参考克隆、续写 | 8 GiB | 8 GB 显存，12 GB 内存 | Apache-2.0 |
 | [`breeze-tts-2-gguf`](docs/models/breeze-tts-2.md) | 24 kHz | 中英文克隆、声音设计、[表演指导与副语言事件](docs/models/breeze-tts-2.md#如何控制音色和表演) | 原版 12 GiB，实时版 8 GiB | 12 GB 显存，16 GB 内存 | 限研究与非商用 |
-| [`zonos3-mini-gguf`](docs/models/zonos3-mini.md) | 44.1 kHz | 声纹克隆、情绪、耳语、音色质感 | 16 GiB 实测 | RTX 4090 实测，支持 CPU | Apache-2.0 |
-| [`ming-3.0-tts-0.5b`](docs/models/ming-3.0-tts.md) | 44.1 kHz | 声纹克隆、续读、指令、副语言事件 | 16 GiB 实测 | RTX 4090 实测，支持 CPU | MIT |
+| [`zonos3-mini-gguf`](docs/models/zonos3-mini.md) | 44.1 kHz | 声纹、完整参考、预设、混声、耳语 | 16 GiB 实测 | RTX 4090 实测，支持 CPU | Apache-2.0 |
+| [`ming-3.0-tts-0.5b`](docs/models/ming-3.0-tts.md) | 44.1 kHz | 声纹、续读、内置角色、声音设计、副语言 | 16 GiB 实测 | RTX 4090 实测，支持 CPU | MIT |
 | [`s2-pro-4b-gguf`](docs/models/s2-pro.md) | 44.1 kHz | 多人对白、多参考音色、情绪标签 | 16 GiB | 12 GB 显存，8 GB 内存（默认上下文） | 限研究与非商用 |
 
 ZONOS3 和 Ming 直接使用上游固定版本的权重，表中列出两端的实测设备，尚未测定最低内存。其余模型的 Mac 列是 [SDK 推荐原生权重](streamvox/assets/apple-models.json)时要求的设备总内存，还需满足 Metal 工作集和特性要求。其余 Windows 配置供选型参考。**实际占用**见[分平台实测](#实测速度与资源占用)，模型用途与再分发限制见[模型许可](docs/model-licenses.md)。
@@ -54,25 +65,24 @@ with TTSEngine(model="breeze-tts-2-gguf", variant="realtime") as engine:
 
 ## 实测速度与资源占用
 
-### ZONOS3 和 Ming 的首包与流式速度
+### 建一次音色要多久
 
-在 Apple M5 和 Windows RTX 4090 上，每个模型各跑 40 条。输入包含两种参考音色、情绪切换、短句和长句。首包是第一块可播放 PCM 到达的时间，开口估计还计入了录音开头的静音。总 RTF 等于总合成耗时除以总音频时长，越低越快。
+首次打开引擎、创建音色和每次合成会分别花时间。以下使用本地已有权重，录音长 7.52 秒。创建时间取两次测量的平均值，包含这次用到的额外权重校验和编码，不含网络下载。
 
-| 平台 | 模型 | 首包中位数 | 开口估计中位数 | 总 RTF |
-| --- | --- | ---: | ---: | ---: |
-| Windows RTX 4090 | ZONOS3 | 27 ms | 120 ms | 0.039 |
-| Windows RTX 4090 | Ming | 23 ms | 193 ms | 0.099 |
-| Mac M5，两轮 | ZONOS3 | 97–300 ms | 198–407 ms | 0.146–0.365 |
-| Mac M5，两轮 | Ming | 94–191 ms | 274–438 ms | 0.448–0.849 |
+| 模型和用法 | Mac 建音色 | Windows 建音色 | Mac 合成期间 MLX 峰值 | Windows 合成期间显存增量 |
+| --- | ---: | ---: | ---: | ---: |
+| ZONOS3 · 只取声纹 | 0.23 s | 0.052 s | 1.66 GiB | 2.19 GiB |
+| ZONOS3 · 完整参考 | 5.97 s | 4.95 s | 1.68 GiB | 2.20 GiB |
+| Ming · 只取声纹 | 0.18 s | 0.073 s | 2.80 GiB | 3.11 GiB |
+| Ming · 续读 | 0.33 s | 0.49 s | 2.91 GiB | 4.02 GiB |
 
-Windows 两组都没有累计供音缺口超过 80 ms 的请求。Mac 上 Ming 在系统负载较高的一轮有 18 条超过该阈值，另一轮为 0 条。Mac 两轮的波形逐样本一致。接入实时对话时请连同其他常驻模型一起测试。
+**常用的声音建议建好后保存。** ZONOS3 自录音频的完整参考首次另下约 5.20 GiB 编码器。把参考码存进音色包，下次可直接用，合成时也不用让这两份编码器常驻。只用预设或声纹无需下载它们。Ming 的续读编码器包含在基础模型里。[保存和切换示例](docs/models/zonos3-mini.md#用自己的录音)
 
-[逐条数据、计时口径与音质检查](docs/voice-results.md) · [复测脚本](tools/benchmark_voices.py)
+### 首包有多快，什么时候能听见声音
 
-### 3.2.0 已有模型的实测口径
+下方两张大表采用相同的 7.52 秒合成参考音和 20 句中文，沿用同一份[计时代码](tools/apple_eval/generate.py)。ZONOS3 和 Ming 用 3.4.0 发布候选源码实测，ZONOS3 默认等齐 10 层码本，Ming 保留 10 步流匹配。其他模型保留 [3.2.0 正式包](https://github.com/RoversCode/StreamVox/releases/tag/v3.2.0) 的实测结果。每种配置分别用种子 42 和 2026 启动独立进程。
 
-以下跨平台表格保留 [StreamVox 3.2.0 正式包](https://github.com/RoversCode/StreamVox/releases/tag/v3.2.0) 的实测结果。两台机器使用同一份 7.52 秒的合成参考音、转写、中文语料和[计时代码](tools/apple_eval/generate.py)。每种配置统计两轮完整测量，每轮启动独立进程，随机种子依次为 42 和 2026，第二轮倒序测模型。两边的权重、声码器和分包策略不同，结果反映整套配置的表现。
-
+- **开口估计**在首包耗时上加上音频中振幅首次超过满幅 1% 前的静音。未计入播放器缓冲、网络和音频设备延迟。
 - **首包延迟**从调用 `stream()` 到收到第一块非空 PCM。每轮在模型和音色就绪后测同一句，表中按顺序列出两次首句延迟。再各测 20 句，合并 40 次热请求，报告中位数（P50）和第 95 百分位（P95）。下载、初始化和音色准备另计。
 - **首包可播**是第一块 PCM 自身的音频时长，取热请求中位数。首包可能包含静音，播放器也可能预先缓冲，实际听到声音会更晚。
 - **总 RTF** 是 40 次热请求的合成总耗时除以输出音频总时长，越低越快。**缺口**统计首包立即起播时，预计累计缺音超过 80 ms 的请求数。[实时对话标准](docs/usage.md#测量首包与连续性)要求总 RTF 小于 1，且 40 句中至多 2 句超过缺口阈值。
@@ -83,6 +93,10 @@ Windows 两组都没有累计供音缺口超过 80 ms 的请求。Mac 上 Ming �
 
 | 模型 | 首包可播 ms | 首句首包 ms | 热首包 P50 / P95 ms | 总 RTF ↓ | 缺口 | MLX 峰值 GiB | 整机 GPU 内存峰值 GiB |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| ZONOS3 · 声纹 | 212 | 102 / 90 | 85 / 88 | 0.110 | 0 / 40 | 2.00 | 2.32 |
+| ZONOS3 · 完整参考 | 192 | 298 / 267 | 84 / 90 | 0.111 | 0 / 40 | 3.11 | 2.36 |
+| Ming · 声纹 | 90 | 130 / 137 | 85 / 95 | 0.419 | 0 / 40 | 2.80 | 2.75 |
+| Ming · 续读 | 90 | 261 / 187 | 110 / 162 | 0.465 | 0 / 40 | 3.08 | 3.58 |
 | MOSS-TTS-Nano | 80 | 343 / 160 | 23 / 112 | 0.148 | 0 / 40 | 0.61 | 4.97 |
 | Qwen3-TTS 0.6B | 160 | 209 / 110 | 85 / 145 | 0.529 | 0 / 40 | 1.71 | 7.24 |
 | Qwen3-TTS 1.7B | 160 | 179 / 177 | 130 / 216 | 0.825 | 13 / 40 | 3.16 | 8.80 |
@@ -91,8 +105,9 @@ Windows 两组都没有累计供音缺口超过 80 ms 的请求。Mac 上 Ming �
 | Breeze 原版 | 80 | 168 / 398 | 350 / 1316 | 1.920 | 40 / 40 | 5.41 | 8.37 |
 | S2-Pro 4B | 46.4 | 217 / 18,425 | 147 / 934 | 2.189 | 40 / 40 | 6.59 | 9.20 |
 
-本轮 **MOSS、Qwen 0.6B 和 VoxCPM2** 达到 [SDK 的实时对话标准](docs/usage.md#测量首包与连续性)。Qwen 1.7B 和 Breeze 实时版平均快于播放，部分句子仍需缓冲。Breeze 原版和 S2-Pro 建议预合成。
+本轮 **ZONOS3、Ming、MOSS、Qwen 0.6B 和 VoxCPM2** 达到 [SDK 的实时对话标准](docs/usage.md#测量首包与连续性)。Qwen 1.7B 和 Breeze 实时版平均快于播放，部分句子仍需缓冲。Breeze 原版和 S2-Pro 建议预合成。
 
+- 上表中两款新模型的 40 条热请求都跟上了播放。另一次[多音色与情绪测试](docs/voice-results.md)中，M5 在系统繁忙时跑 Ming 有 18/40 句跟不上。做本地语音助手时，建议连同识别和对话模型一起测。
 - S2-Pro 第二轮首句等了 **18.4 秒**才拿到第一包。该次等待发生在音色准备完成后，两次启动不足以估计复现概率。
 - **统一内存**由 CPU 和 GPU 共享。MLX 列是分配器峰值，整机 GPU 列还包括其他应用，两列有重叠，不能相加。详见[启动、进程内存与 GPU 功耗](docs/apple-results.md#320-正式包)和[逐句数据](docs/performance-macos-3.2.0.json)。
 
@@ -119,6 +134,10 @@ Windows 两组都没有累计供音缺口超过 80 ms 的请求。Mac 上 Ming �
 
 | 模型与配置 | 首包可播 ms | 首句首包 ms | 热首包 P50 / P95 ms | 总 RTF ↓ | 缺口 | 工作集 GiB | 显存增量 GiB |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| ZONOS3 · 声纹 | 202 | 30.1 / 30.0 | 27.3 / 29.4 | 0.035 | 0 / 40 | 1.21 | 2.19 |
+| ZONOS3 · 完整参考 | 197 | 43.7 / 42.3 | 27.8 / 32.1 | 0.035 | 0 / 40 | 1.21 | 2.75 |
+| Ming · 声纹 | 90 | 25.1 / 25.1 | 19.2 / 19.4 | 0.095 | 0 / 40 | 2.38 | 3.11 |
+| Ming · 续读 | 90 | 34.8 / 36.0 | 27.9 / 28.6 | 0.103 | 0 / 40 | 3.17 | 4.02 |
 | MOSS-TTS-Nano · CUDA | 80 | 46.3 / 41.2 | 27.9 / 30.5 | 0.115 | 0 / 40 | 1.31 | 1.39 |
 | MOSS-TTS-Nano · CPU | 80 | 111.3 / 110.4 | 36.5 / 41.0 | 0.171 | 0 / 40 | 1.24 | — |
 | Qwen 0.6B · 12 帧 | 640 | 210.0 / 191.0 | 195.4 / 201.2 | 0.178 | 0 / 40 | 2.58 | 1.55 |
@@ -128,7 +147,7 @@ Windows 两组都没有累计供音缺口超过 80 ms 的请求。Mac 上 Ming �
 | Breeze · 优化包 | 160 | 89.9 / 73.4 | 70.4 / 93.2 | 0.329 | 0 / 40 | 3.65 | 5.05 |
 | S2-Pro 4B · 默认 | 278.6 | 156.3 / 160.0 | 118.9 / 133.1 | 0.355 | 40 / 40 | 6.53 | 9.58 |
 
-本轮默认分包下，**MOSS、Qwen 两个规格、VoxCPM2 和 Breeze 两个版本**均达到上述实时对话标准。MOSS 在 CPU 上也通过，热首包中位数为 36.5 ms。
+本轮默认分包下，**ZONOS3、Ming、MOSS、Qwen 两个规格、VoxCPM2 和 Breeze 两个版本**均达到上述实时对话标准。MOSS 在 CPU 上也通过，热首包中位数为 36.5 ms。
 
 - **工作集**是 Windows 进程占用的物理内存峰值。**显存增量**是整卡相对模型加载前的峰值增量。两者各取两轮中的较大值。Mac 的统一内存与这里的独立显存不能直接换算。
 - **S2-Pro** 首包中位数 118.9 ms，首包可播约 279 ms，第二包却要再等约 647 ms。按实测时序推算，等第二包再播可将超阈值缺口从 40 句降至 0 句，代价是从请求到起播约需 768 ms（中位数）。换参考音后请复测。
@@ -177,11 +196,11 @@ Windows 两组都没有累计供音缺口超过 80 ms 的请求。Mac 上 Ming �
 
 ### macOS（Apple Silicon）
 
-从 [v3.3.0 Releases](https://github.com/RoversCode/StreamVox/releases/tag/v3.3.0) 下载 arm64 安装包，在文件所在目录用原生 CPython 3.12 执行以下命令。也可[直接运行源码](docs/macos.md#安装)。
+从 [v3.4.0 Releases](https://github.com/RoversCode/StreamVox/releases/tag/v3.4.0) 下载 arm64 安装包，在文件所在目录用原生 CPython 3.12 执行以下命令。也可[直接运行源码](docs/macos.md#安装)。
 
 ```sh
 uv venv --python 3.12
-uv pip install ./streamvox-3.3.0-cp312-none-macosx_15_0_arm64.whl
+uv pip install ./streamvox-3.4.0-cp312-none-macosx_15_0_arm64.whl
 source .venv/bin/activate
 ```
 
@@ -198,16 +217,16 @@ uv venv --python 3.12 --managed-python
 .\.venv\Scripts\Activate.ps1
 ```
 
-从 [v3.3.0 Releases](https://github.com/RoversCode/StreamVox/releases/tag/v3.3.0) 下载 `streamvox-3.3.0-cp312-none-win_amd64.whl`，按你的硬件选一条命令安装。
+从 [v3.4.0 Releases](https://github.com/RoversCode/StreamVox/releases/tag/v3.4.0) 下载 `streamvox-3.4.0-cp312-none-win_amd64.whl`，按你的硬件选一条命令安装。
 
 | 硬件环境 | 安装命令 |
 | --- | --- |
-| 纯 CPU | `uv pip install "./streamvox-3.3.0-cp312-none-win_amd64.whl[cpu]"` |
-| AMD / Intel 显卡或核显（DirectML） | `uv pip install "./streamvox-3.3.0-cp312-none-win_amd64.whl[directml]"` |
-| NVIDIA 显卡（全 CUDA，推荐） | `uv pip install "./streamvox-3.3.0-cp312-none-win_amd64.whl[onnx-cuda,llama-cuda]"` |
-| NVIDIA 显卡（ONNX 走 DirectML，语言模型走 CUDA） | `uv pip install "./streamvox-3.3.0-cp312-none-win_amd64.whl[directml,llama-cuda]"` |
+| 纯 CPU | `uv pip install "./streamvox-3.4.0-cp312-none-win_amd64.whl[cpu]"` |
+| AMD / Intel 显卡或核显（DirectML） | `uv pip install "./streamvox-3.4.0-cp312-none-win_amd64.whl[directml]"` |
+| NVIDIA 显卡（全 CUDA，推荐） | `uv pip install "./streamvox-3.4.0-cp312-none-win_amd64.whl[onnx-cuda,llama-cuda]"` |
+| NVIDIA 显卡（ONNX 走 DirectML，语言模型走 CUDA） | `uv pip install "./streamvox-3.4.0-cp312-none-win_amd64.whl[directml,llama-cuda]"` |
 
-只使用 **ZONOS3 或 Ming** 时，在 NVIDIA 机器上安装 `uv pip install "./streamvox-3.3.0-cp312-none-win_amd64.whl[onnx-cuda]"` 即可。两者直接调用 CUDA、cuBLAS 和 NVRTC。无需安装 PyTorch、llama.cpp 或单独的 CUDA Toolkit。没有可用的 CUDA 运行库时，`device="auto"` 使用 CPU。用 `device="gpu"` 可要求必须使用 GPU。
+只使用 **ZONOS3 或 Ming** 时，在 NVIDIA 机器上安装 `uv pip install "./streamvox-3.4.0-cp312-none-win_amd64.whl[onnx-cuda]"` 即可。两者直接调用 CUDA、cuBLAS 和 NVRTC。无需安装 PyTorch、llama.cpp 或单独的 CUDA Toolkit。没有可用的 CUDA 运行库时，`device="auto"` 使用 CPU。用 `device="gpu"` 可要求必须使用 GPU。
 
 > `cpu`、`directml`、`onnx-cuda` 对应不同的 ONNX Runtime 安装包，同一环境只能三选一；`llama-cuda` 可与任意一组搭配。
 
@@ -242,6 +261,31 @@ export LD_LIBRARY_PATH="$PWD/streamvox/bin${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 Linux 下启用 Vulkan 或自编译 CUDA 共享库的步骤见 [构建与测试](docs/development.md#linux-源码环境)。
 
 ## 快速开始
+
+### 没有录音也能试听
+
+安装后运行这段 Python，当前目录会生成两个 WAV。第一个用 ZONOS3 的中文预设，第二个让 Ming 根据文字设计声音。初次运行会下载基础权重。
+
+```python
+import soundfile as sf
+from streamvox import TTSEngine
+
+line = "你来得正好，窗边还给你留着一个位子。"
+for model, options in [
+    ("ZONOS3", {"preset": "Meilin", "mode": "reference"}),
+    ("Ming-3.0-TTS", {"task": "VOICE_DESIGN", "controls": {"style": "温暖、沉稳的青年男声，像在和老朋友聊天。"}}),
+]:
+    with TTSEngine(model) as engine:
+        (audio,) = engine.stream(line, stream=False, seed=42, **options)
+        sf.write(f"{model}.wav", audio, engine.sample_rate)
+```
+
+想边生成边播，去掉 `stream=False`，用 `for chunk in engine.stream(...)` 逐块接收 PCM。也可以在仓库根目录用示例命令直接试。
+
+```bash
+python -m example.synthesize --model ZONOS3 --preset Meilin --mode reference --text "我给你留了个座位。" --output preset.wav
+python -m example.synthesize --model Ming-3.0-TTS --task FREEFORM --instruction "声音轻一点，像是怕把人吵醒。" --text "我们明天再说吧。" --output quiet.wav
+```
 
 ### 1. 用参考音频克隆声音（Qwen3-TTS）
 

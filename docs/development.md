@@ -2,7 +2,7 @@
 
 [返回 README](../README.md) · [使用文档](usage.md) · [模型适配](model-adapter-guide.md)
 
-StreamVox 3.3.0 提供 Windows x64 和 macOS 15+ arm64 的 CPython 3.12 wheel。Windows 归档携带 DLL，Mac 归档携带支持 Metal 的 llama.cpp 动态库。自有 Python 模块以可读源码分发。源码发行包（sdist）含 Windows 运行库，Linux x86_64 请从 Git 仓库配合 Linux 共享库运行。
+StreamVox 3.4.0 提供 Windows x64 和 macOS 15+ arm64 的 CPython 3.12 wheel。Windows 归档携带 DLL，Mac 归档携带支持 Metal 的 llama.cpp 动态库。自有 Python 模块以可读源码分发。源码发行包（sdist）含 Windows 运行库，Linux x86_64 请从 Git 仓库配合 Linux 共享库运行。
 
 [开发环境](#macos-开发环境) · [测试命令](#测试矩阵与验证命令) · [模型资源测试](#模型资源测试) · [发行构建](#发行构建) · [模型仓库维护](modelscope-hub-cheatsheet.md)
 
@@ -143,7 +143,7 @@ uv run --no-sync python -m pytest tests/test_backends_layer.py tests/test_core_n
 
 # 七个模型家族与离线资产转换工具单测
 uv run --no-sync python -m pytest tests/test_family_qwen3.py tests/test_qwen_cuda_capture.py tests/test_family_s2_pro.py tests/test_family_breeze.py tests/test_family_voxcpm2.py tests/test_family_moss.py tests/test_convert_assets.py -q
-uv run --no-sync python -m pytest tests/test_embedding_families.py tests/test_ming_stages.py tests/test_zonos3_stages.py tests/test_voice_cuda.py tests/test_upstream_checkpoints.py -q
+uv run --no-sync python -m pytest tests/test_embedding_families.py tests/test_ming_stages.py tests/test_zonos3_stages.py tests/test_zonos3_reference.py tests/test_voice_benchmark.py tests/test_voice_cuda.py tests/test_upstream_checkpoints.py -q
 ```
 
 各测试分组的覆盖范围：
@@ -166,7 +166,9 @@ uv run --no-sync python tools/benchmark_streamvox_models.py --help
 
 ### 声纹模型的真机测试
 
-先下载 [ZONOS3](models/zonos3-mini.md) 和 [Ming](models/ming-3.0-tts.md) 的固定权重。两个平台都可用环境变量 `STREAMVOX_TEST_VOICE_WAV` 指向本地参考录音，`STREAMVOX_TEST_VOICE_TEXT` 提供准确转写，再运行 `python -m pytest tests/test_embedding_real.py -q`。测试会禁止网络连接，覆盖音色重载、中途取消、切换情绪、整句和流式结果一致性、Ming 续读。
+先下载 [ZONOS3](models/zonos3-mini.md) 和 [Ming](models/ming-3.0-tts.md) 的固定权重。两个平台都可用环境变量 `STREAMVOX_TEST_VOICE_WAV` 指向本地参考录音，`STREAMVOX_TEST_VOICE_TEXT` 提供准确转写，再运行 `python -m pytest tests/test_embedding_real.py -q`。测试会禁止网络连接，覆盖音色重载、中途取消、切换情绪、整句和流式结果一致性、Ming 续读与任务切换。
+
+想复测完整参考，再将 `STREAMVOX_TEST_REFERENCE_BUNDLE` 设为已经安装的 ZONOS3 模型目录（含 `manifest.json`），预先装好[参考编码器和预设](models/zonos3-mini.md#离线安装)。这样会实际测试声纹和原声参考切换、混声、引导、解码上下文与提前解码。双平台的计时方法见[分模式实测](voice-modes.md#复测自己的录音)。
 
 在 Windows NVIDIA 隔离环境中启用 CUDA 数值对照。下面的变量仅供当前测试进程使用，限制 BLAS 线程是为了让 NumPy 对照耗时可控。
 

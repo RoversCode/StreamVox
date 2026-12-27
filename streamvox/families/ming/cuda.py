@@ -216,7 +216,14 @@ class CudaFlow(Flow):
         ops.install(
             lane,
             _FLOW_KERNELS,
-            ("prepare_flow", "update_flow", "prepare_project", "unpack_project", "dit_gelu", "dit_attention"),
+            (
+                "prepare_flow",
+                "update_flow",
+                "prepare_project",
+                "unpack_project",
+                "dit_gelu",
+                "dit_attention",
+            ),
         )
         w = weights.tensors
         for name in (_FLOW, _PROJECT):
@@ -290,7 +297,9 @@ class CudaFlow(Flow):
             ops.add(lane, y, x, bias=lane[p + "attn.to_out.0.bias"])
             ops.norm(lane, x, y, lane[p + "norm2.weight"])
             lane.linear(y, p + "mlp.ff.0.0.weight", hidden)
-            lane.kernel("dit_gelu", hidden.size // 256, 256, hidden, lane[p + "mlp.ff.0.0.bias"], hidden.size)
+            lane.kernel(
+                "dit_gelu", hidden.size // 256, 256, hidden, lane[p + "mlp.ff.0.0.bias"], hidden.size
+            )
             lane.linear(hidden, p + "mlp.ff.2.weight", y)
             ops.add(lane, y, x, bias=lane[p + "mlp.ff.2.bias"])
         ops.norm(lane, x, y, lane[name + ".final_layer.norm_final.weight"])
@@ -411,6 +420,7 @@ class CudaMing(MingNetwork):
         super().__init__(root, False, n_ctx)
         self.lane = device.main
         compact = device.precision.value != "strict_fp32"
+        self.compact = compact
         self.backbone = CudaQwen(device.main, self.w.tensors, "model.model", compact=compact)
         self.flow = CudaFlow(self.w, device.main, compact=compact)
         self.vocoder = CudaMingVocoder(self.w, device.codec)
@@ -419,7 +429,7 @@ class CudaMing(MingNetwork):
     def _prompt_transformer(self, prefix, x, layers=24):
         if prefix not in self._encoders:
             self._encoders[prefix] = CudaQwen(
-                self.lane, self.w.tensors, prefix, layers=layers, window=64, compact=False
+                self.lane, self.w.tensors, prefix, layers=layers, window=64, compact=self.compact
             )
         return self._encoders[prefix](x, {})
 

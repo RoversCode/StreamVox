@@ -123,6 +123,14 @@ class ZonosVocoder:
         self.head = IstftHeadStream(*self.head_args)
         self.resampler = ResamplerStream(*self.resample_args)
         self.history, self.kv = {}, {}
+        self.context_frames = self.context_remaining = 0
+        codes = (initial_state or {}).get("context")
+        if codes is not None:
+            # 只预热声码器，右侧延迟造成的参考音尾部也从后续 PCM 中排除。
+            self.context_frames = len(codes)
+            self.context_remaining = self.context_frames * 2940
+            for index in range(0, len(codes), 32):
+                self.context_remaining -= len(self._decode(codes[index : index + 32], index))
 
     def _linear(self, p, x):
         x = self.ops.matmul(x, self.matrices[p + ".weight"])
@@ -183,9 +191,16 @@ class ZonosVocoder:
         for b in range(self.sem_depth):
             x = self._convnext(f"sem_head.{b}", x)
         x = self._linear("sem_head.out", x)
+        partial = np.any(codes[:, 1:] < 0)
         for i in range(9):
-            x = x + self.tables[f"res.{i}.table"][ids[:, i + 1]]
+            row = self.tables[f"res.{i}.table"][ids[:, i + 1]]
+            if partial:
+                row = self.xp.where(ids[:, i + 1 : i + 2] >= 0, row, 0.0)
+            x = x + row
         x = x + self.tables["res.bias"]
+        if partial:
+            biases = self.xp.stack([self.tables[f"res.{i}.bias"].reshape(-1) for i in range(9)])
+            x = x - (ids[:, 1:] < 0).astype(self.xp.float32) @ biases
         for idx, (heads, layers, context, patch, out) in enumerate(self.stages):
             p = f"stage.{idx}"
             x = self._linear(p + ".in", x)
@@ -206,11 +221,25 @@ class ZonosVocoder:
 
     def decode_chunk(self, codes_or_latent, *, frame_offset, is_final=False):
         codes = codes_or_latent
-        if codes.ndim != 2 or codes.shape[1] != 10 or np.any(codes < 0) or np.any(codes >= 4096):
+        if (
+            codes.ndim != 2
+            or codes.shape[1] != 10
+            or np.any(codes[:, 0] < 0)
+            or np.any(codes < -1)
+            or np.any(codes >= 4096)
+        ):
             raise ValueError("ZONOS3 需要形状为 [帧数, 10] 的有效声学码")
-        pcm = self._decode(codes, frame_offset) if len(codes) else np.empty(0, np.float32)
+        pcm = (
+            self._decode(codes, frame_offset + self.context_frames)
+            if len(codes)
+            else np.empty(0, np.float32)
+        )
         if is_final:
             pcm = np.concatenate([pcm, self.resampler.push(self.head.flush()), self.resampler.flush()])
+        if self.context_remaining:
+            skip = min(len(pcm), self.context_remaining)
+            self.context_remaining -= skip
+            pcm = pcm[skip:]
         audio = output_pcm(pcm, self.gain)
         return self.trim.push(audio, is_final) if self.trim else audio
 

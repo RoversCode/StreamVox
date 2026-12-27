@@ -108,3 +108,37 @@ class Undelay:
         if index < 0 or (self.end is not None and index >= self.end):
             return None
         return np.array([line[i] for i, line in enumerate(self.rows)], dtype=np.int32)
+
+
+class PartialFrames:
+    """前 k 个码本齐备后即可解码。首包使用当时所有已知列，之后可切回完整帧。"""
+
+    def __init__(self, rows, *, codebooks, first, first_only):
+        self.data = np.full((rows, CODEBOOKS), -1, np.int32)
+        self.columns = np.arange(CODEBOOKS)
+        self.count = self.emitted = 0
+        self.limit = rows
+        self.codebooks, self.first, self.first_only = codebooks, first, first_only
+        self.finished = False
+
+    def push(self, row):
+        i = self.count
+        self.count += 1
+        cols = self.columns[: i + 1]
+        ids = row[: len(cols)]
+        for stop in np.flatnonzero(ids == EOS):
+            self.limit = min(self.limit, i - int(stop))
+        self.data[i - cols, cols] = np.where(ids < EOS, ids, -1)
+        k = CODEBOOKS if self.emitted and self.first_only else self.codebooks
+        ready = min(self.count + 1 - k, self.limit)
+        if not self.emitted and ready < min(self.first, self.limit):
+            return ()
+        if ready <= self.emitted:
+            self.finished = self.emitted >= self.limit
+            return ()
+        values = self.data[self.emitted : ready].copy()
+        if np.any(values[:, 0] < 0):
+            raise ValueError("语义码本缺失")
+        self.emitted = ready
+        self.finished = ready >= self.limit
+        return values

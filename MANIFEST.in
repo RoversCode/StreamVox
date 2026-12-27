@@ -7,6 +7,7 @@ recursive-include tests *.py
 recursive-include tools *.py
 include tools/voice_cases.json
 include docs/performance-voices-3.3.0.json
+include docs/performance-voice-modes-3.4.0.json
 include tools/breeze_reference/requirements.txt
 include docs/performance-2.0.0.json
 include docs/performance-phase1.json

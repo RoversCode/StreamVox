@@ -34,9 +34,9 @@ S2-Pro 的 [Fish Audio Research License](third_party/licenses/s2-pro-model.txt) 
 
 ## ZONOS3-Mini 与 Ming 3.0 TTS
 
-ZONOS3-Mini 的 GGUF 读取、声纹网络、主干与流式声码器适配自 [Zyphra/ZONOS3-Mini](https://github.com/Zyphra/ZONOS3-Mini/tree/9d9dfaae33f8b8303f22966e7b047fb976f261b2)，保留 [Zyphra MIT 声明](third_party/licenses/zonos3-mini-MIT.txt)。Gated DeltaNet 的 Metal 内核另含 [Apple MLX LM 的 MIT 声明](third_party/licenses/mlx-lm-MIT.txt)。
+ZONOS3-Mini 的 GGUF 读取、声纹网络、原声参考编码器、主干、引导与流式声码器适配自 [Zyphra/ZONOS3-Mini](https://github.com/Zyphra/ZONOS3-Mini/tree/9d9dfaae33f8b8303f22966e7b047fb976f261b2)，保留 [Zyphra MIT 声明](third_party/licenses/zonos3-mini-MIT.txt)。Gated DeltaNet 的 Metal 内核另含 [Apple MLX LM 的 MIT 声明](third_party/licenses/mlx-lm-MIT.txt)。
 
-Ming 3.0 TTS 0.5B 的提示格式、流匹配和音频 VAE 参考 [inclusionAI/Ming-3.0-tts](https://github.com/inclusionAI/Ming-3.0-tts/tree/c88c023ea6ccc08fd1e7a1d289cb6246c21deff1) （[inclusionAI MIT 声明](third_party/licenses/ming-3.0-tts-MIT.txt)）和 [mlx-audio 0.6.13](https://pypi.org/project/mlx-audio/0.6.13/)，保留 [mlx-audio MIT 声明](third_party/licenses/mlx-audio-MIT.txt)。SDK 不需要安装这两个上游推理包。
+Ming 3.0 TTS 0.5B 的提示格式、任务控制、尾静音处理、流匹配和音频 VAE 参考 [inclusionAI/Ming-3.0-tts](https://github.com/inclusionAI/Ming-3.0-tts/tree/c88c023ea6ccc08fd1e7a1d289cb6246c21deff1) （[inclusionAI MIT 声明](third_party/licenses/ming-3.0-tts-MIT.txt)）和 [mlx-audio 0.6.13](https://pypi.org/project/mlx-audio/0.6.13/)，保留 [mlx-audio MIT 声明](third_party/licenses/mlx-audio-MIT.txt)。SDK 不需要安装这两个上游推理包。
 
 ## Breeze TTS 2 派生运算
 

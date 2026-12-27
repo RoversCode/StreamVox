@@ -72,6 +72,8 @@ def download_model(
     expected_manifest_sha256: str | None = None,
     variant: str = "auto",
     local_snapshot: str | Path | None = None,
+    include_reference_encoder: bool = False,
+    include_presets: bool = False,
 ) -> DownloadResult:
     """下载 StreamVox 模型 bundle，全量校验后原子发布至目标目录。
 
@@ -86,6 +88,8 @@ def download_model(
         expected_manifest_sha256: 固定版本下载使用的预期远端清单 64 位 SHA256。
         variant: auto 按设备选择，original 明确使用原版，apple 固定 Mac 检查点，realtime 单独安装特化版，universal 恢复通用包。
         local_snapshot: 已预下载的 Apple 模型或原始 ZONOS3 / Ming 模型目录，仅安装 SDK 固定的文件。
+        include_reference_encoder: 为 ZONOS3 预取原声参考编码器，约 5.20 GiB。
+        include_presets: 为 ZONOS3 预取全部预设声纹和参考码，不下载原始录音。
 
     Returns:
         返回 `DownloadResult`，包含发布后的目录与运行资产路径列表。
@@ -103,6 +107,10 @@ def download_model(
     from . import upstream
 
     model = canonical_model_id(model)
+    if not isinstance(include_reference_encoder, bool) or not isinstance(include_presets, bool):
+        raise TypeError("可选下载开关必须是布尔值")
+    if (include_presets or include_reference_encoder) and model != "zonos3-mini-gguf":
+        raise ValueError("原声参考编码器和预设下载仅适用于 ZONOS3")
     if model in upstream.FILES:
         if variant not in {"auto", "original", "universal"}:
             raise ValueError(f"模型 {model} 不支持版本 {variant}")
@@ -149,12 +157,39 @@ def download_model(
     download_cache_dir.mkdir(parents=True, exist_ok=True)
 
     lock = installation(download_cache_dir, lambda: _check_cancelled(cancel_event)) if pin else nullcontext()
+    extras = include_reference_encoder or include_presets
+
+    def base_progress(event):
+        if not extras or event.phase != "complete":
+            _emit_progress(progress_callback, event)
+
     with lock:
-        return _install(
+        result = _install(
             model=model, target_dir=target_dir, pin=pin, download_cache_dir=download_cache_dir, repo_id=repo_id,
-            progress_callback=progress_callback, cancel_event=cancel_event, revision=revision,
-            expected_manifest_sha256=expected_manifest_sha256, local_snapshot=local_snapshot,
+            progress_callback=base_progress if extras else progress_callback, cancel_event=cancel_event,
+            revision=revision, expected_manifest_sha256=expected_manifest_sha256, local_snapshot=local_snapshot,
         )
+        if extras:
+            from .zonos3 import ENCODERS, FILES, ensure
+
+            names = list(ENCODERS) if include_reference_encoder else []
+            if include_presets:
+                names.extend(n for n in FILES if n not in ENCODERS)
+
+            def report(done, total, name, files, count):
+                _emit_progress(
+                    progress_callback, DownloadProgress(model, "optional", done, total, name, files, count)
+                )
+
+            result.downloaded_files.extend(
+                ensure(
+                    result.target_dir / "ckpt", names, local_snapshot=local_snapshot,
+                    check=lambda: _check_cancelled(cancel_event), report=report,
+                )
+            )
+            total = pin["size_bytes"] + sum(FILES[name][0] for name in names)
+            _emit_progress(progress_callback, DownloadProgress(model, "complete", total, total))
+        return result
 
 
 def _install(*, model, target_dir, pin, download_cache_dir, repo_id, progress_callback,
@@ -563,6 +598,8 @@ def build_parser() -> argparse.ArgumentParser:
         help="auto 按设备选择，original 选择原版，realtime 单独安装 Breeze 的 Apple Silicon 实时版。"
              "apple 和 universal 分别指定 Apple 原生包和通用包。",
     )
+    parser.add_argument("--include-reference-encoder", action="store_true", help="预取 ZONOS3 原声参考编码器（约 5.20 GiB）。")
+    parser.add_argument("--include-presets", action="store_true", help="预取 ZONOS3 的 27 个预设音色。")
     parser.add_argument("--expected-manifest-sha256")
     return parser
 
@@ -575,6 +612,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         source=args.source,
         target=args.target,
         local_snapshot=args.local_snapshot,
+        include_reference_encoder=args.include_reference_encoder,
+        include_presets=args.include_presets,
         revision=args.revision,
         variant=args.variant,
         expected_manifest_sha256=args.expected_manifest_sha256,

@@ -18,8 +18,11 @@ on:
       - "tests/test_voice_cuda.py"
       - "tests/test_voice_benchmark.py"
       - "tools/benchmark_voices.py"
+      - "tools/benchmark_voice_modes.py"
+      - "docs/performance-voice-modes-*.json"
       - "tools/voice_cases.json"
       - "tests/test_zonos3_stages.py"
+      - "tests/test_zonos3_reference.py"
       - "tests/test_ming_stages.py"
       - "tests/test_upstream_checkpoints.py"
       - "streamvox/backends/llama/runtime.py"
@@ -110,7 +113,8 @@ jobs:
           tests/test_llama_backend_selection.py tests/test_explicit_backend.py
           tests/test_no_torch_runtime.py tests/test_release_contract.py tests/test_qwen_cuda_capture.py
           tests/test_embedding_families.py tests/test_voice_cuda.py tests/test_upstream_checkpoints.py
-          tests/test_ming_stages.py tests/test_zonos3_stages.py tests/test_voice_benchmark.py
+          tests/test_ming_stages.py tests/test_zonos3_stages.py tests/test_zonos3_reference.py
+          tests/test_voice_benchmark.py
           tests/test_breeze_realtime.py::test_wav_cleanup_on_failed_generation
           tests/test_breeze_realtime.py::test_wav_cleanup_closes_file_before_unlink
           tests/test_breeze_realtime.py::test_wav_exclusive_creation_preserves_existing_output

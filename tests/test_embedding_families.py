@@ -206,7 +206,9 @@ def test_ming_does_not_queue_two_steady_chunks_before_second_packet(engine):
     policy = options["chunk_policy"]
     assert policy.second_chunk_frames <= 2
     assert tts.runtime.pipeline.max_inflight_chunks == 1
-    assert tts.family.normalize_synthesize_kwargs(chunk_frames=7)["chunk_policy"].second_chunk_frames is None
+    assert (
+        tts.family.normalize_synthesize_kwargs(chunk_frames=7)["chunk_policy"].second_chunk_frames is None
+    )
 
 
 @pytest.mark.parametrize("model", ["ZONOS3", "Ming-3.0-TTS"])
@@ -227,7 +229,205 @@ def test_example_accepts_voice_vector_without_transcript(monkeypatch, tmp_path, 
         raise RuntimeError("args accepted")
 
     monkeypatch.setattr(streamvox, "TTSEngine", record_engine)
-    for args in [with_reference, []]:
+    native = (
+        ["--preset", "Meilin", "--mode", "reference"]
+        if model == "ZONOS3"
+        else ["--task", "FREEFORM", "--instruction", "像面对面聊天。"]
+    )
+    for args in [with_reference, [], native]:
         monkeypatch.setattr(sys, "argv", ["synthesize", "--model", model, "--text", "你好。", *args])
         with pytest.raises(RuntimeError, match="args accepted"):
             runpy.run_path(str(script), run_name="__main__")
+
+
+def test_precomputed_voice_uses_the_same_projection_and_rejects_conflicts(engine, tmp_path):
+    tts, net = engine
+    vec = np.arange(192, dtype="f")
+    path = tmp_path / "spk.npy"
+    np.save(path, vec[None])
+    for value in (path, vec):
+        list(tts.stream("今天周日。", speaker_embedding=value))
+        np.testing.assert_array_equal(net.seen[-1][1], vec)
+    with pytest.raises(ValueError, match="speaker_embedding"):
+        next(tts.stream("你好", speaker_embedding=np.zeros(192)))
+    with pytest.raises(ValueError, match="speaker_embedding"):
+        next(
+            tts.stream("你好", prompt_audio_data=vec, prompt_audio_sample_rate=44100, speaker_embedding=vec)
+        )
+
+
+def test_native_ming_prompt_routes(engine):
+    tts, net = engine
+    if tts.model != MING:
+        return
+    voice = tts.create_voice(
+        "m", audio_data=np.sin(np.arange(44100)), sample_rate=44100, prompt_text="前文"
+    )
+    list(tts.stream("后文。", voice=voice, task="TTS", use_spk_emb=False))
+    assert net.seen[-1][1] is None and net.seen[-1][2].shape == (4, 64)
+    assert net.seen[-1][3] == "前文" and net.seen[-1][4]["speaker_slots"] == 0
+    list(tts.stream("后文。", voice=voice, task="TTS", use_spk_emb=True))
+    assert net.seen[-1][1].shape == (192,) and net.seen[-1][3] == "前文"
+    list(tts.stream("后文。", voice=voice, mode="embedding", task="TTS"))
+    assert net.seen[-1][3] is None
+    list(tts.stream("独白。", task="IP", preset="灵小柔", use_zero_spk_emb=True))
+    assert net.seen[-1][1] is None and net.seen[-1][4]["speaker_slots"] == 1
+    list(tts.stream("独白。", task="plain", use_spk_emb=False))
+    assert net.seen[-1][4]["speaker_slots"] == 0
+    with pytest.raises(ValueError, match="use_spk_emb"):
+        next(tts.stream("文本", use_spk_emb=True))
+    with pytest.raises(ValueError, match="use_zero_spk_emb"):
+        next(tts.stream("文本", voice=voice, use_zero_spk_emb=True))
+    net.seen.clear()
+    list(
+        tts.stream("第一句。第二句。", task="STYLE", controls={"style": "女生"}, min_length=1, max_length=4)
+    )
+    assert net.seen[0][1] is None and net.seen[1][1].shape == (192,)
+    assert net.seen[1][3] == "第一句。" and net.seen[1][2].shape == (4, 64)
+    list(tts.stream("不切。原文。", task="SEED", raw_text=True, max_length=2))
+    assert net.seen[-1][0] == "不切。原文。"
+
+
+def test_reference_bundles_are_portable_and_old_audio_is_encoded_once(engine, monkeypatch):
+    tts, net = engine
+    if tts.model != ZONOS:
+        return
+    calls = []
+    codes = np.arange(50, dtype=np.int32).reshape(5, 10)
+
+    def encode(self, runtime, pcm):
+        calls.append(len(pcm))
+        return codes
+
+    monkeypatch.setattr(type(tts.family), "encode_reference", encode)
+    audio = np.sin(np.arange(44100))
+    tts.create_voice("ref", audio_data=audio, sample_rate=44100, speaker_mode="reference")
+    tts.voices.clear_memory_cache()
+    saved = tts.get_voice("ref", include_references=False)
+    assert not saved.references and saved.prompt_meta["speaker_mode"] == "reference"
+    np.testing.assert_array_equal(saved.prompt_arrays["speaker_reference_codes"], codes)
+    for voice in ["ref", saved]:
+        list(tts.stream("你好。", voice=voice))
+        assert net.seen[-1][1] is None
+        np.testing.assert_array_equal(net.seen[-1][4]["speaker_reference_codes"], codes)
+    assert len(calls) == 1
+    list(tts.stream("内容。", voice=saved, mode="embedding"))
+    np.testing.assert_array_equal(net.seen[-1][1], saved.prompt_arrays["speaker_embedding"])
+    assert net.seen[-1][4].get("speaker_reference_codes") is None
+    tts.create_voice("old", audio_data=audio * 0.5, sample_rate=44100)
+    tts.voices.clear_memory_cache()
+    for _ in range(2):
+        list(tts.stream("内容。", voice="old", mode="reference"))
+    assert len(calls) == 2
+    list(tts.stream("原声。", speaker_reference_codes=codes, decode_context=True))
+    assert net.seen[-1][1] is None and len(calls) == 2
+    for options in (
+        {"speaker_mode": "reference"},
+        {"mode": "embedding", "speaker_reference_codes": codes},
+        {"speaker_embedding": np.ones(192), "speaker_reference_codes": codes},
+        {"voice": saved, "preset": "Meilin"},
+        {"mode": "reference", "speaker_blend": ("Meilin", "Haoran")},
+        {"speaker_cfg_scale": 1.2, "controls_cfg_scale": 1.3},
+        {"mode": "reference", "speaker_reference_codes": codes, "controls": {"texture.husky": 1.5}},
+        {"mode": "embedding", "voice": "old", "decode_context": True},
+        {"speaker_cfg_scale": 1.2},
+        {"controls_cfg_scale": 1.2},
+    ):
+        with pytest.raises(ValueError):
+            next(tts.stream("内容。", **options))
+
+
+def test_zonos_precomputed_presets_skip_the_encoder_and_support_slerp(engine, monkeypatch, tmp_path):
+    tts, net = engine
+    if tts.model != ZONOS:
+        return
+    a, b = np.eye(192, dtype=np.float32)[:2]
+    codes = np.full((30, 10), 123, np.int32)
+    from streamvox.assets import zonos3
+
+    def ensure(root, names, **kwargs):
+        assert len(names) == 1 and names[0].endswith(".npy")
+        data = codes if ".codes." in names[0] else (a if "Meilin" in names[0] else b)
+        file = tmp_path / Path(names[0]).name
+        np.save(file, data)
+        return [file]
+
+    from pathlib import Path
+
+    monkeypatch.setattr(zonos3, "ensure", ensure)
+    list(tts.stream("早。", preset="Meilin"))
+    np.testing.assert_array_equal(net.seen[-1][1], a)
+    list(tts.stream("早。", preset="Haoran", mode="reference"))
+    np.testing.assert_array_equal(net.seen[-1][4]["speaker_reference_codes"], codes)
+    list(tts.stream("早。", speaker_blend=("Meilin", "Haoran"), speaker_blend_t=0.5))
+    np.testing.assert_allclose(net.seen[-1][1], (a + b) * np.float32(2**-0.5), atol=1e-6)
+
+
+def test_reference_splits_full_sentences_without_fragmenting_short_questions(engine):
+    tts, net = engine
+    if tts.model != ZONOS:
+        return
+    codes = np.ones((40, 10), np.int32)
+    first, second = "先检查一下麦克风，然后打开日历。", "你还可以随时叫我停下来。"
+    list(tts.stream(first + second, speaker_reference_codes=codes, seed=1))
+    assert [s[0] for s in net.seen] == [first, second]
+    assert [s[4]["seed"] for s in net.seen] == [1, 2]
+    list(tts.stream(first + second, speaker_reference_codes=codes, split_sentences=False))
+    assert net.seen[-1][0] == first + second
+    list(tts.stream("现在几点了？我们走吧。", speaker_reference_codes=codes))
+    assert net.seen[-1][0] == "现在几点了？我们走吧。"
+
+
+def test_ming_multiple_recordings_build_slots_and_one_continuation(engine):
+    tts, net = engine
+    audio = [np.sin(np.arange(16000)), np.cos(np.arange(24000))]
+    kw = {"audio_data": audio, "sample_rate": [16000, 24000], "prompt_text": ["第一段。", "第二段。"]}
+    if tts.model == ZONOS:
+        with pytest.raises(ValueError):
+            tts.create_voice("multi", **kw)
+        return
+    profile = tts.create_voice("multi", **kw)
+    assert profile.prompt_arrays["speaker_embedding"].shape == (2, 192)
+    assert len(profile.references) == 2 and profile.references[1].index == 1
+    assert all(len(r.audio) == 44100 for r in profile.references)
+    tts.voices.clear_memory_cache()
+    list(tts.stream("继续。", mode="continuation", voice="multi"))
+    assert net.seen[-1][1].shape == (2, 192) and net.seen[-1][3] == "第一段。第二段。"
+    assert net.seen[-1][4]["speaker_slots"] == 2
+    with pytest.raises(ValueError, match="prompt_text"):
+        tts.create_voice("partial", **dict(kw, prompt_text=["前一段", ""]))
+
+
+def test_ming_later_transcript_can_enable_continuation_without_recreating_voice(engine):
+    tts, net = engine
+    if tts.model != MING:
+        return
+    tts.create_voice("saved", audio_data=np.sin(np.arange(16000)), sample_rate=16000)
+    tts.voices.clear_memory_cache()
+    for s in ("原来如此。", "原来，如此。"):
+        list(tts.stream("继续。", voice="saved", mode="continuation", prompt_text=s))
+        assert net.seen[-1][2] is not None and net.seen[-1][3] == s
+    list(tts.stream("默认。", voice="saved"))
+    assert net.seen[-1][2] is None and net.seen[-1][3] is None
+
+
+def test_upstream_npz_embeddings_and_matrix_semantics(engine, tmp_path):
+    tts, net = engine
+    rows = np.stack([np.arange(192, dtype="f"), np.arange(192, dtype="f")[::-1]])
+    named = tmp_path / "named.npz"
+    np.savez_compressed(named, description="demo", emb=rows)
+    single = tmp_path / "single.npz"
+    np.savez(single, speaker=rows)
+    structured = np.empty(2, dtype=[("emb", np.float32, (192,)), ("stamp", np.int32)])
+    structured["emb"] = rows
+    for x in [named, single, rows, structured]:
+        list(tts.stream("好。", speaker_embedding=x))
+        expected = rows if tts.model == MING else rows.mean(axis=0)
+        np.testing.assert_array_equal(net.seen[-1][1], expected)
+    multiple = tmp_path / "multi.npz"
+    np.savez(multiple, a=rows[0], b=rows[1])
+    with pytest.raises(ValueError, match="emb"):
+        next(tts.stream("好。", speaker_embedding=multiple))
+    np.savez(multiple, emb=np.array([{}], dtype=object))
+    with pytest.raises(ValueError):
+        next(tts.stream("好。", speaker_embedding=multiple))

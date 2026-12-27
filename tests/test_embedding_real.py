@@ -63,3 +63,69 @@ def test_local_embedding_stream(alias, model, tmp_path, monkeypatch):
             (other,) = tts.stream(line, mode="continuation", stream=False, **options)
             assert np.isfinite(other).all() and not np.array_equal(other, pcm)
     assert not any(key.split(".")[0] in {"torch", "transformers"} for key in sys.modules.keys() - before)
+
+
+def test_reference_modes_and_reload_offline(tmp_path, monkeypatch):
+    """使用包含可选权重的本地检查点，覆盖真实编码、预设、CFG 和缓存隔离。"""
+    source = os.environ.get("STREAMVOX_TEST_REFERENCE_BUNDLE")
+    reference = os.environ.get("STREAMVOX_TEST_VOICE_WAV")
+    if not source or not reference:
+        pytest.skip("需提供本地 ZONOS3 检查点、预设、参考编码器和参考音频")
+    monkeypatch.setattr(socket.socket, "connect", lambda *_: pytest.fail("参考模式不应联网"))
+    with TTSEngine(source, voice_store_dir=tmp_path) as engine:
+        voice = engine.create_voice("sample", audio_path=reference, speaker_mode="reference")
+        codes = voice.prompt_arrays["speaker_reference_codes"]
+        assert codes.shape[1] == 10 and codes.dtype == np.int32
+
+        def render(**kwargs):
+            chunks = engine.stream("我们明天再来吧。", seed=42, max_frames=80, **kwargs)
+            pcm = np.concatenate(list(chunks))
+            assert np.isfinite(pcm).all() and np.max(np.abs(pcm)) > 0.002
+            return pcm
+
+        original = render(voice=voice)
+        for kwargs in [
+            {"preset": "Meilin", "mode": "reference", "decode_context": True},
+            {"speaker_blend": ("Haoran", "Meilin"), "speaker_blend_t": 0.4},
+            {"speaker_reference_codes": codes, "speaker_cfg_scale": 1.35},
+            {"voice": voice, "mode": "embedding", "emotion": "sad", "controls_cfg_scale": 1.2},
+            {"speaker_reference_codes": codes, "stream_codebooks": 5},
+        ]:
+            assert not np.array_equal(original, render(**kwargs))
+        with closing(engine.stream("先停一下。", voice=voice, seed=3, speaker_cfg_scale=1.5)) as it:
+            assert next(it).size
+        engine.voices.clear_memory_cache()
+        np.testing.assert_array_equal(original, render(voice="sample", stream=False))
+        np.testing.assert_array_equal(original, render(speaker_reference_codes=codes))
+        np.testing.assert_array_equal(original, render(voice=voice, stream_decode="whole"))
+
+
+def test_real_ming_native_tasks_and_reference_switch(tmp_path, monkeypatch):
+    reference = os.environ.get("STREAMVOX_TEST_VOICE_WAV")
+    transcript = os.environ.get("STREAMVOX_TEST_VOICE_TEXT")
+    if not reference or not transcript:
+        pytest.skip("需要有转写的参考录音")
+    monkeypatch.setattr(socket.socket, "connect", lambda *_: pytest.fail("Ming 推理不应联网"))
+    with TTSEngine("Ming-3.0-TTS", voice_store_dir=tmp_path) as engine:
+        voice = engine.create_voice("sample", audio_path=reference)
+        line = "迈过这条小河，我们就到家了。"
+
+        def read(**kwargs):
+            pcm = np.concatenate(list(engine.stream(line, seed=42, max_frames=80, **kwargs)))
+            assert np.isfinite(pcm).all() and np.max(np.abs(pcm)) > 0.002
+            return pcm
+
+        a = read(voice=voice)
+        b = read(voice="sample", task="TTS", prompt_text=transcript, use_spk_emb=False)
+        c = read(voice=voice, mode="continuation", prompt_text=transcript)
+        assert not np.array_equal(a, b) and not np.array_equal(b, c)
+        for options in [
+            {"task": "VOICE_DESIGN", "controls": {"style": "一位沉稳的男声。"}},
+            {"task": "IP", "preset": "灵小柔"},
+            {"task": "FREEFORM", "instruction": "像讲故事一样轻声读。"},
+            {"task": "BASIC", "controls": {"pitch": "高"}, "voice": voice},
+            {"task": "DIALECT", "controls": {"dialect": "cantonese"}, "voice": voice},
+            {"task": "PLAIN", "use_spk_emb": False},
+        ]:
+            assert not np.array_equal(a, read(**options))
+        np.testing.assert_array_equal(a, read(speaker_embedding=voice.prompt_arrays["speaker_embedding"]))

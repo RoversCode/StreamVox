@@ -72,7 +72,16 @@ for model in ("ZONOS3", "Ming-3.0-TTS"):
                     out.write(chunk)
 ```
 
-两者都使用 `mode="embedding"`。Ming 还支持 `mode="continuation"`，这时创建音色必须提供准确的 `prompt_text`。遇到角色音色漂移，先换种子或减弱控制强度，再比较续读。两款模型的音色包不可混用，也不接受动态 LoRA。
+上例都只取声纹，默认无需转写。还可以按需要改用以下方式。
+
+| 想做什么 | 用法 |
+| --- | --- |
+| 让下一句保留录音中的气口、节奏 | [ZONOS3 原声参考](models/zonos3-mini.md#用自己的录音)用 `mode="reference"`，无需转写。想下次也省去编码，在 `create_voice()` 里加 `speaker_mode="reference"` |
+| 用参考原文接着往下读 | [Ming 续读](models/ming-3.0-tts.md#用同一个音色对照)用 `mode="continuation"`，在建音色或合成时提供准确的 `prompt_text`。可再加 `use_spk_emb=False`，单独比较原声与转写的效果 |
+| 没有录音，先找个合适的声音 | ZONOS3 试 `preset="Meilin"`，Ming 试 `preset="灵楷"`。也可以在 Ming 里写 `instruction="像在安慰一个刚醒来的孩子。"` |
+| 用自己已有的特征 | 直接传 `speaker_embedding`。ZONOS3 也允许传 `speaker_reference_codes`。均可用 NumPy 数组或单个 `.npy` 文件 |
+
+遇到角色音色漂移，先换种子或减弱控制强度，再比较完整参考或续读。两款模型的音色包不可混用，也不接受动态 LoRA。
 
 两个平台直接读取同一套模型文件。Apple Silicon 默认使用 MLX / Metal。Windows NVIDIA 环境安装 `[onnx-cuda]` 后，`device="auto"` 会探测 CUDA 设备，缺少运行库或设备时走 NumPy CPU。指定 `device="gpu:0"` 可以让设备不可用时直接报错。指定 `device="cpu"` 可以在同一台机器对照。
 
@@ -87,7 +96,7 @@ with TTSEngine("Ming-3.0-TTS", device="gpu") as engine:
 
 ZONOS3 的声纹、主干和 ZAC 都能使用 CUDA。两款模型均不走 llama.cpp，不能指定 `llama_backend`。Ming 的 `onnx_provider` 只用于声纹提取，可省略或选 `"cpu"`。在 `actual_backends` 里看到 `onnx: cpu` 时，仍要看 `cuda` 或 `mlx` 字段确认生成后端。没有 `cuda` 和 `mlx` 时，生成后端显示在 `numpy`。
 
-Windows 使用默认的 `lossless`。Ming 按原始 BF16 位模式读取主干与流匹配的矩阵，乘加使用 FP32。设为 `strict_fp32` 会先把这些矩阵展开成 FP32，再交给 cuBLAS。ZONOS3 保留 GGUF 原有的专家量化。两款模型都不接受 `native_bf16`。控制方式、首包延迟和音色稳定性见[实测](voice-results.md)。
+Windows 使用默认的 `lossless`。Ming 按原始 BF16 位模式读取主干、流匹配和续读编码器的矩阵，乘加使用 FP32。设为 `strict_fp32` 会先把这些矩阵展开成 FP32，再交给 cuBLAS。ZONOS3 保留 GGUF 原有的专家量化。两款模型都不接受 `native_bf16`。控制方式、首包延迟和音色稳定性见[分模式实测](voice-modes.md)和[情绪对照](voice-results.md)。
 
 ## 测量首包与连续性
 
@@ -426,7 +435,7 @@ MOSS 通用包内置 F16 GGUF。VoxCPM2 通用包附带 CUDA BF16 图，需选�
 | 常见问题 | 排查与解决 |
 | --- | --- |
 | 安装报错或导入冲突 | 确认环境为 CPython 3.12（Windows x64 或 macOS arm64）。`cpu`、`directml`、`onnx-cuda` 只能选装其一。Linux 源码运行需带 `--no-install-project`。 |
-| 提示不认识 `variant` 或无法导入 `list_model_variants` | 检查当前解释器中的 `streamvox.__version__` 和 `streamvox.__file__`。公开的 3.1.2 安装包没有这些入口。请在独立环境使用 3.3.0，避免混装旧的独立扩展。 |
+| 提示不认识 `variant` 或无法导入 `list_model_variants` | 检查当前解释器中的 `streamvox.__version__` 和 `streamvox.__file__`。公开的 3.1.2 安装包没有这些入口。请在独立环境使用 3.4.0，避免混装旧的独立扩展。 |
 | 找不到 DLL 或 `.so` 共享库 | Windows 源码环境运行 `python -m streamvox.native_assets --project-root .`；Linux 确认 `b8683` 共享库已复制到 `streamvox/bin/` 且配置了 `LD_LIBRARY_PATH`。 |
 | 模型校验报错 | 确认下载完整无中断；如果手动替换过模型文件，先关闭 `fast_verify` 或删除目录里的 `.streamvox_verified.json` 重新校验。 |
 | 音色找不到或指纹不匹配 | 跨进程复用的音色需在 `create_voice()` 时传 `persist=True`，或先调用 `register_voice()`；LoRA 音色包的 `base_compat_fingerprint` 必须与当前底座一致。 |

@@ -252,6 +252,8 @@ def segment_text(
     clause_delimiters: tuple[str, ...] | None = None,
     special_tokens: tuple[str, ...] = (),
     special_token_wrappers: tuple[tuple[str, str], ...] = (),
+    *,
+    separate_sentences: bool = False,
 ) -> list[str]:
     """按句级优先、子句级次之、必要时强制截断的策略切分长文本，并合并过短片段。
 
@@ -264,6 +266,7 @@ def segment_text(
         clause_delimiters: 可选子句级切分符覆盖。
         special_tokens: 不允许在内部切开的固定 token。
         special_token_wrappers: 不允许在内部切开的包裹型 token。
+        separate_sentences: 优先逐句合成，过短的句子仍按 min_length 合并。
 
     Returns:
         非空文本分段列表。
@@ -297,7 +300,7 @@ def segment_text(
             )
             continue
 
-        if current and measure(current + sentence) > max_length:
+        if current and (separate_sentences or measure(current + sentence) > max_length):
             segments.append(current)
             current = sentence
         else:

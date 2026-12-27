@@ -272,6 +272,7 @@ class TTSEngine:
         audio_data: np.ndarray | list[np.ndarray] | None = None,
         sample_rate: int | list[int] | None = None,
         prompt_text: str | list[str] | None = None,
+        speaker_mode: str | None = None,
         persist: bool = True,
         overwrite: bool = False,
     ) -> VoiceProfile:
@@ -283,6 +284,7 @@ class TTSEngine:
             audio_data: 单条或多条内存参考音频数组，与 ``audio_path`` 互斥。
             sample_rate: 内存音频采样率（Hz）；传入多条波形时可给单值或等长列表。
             prompt_text: 与参考音频对应的转写文本或列表。
+            speaker_mode: 仅 ZONOS3。选 reference 把原声参考码与声纹一并保存，默认仅提取声纹。
             persist: 是否写入本地 ``VoiceStore`` 持久化仓库。
             overwrite: 同名音色已存在时是否允许覆盖。
 
@@ -312,6 +314,8 @@ class TTSEngine:
             prompt_text=prompt_text,
         )
         effective_sr = self.sample_rate if sample_rate is None else sample_rate
+        if speaker_mode is not None and not getattr(self.family, "supports_reference_codes", False):
+            raise ValueError("创建音色时的 speaker_mode 仅适用于 ZONOS3")
         profile = self.family.create_voice(
             self.runtime,
             voice_id=cleaned_id,
@@ -319,6 +323,7 @@ class TTSEngine:
             audio_path=audio_path,
             audio_data=audio_data,
             prompt_text=prompt_text,
+            **({"speaker_mode": speaker_mode} if speaker_mode is not None else {}),
         )
         self._verify_requested_backends()
         if persist:
@@ -516,6 +521,13 @@ class TTSEngine:
         options = getattr(self.runtime, "default_chunk_options", None)
         if isinstance(options, dict) and not model_kwargs.keys() & options.keys():
             model_kwargs.update(options)
+        if (
+            prompt_text is not None and prompt_audio_path is None and prompt_audio_data is None
+            and getattr(self.family, "supports_continuation", False)
+        ):
+            if "transcript" in model_kwargs:
+                raise ValueError("请只指定一次 prompt_text")
+            model_kwargs["transcript"] = "".join(prompt_text) if isinstance(prompt_text,list) else prompt_text
         normalized_kwargs = self.family.normalize_synthesize_kwargs(
             max_length=max_length,
             min_length=min_length,

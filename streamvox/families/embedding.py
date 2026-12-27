@@ -69,6 +69,41 @@ def _speaker(value) -> np.ndarray:
     return embedding
 
 
+def _embedding_key(names):
+    if "emb" in names:
+        return "emb"
+    if len(names) == 1:
+        return names[0]
+    raise ValueError("speaker_embedding 需要名为 emb 的数组或唯一的数组")
+
+
+def load_array(value, *, name):
+    """兼容上游 NumPy 特征文件，禁止反序列化 pickle。"""
+    if not isinstance(value, (str, Path)):
+        return np.asarray(value)
+    result = np.load(Path(value), allow_pickle=False)
+    if isinstance(result, np.lib.npyio.NpzFile):
+        with result:
+            if name != "speaker_embedding":
+                raise ValueError(f"{name} 需要 NumPy .npy 文件")
+            return result[_embedding_key(result.files)]
+    return result
+
+
+def speaker_vectors(value, *, multiple=False):
+    data = load_array(value, name="speaker_embedding")
+    if data.dtype.names:
+        data = data[_embedding_key(data.dtype.names)]
+    if data.dtype.kind not in "iuf":
+        raise ValueError("speaker_embedding 应为实数数组")
+    data = np.squeeze(data)
+    if data.ndim == 2 and len(data):
+        # ZONOS3 以多条参考的均值表征同一人。Ming 逐个插入独立的说话人位置。
+        vectors = np.stack([_speaker(row) for row in data])
+        return vectors if multiple else _speaker(vectors.mean(axis=0))
+    return _speaker(data)
+
+
 def cuda_devices() -> int:
     """仅在装有 CUDA 依赖的主机探测驱动，CPU 和 Metal 路径不加载。"""
     if sys.platform not in ("win32", "linux"):
@@ -99,6 +134,9 @@ class EmbeddingRuntime:
             fast_verify=request.fast_verify,
         )
         ckpt = request.model_dir / "ckpt"
+        self.ckpt = ckpt
+        self.reference_cache = {}
+        self.optional_assets = set()
         required = [ckpt / name for name in FILES[self.model_name] if name != "LICENSE"]
         for path in required:
             if path.resolve() not in bundle.asset_paths:
@@ -109,7 +147,11 @@ class EmbeddingRuntime:
             True,
             len(bundle.asset_paths),
             bundle.compat_fingerprint or f"{self.model_name}:speaker-v1",
-            metadata={"precision": plan.precision.value, "speaker_mode": "embedding"},
+            metadata={
+                "precision": plan.precision.value,
+                "speaker_mode": "embedding",
+                "modes": family.modes,
+            },
         )
         self._lock = threading.Lock()
         self._closed = False
@@ -186,6 +228,7 @@ class EmbeddingRuntime:
                 self.pipeline.close()
             finally:
                 self.pipeline = self.network = None
+                self.reference_cache.clear()
                 if self._gpu:
                     self._gpu.close()
                 if self._worker:
@@ -193,7 +236,7 @@ class EmbeddingRuntime:
 
 
 class EmbeddingFamily:
-    """保存声纹作为可复用条件。只有显式续读时才向生成器提供参考语音。"""
+    """声纹、原声前缀和续读共享同一套音色生命周期与分包策略。"""
 
     model_name: str
     stages: tuple[str, ...]
@@ -202,6 +245,8 @@ class EmbeddingFamily:
     required_backends = ()
     wrappers = ()
     supports_continuation = False
+    supports_multiple_references = False
+    modes = ("embedding",)
     speaker_rate = 44100
     default_max_length = 128
     default_first_chunk = 2
@@ -243,48 +288,119 @@ class EmbeddingFamily:
     def model_options(self, controls, **model_options):
         raise NotImplementedError
 
+    def resolve_mode(self, mode, settings):
+        mode = "embedding" if mode is None else mode
+        if mode not in self.modes:
+            raise ValueError(f"{self.model_name} 不支持 mode={mode!r}")
+        return mode
+
     def create_voice(
-        self, runtime, *, voice_id, sample_rate, audio_path=None, audio_data=None, prompt_text=None
+        self,
+        runtime,
+        *,
+        voice_id,
+        sample_rate,
+        audio_path=None,
+        audio_data=None,
+        prompt_text=None,
+        speaker_mode=None,
     ):
-        if any(isinstance(x, list) for x in (sample_rate, audio_path, audio_data, prompt_text)):
+        if speaker_mode is not None and (
+            not getattr(self, "supports_reference_codes", False) or speaker_mode not in self.modes
+        ):
+            raise ValueError("speaker_mode 需要 embedding 或 reference")
+        count = (
+            len(audio_path)
+            if isinstance(audio_path, list)
+            else (len(audio_data) if isinstance(audio_data, list) else 1)
+        )
+        if count > 1 and not self.supports_multiple_references:
             raise ValueError(f"{self.model_name} 每次仅接受一条参考音频")
-        if prompt_text is not None and not isinstance(prompt_text, str):
-            raise TypeError("prompt_text 必须是字符串")
-        prompt_text = (prompt_text or "").strip() or None
+
+        def entry(value, index):
+            if not isinstance(value, list):
+                return value
+            if len(value) != count:
+                raise ValueError("参考音频、采样率和转写的列表长度必须一致")
+            return value[index]
+
+        if isinstance(prompt_text, list):
+            if not all(isinstance(item, str) and item.strip() for item in prompt_text):
+                raise ValueError("prompt_text 列表需要每段的完整转写")
+            transcript = "".join(prompt_text).strip()
+        elif isinstance(prompt_text, str) or prompt_text is None:
+            transcript = (prompt_text or "").strip() or None
+        else:
+            raise TypeError("prompt_text 必须是字符串或字符串列表")
+
+        references, vectors = [], []
         with runtime.request():
-            if audio_path is not None and audio_data is None:
-                audio_data, sample_rate = read_audio_file(Path(audio_path))
-                audio_path = None
-            pcm = load_and_resample_audio(
-                audio_path=audio_path,
-                audio_data=audio_data,
-                sample_rate=sample_rate,
-                target_sample_rate=runtime.sample_rate,
-            )
-            if not np.isfinite(pcm).all() or not pcm.size or not np.any(pcm):
-                raise ValueError("需要一条非静音、无非有限值的参考语音")
-            speaker_pcm = pcm
-            if self.speaker_rate != runtime.sample_rate:
-                speaker_pcm = load_and_resample_audio(
-                    audio_data=audio_data,
-                    sample_rate=sample_rate,
-                    target_sample_rate=self.speaker_rate,
+            for index in range(count):
+                data = entry(audio_data, index)
+                rate = entry(sample_rate, index)
+                if audio_path is not None:
+                    data, rate = read_audio_file(Path(entry(audio_path, index)))
+                pcm = load_and_resample_audio(
+                    audio_data=data,
+                    sample_rate=rate,
+                    target_sample_rate=runtime.sample_rate,
                 )
-            arrays = {"speaker_embedding": _speaker(runtime.call(runtime.network.speaker, speaker_pcm))}
-            if self.supports_continuation and prompt_text:
-                arrays["prompt_latent"] = runtime.call(runtime.network.encode_prompt, pcm)
+                if not np.any(pcm):
+                    raise ValueError("需要一条非静音、无非有限值的参考语音")
+                speaker_pcm = pcm
+                if self.speaker_rate != runtime.sample_rate:
+                    speaker_pcm = load_and_resample_audio(
+                        audio_data=data,
+                        sample_rate=rate,
+                        target_sample_rate=self.speaker_rate,
+                    )
+                vectors.append(_speaker(runtime.call(runtime.network.speaker, speaker_pcm)))
+                own = (
+                    entry(prompt_text, index)
+                    if isinstance(prompt_text, list)
+                    else transcript
+                    if count == 1
+                    else None
+                )
+                references.append(
+                    build_voice_reference(
+                        audio=pcm, sample_rate=runtime.sample_rate, index=index, prompt_text=own
+                    )
+                )
+            arrays = {"speaker_embedding": vectors[0] if count == 1 else np.stack(vectors)}
+            meta = {"prompt_text": transcript}
+            if speaker_mode == "reference":
+                arrays["speaker_reference_codes"] = self.reference_codes(runtime, references[0].audio)
+                meta["speaker_mode"] = "reference"
+            if self.supports_continuation and transcript:
+                arrays["prompt_latent"] = runtime.call(
+                    runtime.network.encode_prompt, np.concatenate([r.audio for r in references])
+                )
         return VoiceProfile(
             voice_id=voice_id,
             model=self.model_name,
             kind="prompt",
             sample_rate=runtime.sample_rate,
             prompt_arrays=arrays,
-            prompt_meta={"prompt_text": prompt_text},
-            references=(
-                build_voice_reference(audio=pcm, sample_rate=runtime.sample_rate, prompt_text=prompt_text),
-            ),
+            prompt_meta=meta,
+            references=tuple(references),
             base_compat_fingerprint=runtime.runtime_info.compat_fingerprint,
         )
+
+    def stored_audio(self, voice):
+        """仅在补做参考编码时读取冷资产，不让常规声纹合成访问 WAV 文件。"""
+        if not voice.references and voice.bundle_dir:
+            from ..assets.voice_bundle import load_voice_bundle
+
+            voice = load_voice_bundle(
+                voice.bundle_dir,
+                expected_model=voice.model,
+                include_references=True,
+                expected_compat_fingerprint=voice.base_compat_fingerprint or None,
+            )
+        if not voice.references or voice.sample_rate != 44100:
+            raise ValueError("音色中没有保留参考录音，请重新提供参考音频")
+        return np.concatenate([ref.audio for ref in voice.references])
 
     def create_default_voice(self, runtime):
         return VoiceProfile(
@@ -312,23 +428,29 @@ class EmbeddingFamily:
         chunk_frames=None,
         first_chunk_frames=None,
         max_frames=512,
-        mode="embedding",
+        mode=None,
         controls=None,
+        speaker_embedding=None,
         **model_options,
     ) -> dict[str, Any]:
         for name, value in (("stream", stream), ("remove_meaningless_chars", remove_meaningless_chars)):
             if not isinstance(value, bool):
                 raise TypeError(f"{name} 必须为布尔值")
-        if mode != "embedding" and not (mode == "continuation" and self.supports_continuation):
-            raise ValueError(f"{self.model_name} 不支持 mode={mode!r}")
         if controls is not None and not isinstance(controls, Mapping):
             raise TypeError("controls 必须是字典")
         limit = self.default_max_length if max_length is None else integer("max_length", max_length)
         settings = self.model_options(dict(controls or {}), **model_options)
+        mode = self.resolve_mode(mode, settings)
+        if speaker_embedding is not None:
+            settings["speaker_embedding"] = speaker_vectors(
+                speaker_embedding, multiple=self.supports_multiple_references
+            )
         initial = self.initial_frames(settings) if chunk_frames is None else self.default_first_chunk
         return dict(
             max_length=limit,
-            min_length=min(12, limit) if min_length is None else integer("min_length", min_length, 0, limit),
+            min_length=min(12, limit)
+            if min_length is None
+            else integer("min_length", min_length, 0, limit),
             remove_meaningless_chars=remove_meaningless_chars,
             stream=stream,
             mode=mode,
@@ -344,6 +466,16 @@ class EmbeddingFamily:
             seed=None if seed is None else integer("seed", seed, 0, 2**32 - 1),
             **settings,
         )
+
+    def voice_inputs(self, runtime, voice, mode, options):
+        del runtime, mode
+        supplied = options.pop("speaker_embedding", None)
+        if voice.prompt_meta.get("design"):
+            return supplied, None, None
+        if supplied is not None:
+            raise ValueError("speaker_embedding 与 voice / prompt_audio 不能同时使用")
+        value = voice.prompt_arrays.get("speaker_embedding")
+        return speaker_vectors(value, multiple=self.supports_multiple_references), None, None
 
     def synthesize(
         self,
@@ -369,35 +501,34 @@ class EmbeddingFamily:
             and voice.base_compat_fingerprint != runtime.runtime_info.compat_fingerprint
         ):
             raise ValueError("音色与当前模型不兼容")
-        embedding = (
-            None
-            if voice.prompt_meta.get("design")
-            else _speaker(voice.prompt_arrays.get("speaker_embedding"))
-        )
-        latent = transcript = None
-        if mode == "continuation":
-            latent = voice.prompt_arrays.get("prompt_latent")
-            transcript = voice.prompt_meta.get("prompt_text")
-            if (
-                not isinstance(transcript, str)
-                or not transcript.strip()
-                or latent is None
-                or latent.ndim != 2
-                or latent.shape[1] != 64
-                or not len(latent)
-                or not np.isfinite(latent).all()
-            ):
-                raise ValueError("续读需要同时提供参考语音和准确的 prompt_text")
-        if remove_meaningless_chars:
-            text = clean_text(text, special_token_wrappers=self.wrappers)
-        segments = segment_text(text, None, max_length, min_length, special_token_wrappers=self.wrappers)
+        if options.get("raw_text"):
+            segments = [text]
+        else:
+            if remove_meaningless_chars:
+                text = clean_text(text, special_token_wrappers=self.wrappers)
+            separate = options.get("split_sentences")
+            if separate is None:
+                separate = mode == "reference" or (
+                    mode == "auto" and voice.prompt_meta.get("speaker_mode") == "reference"
+                )
+            segments = segment_text(
+                text,
+                None,
+                max_length,
+                min_length,
+                special_token_wrappers=self.wrappers,
+                separate_sentences=separate,
+            )
         if not segments:
             raise ValueError("文本清理后为空")
         with runtime.request():
             started = time.perf_counter()
+            embedding, latent, transcript = self.voice_inputs(runtime, voice, mode, options)
             buffered = []
             try:
                 for idx, segment in enumerate(segments):
+                    # Ming 的声音设计长文用第一段固定后续音色，只在需要时保留第一段。
+                    anchor = [] if idx == 0 and len(segments) > 1 and options.get("anchor_first") else None
                     settings = options
                     if options["seed"] is not None:
                         settings = dict(options, seed=(options["seed"] + idx) % 2**32)
@@ -422,6 +553,8 @@ class EmbeddingFamily:
                         for pcm in chunks:
                             if pcm.ndim != 1 or not np.isfinite(pcm).all():
                                 raise RuntimeError("声码器输出无效")
+                            if anchor is not None:
+                                anchor.append(pcm.copy())
                             if stream:
                                 yield pcm
                             else:
@@ -439,6 +572,10 @@ class EmbeddingFamily:
                             telemetry.audio_seconds += part.audio_seconds
                     if not part.chunks_emitted:
                         raise RuntimeError("模型未生成有效音频，请调整控制参数或 seed")
+                    if anchor:
+                        embedding, latent = self.encode_anchor(runtime, np.concatenate(anchor))
+                        transcript = segment
+                        options["speaker_slots"] = 1
                 if not stream:
                     if telemetry is not None:
                         telemetry.chunks_emitted = 1

@@ -35,9 +35,9 @@ def test_missing_distribution_metadata_uses_release_version():
         patch("streamvox.version._read_source_project_version", return_value=None),
         patch("importlib.metadata.version", side_effect=importlib.metadata.PackageNotFoundError),
     ):
-        assert resolve_sdk_version() == SDK_VERSION == "3.3.0"
+        assert resolve_sdk_version() == SDK_VERSION == "3.4.0"
 
 
 def test_package_exports_current_project_version():
     """公开入口应导出与发行声明一致的版本。"""
-    assert streamvox.__version__ == resolve_sdk_version() == SDK_VERSION == "3.3.0"
+    assert streamvox.__version__ == resolve_sdk_version() == SDK_VERSION == "3.4.0"
