@@ -349,6 +349,35 @@ def test_wav_cleanup_on_failed_generation(tmp_path):
     assert not path.exists()
 
 
+def test_wav_cleanup_closes_file_before_unlink():
+    from io import BytesIO
+    from unittest.mock import Mock
+
+    from streamvox.breeze_realtime.__main__ import _write_wav
+
+    output = BytesIO()
+    path = Mock(spec=Path)
+    path.open.return_value = output
+
+    def check_closed(**kwargs):
+        assert output.closed
+
+    path.unlink.side_effect = check_closed
+    with pytest.raises(ValueError, match="没有生成有效音频"):
+        _write_wav([], path, 24000)
+    path.unlink.assert_called_once()
+
+
+def test_wav_exclusive_creation_preserves_existing_output(tmp_path):
+    from streamvox.breeze_realtime.__main__ import _write_wav
+
+    path = tmp_path / "existing.wav"
+    path.write_bytes(b"existing")
+    with pytest.raises(FileExistsError):
+        _write_wav([], path, 24000)
+    assert path.read_bytes() == b"existing"
+
+
 @APPLE
 def test_stream_interruption_and_instance_isolation_on_real_apple_bundle(tmp_path):
     """Select the optional hardware fixture only via an existing local directory."""

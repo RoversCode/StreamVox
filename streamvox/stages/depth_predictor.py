@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Literal, Sequence
+from typing import TYPE_CHECKING, Literal
 
 import numpy as np
 
@@ -18,6 +19,7 @@ from ..backends.core_native import (
     SVX_STEP_INPUT_TOKEN,
     SvxDepthFrameConfig,
 )
+from ..backends.llama.runtime import llama_decode_scope
 from .base import MountedAdapter, compute_adapter_fingerprint
 from .gpu_ops import GpuLinearOps
 from .sampler import SamplingParams, UnifiedSampler
@@ -892,7 +894,7 @@ class DepthPredictorStage:
         # 持 LlamaContext 锁复检句柄并同步 embeddings 模式，杜绝并发 close() 引发 UAF 或提取态错乱。
         ctx_lock = getattr(self.context, "_lock", None)
         need_emb = head_mode != SVX_HEAD_MODE_LLAMA_SLICE
-        with ctx_lock if ctx_lock is not None else nullcontext():
+        with (ctx_lock if ctx_lock is not None else nullcontext()), llama_decode_scope(self.model):
             ctx_handle = int(getattr(self.context, "handle", 0) or 0)
             if getattr(self.context, "_closed", False) or not ctx_handle:
                 raise RuntimeError(f"DepthPredictorStage({self.stage_id}) 底层 LlamaContext 已关闭。")

@@ -2,7 +2,7 @@
 
 [返回 README](../README.md) · [使用文档](usage.md) · [模型适配](model-adapter-guide.md)
 
-StreamVox 3.2.0 提供 Windows x64 和 macOS 15+ arm64 的 CPython 3.12 wheel。Windows 归档携带 DLL，Mac 归档携带支持 Metal 的 llama.cpp 动态库。自有 Python 模块以可读源码分发。源码发行包（sdist）含 Windows 运行库，Linux x86_64 请从 Git 仓库配合 Linux 共享库运行。
+StreamVox 3.2.1 提供 Windows x64 和 macOS 15+ arm64 的 CPython 3.12 wheel。Windows 归档携带 DLL，Mac 归档携带支持 Metal 的 llama.cpp 动态库。自有 Python 模块以可读源码分发。源码发行包（sdist）含 Windows 运行库，Linux x86_64 请从 Git 仓库配合 Linux 共享库运行。
 
 [开发环境](#macos-开发环境) · [测试命令](#测试矩阵与验证命令) · [模型资源测试](#模型资源测试) · [发行构建](#发行构建) · [模型仓库维护](modelscope-hub-cheatsheet.md)
 
@@ -142,7 +142,7 @@ uv run --no-sync python -m pytest tests/test_release_contract.py tests/test_open
 uv run --no-sync python -m pytest tests/test_backends_layer.py tests/test_core_native.py tests/test_stages_pipeline.py tests/test_assets_layer.py tests/test_engine_integration.py -q
 
 # 五大模型家族与离线资产转换工具单测
-uv run --no-sync python -m pytest tests/test_family_qwen3.py tests/test_family_s2_pro.py tests/test_family_breeze.py tests/test_family_voxcpm2.py tests/test_family_moss.py tests/test_convert_assets.py -q
+uv run --no-sync python -m pytest tests/test_family_qwen3.py tests/test_qwen_cuda_capture.py tests/test_family_s2_pro.py tests/test_family_breeze.py tests/test_family_voxcpm2.py tests/test_family_moss.py tests/test_convert_assets.py -q
 ```
 
 各测试分组的覆盖范围：
@@ -151,7 +151,7 @@ uv run --no-sync python -m pytest tests/test_family_qwen3.py tests/test_family_s
 | --- | --- | --- |
 | 发行与公开契约 | `test_release_contract.py`、`test_open_source_runtime.py`、`test_release_artifacts.py`、`test_no_torch_runtime.py` | `cp312-none-win_amd64` 标签、extras 边界、`MANIFEST.in` 实证记录与 `native/streamvox_core/` 源码声明、离线流式与提前关闭释放、零 Torch 运行依赖。 |
 | Layer 1–3 与 Layer 5 | `test_backends_layer.py`、`test_core_native.py`、`test_stages_pipeline.py`、`test_assets_layer.py`、`test_explicit_backend.py` | 设备与 `PrecisionPolicy` 解析、cuBLAS `GpuLinearOps`、`streamvox_core` 纯 C-ABI 桥接与自动降级、GGUF/ORT LoRA 池、`PrefixKVCache` 指纹防污染、`UnifiedStreamingPipeline` 取消排空、ModelBundle v2 与 VoiceBundle v2。 |
-| Layer 4 家族与集成 | `test_family_*.py`、`test_engine_integration.py`、`test_breeze_*.py`、`test_s2_deterministic_codec.py` | 6 个内置模型规格、参数校验、多 LoRA 叠加、Breeze `[S0..S9]`+CFG 共存、S2-Pro tail-aware 首包与确定性编解码。 |
+| Layer 4 家族与集成 | `test_family_*.py`、`test_engine_integration.py`、`test_breeze_*.py`、`test_s2_deterministic_codec.py` | [Qwen 同卡 CUDA 同步与图捕获互斥](windows-results.md#本机回归)、6 个内置模型规格、参数校验、多 LoRA 叠加、Breeze `[S0..S9]`+CFG 共存、S2-Pro tail-aware 首包与确定性编解码。 |
 | 离线资产转换 | `test_convert_assets.py` | `moss-to-gguf`、`split-gguf-heads`、`onnx-cuda-bf16`、`pack-breeze` 参数解析、字节对齐与验证门禁。 |
 
 工具与 CLI 入口快速检查：

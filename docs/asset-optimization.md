@@ -132,7 +132,7 @@ python -m tools.convert_assets.cli onnx-cuda-bf16 `
 
 ## 验证门禁参考
 
-下表保留[早期离线转换验证记录](performance-phase1.json)中的数值校验结果。当前正式包的性能见 [3.2.0 逐句数据](performance-windows-3.2.0.json)。
+下表保留[早期离线转换验证记录](performance-phase1.json)中的数值校验结果。跨平台基准见 [3.2.0 Windows 逐句数据](performance-windows-3.2.0.json)。
 
 | 子命令 | `--verify` 校验内容 | 实测结果 |
 | --- | --- | --- |

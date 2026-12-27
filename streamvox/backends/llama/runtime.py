@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 import ctypes as ct
+from collections.abc import Sequence
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from threading import RLock
-from typing import Sequence
 
 import numpy as np
 
+from ..cuda import cuda_graph_guard
 from ..device import LlamaBackendName, resolve_cpu_thread_plan
 from .lora import GgufAdapterHandle
 from .native import (
@@ -372,6 +374,13 @@ def _slice_positions(pos_arr: np.ndarray, pos_per_token: int, total_tokens: int,
     return np.ascontiguousarray(planes[:, start:stop]).reshape(-1)
 
 
+def llama_decode_scope(model: LlamaModel) -> AbstractContextManager[None]:
+    """覆盖直接调用 llama_decode 和可选的原生深度解码循环。"""
+    if getattr(model, "backend", None) == "cuda":
+        return cuda_graph_guard(model.device_id).may_capture()
+    return nullcontext()
+
+
 class LlamaContext:
     """GGUF 推理上下文：复用批、精确控制 logits 掩码、安全 KV 管理与复数 LoRA 挂载。"""
 
@@ -555,7 +564,8 @@ class LlamaContext:
                 else:
                     native = batch.fill_tokens(payload[start:stop], chunk_pos, chunk_seq, logits_mask)
 
-                status = int(self._api.llama_decode(self.handle, native))
+                with llama_decode_scope(self.model):
+                    status = int(self._api.llama_decode(self.handle, native))
                 if status != 0:
                     raise RuntimeError(f"llama_decode 解码失败，返回状态码 {status}。")
 

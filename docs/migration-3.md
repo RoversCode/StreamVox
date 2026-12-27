@@ -1,14 +1,21 @@
-# 升级到 StreamVox 3.2.0
+# 升级到 StreamVox 3.2.1
 
 [安装](../README.md#安装) · [首包与资源占用](../README.md#实测速度与资源占用) · [使用指南](usage.md)
 
+## 从 3.2.0 升级
+
+按[安装说明](../README.md#安装)更新对应平台的 wheel。可沿用原有模型、音色目录、精度和分包参数。
+
+- **Qwen 与 CUDA**　3.2.1 修复了 CUDA 图捕获和设备同步冲突。原先使用 `first_chunk_frames=8` 的应用可以保留该设置。默认仍为 12 帧。多个引擎共用一张卡时，建议先初始化各引擎再开始播放。[查看验证范围](windows-results.md#连续合成与并发)
+- **Breeze 实时版**　Mac 上的版本选择与音色加载方式不变。使用 `breeze-realtime say --wav` 时，生成失败会先关闭输出文件再清理未完成的 WAV。
+
 ## 从 3.0 或 3.1 升级
 
-在原生 CPython 3.12 环境中安装[对应平台的 wheel](https://github.com/RoversCode/StreamVox/releases/tag/v3.2.0)。保留现有模型和音色目录。按基础模型名加载时，原有调用仍然选择原版。
+在原生 CPython 3.12 环境中安装[对应平台的 wheel](https://github.com/RoversCode/StreamVox/releases/tag/v3.2.1)。保留现有模型和音色目录。按基础模型名加载时，原有调用仍然选择原版。
 
 - **Windows** 继续按使用的 CPU、DirectML 或 CUDA 后端安装依赖。Breeze 的 `variant="realtime"` 仅适用于 Apple Silicon。
 - **Mac** 直接加载已有完整目录时会保留其中的权重。已装通用包的用户可把 Apple 原生包[装到独立目录](macos.md#按设备选择权重)，再对比音色和性能。Qwen 原生包默认已使用短首包，请先去掉从通用包示例沿用的 `first_chunk_frames=6` 进行对照。
-- **Breeze 实时版** 已集成到 3.2.0。用过 3.1.2 独立扩展的用户可在新虚拟环境安装 3.2.0，避免两套同名模块混装。已下载的实时版权重可复用。两版要共用音色时，显式指定相同的 `voice_store_dir`。[切换示例](macos.md#用同一接口选择原版或实时版)
+- **Breeze 实时版** 已集成到 3.2.0。用过 3.1.2 独立扩展的用户可在新虚拟环境安装 3.2.1，避免两套同名模块混装。已下载的实时版权重可复用。两版要共用音色时，显式指定相同的 `voice_store_dir`。[切换示例](macos.md#用同一接口选择原版或实时版)
 
 ## 从 2.x 升级
 

@@ -520,9 +520,18 @@ class Qwen3Runtime:
         if apple and native_talker and self.vocoder.causal:
             # 所有帧在同一线程推进。先放行首包，再将下一帧与当前包的声码器计算重叠。
             self._frame_worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="streamvox-qwen3-frames")
+        # 同卡 CUDA 上解码与图捕获需要错开。逐包收取结果，避免已解码的第二包
+        # 被后续一整块的帧生成阻塞。其他设备仍可使用双缓冲。
+        shared_cuda = (
+            llama_res is not None
+            and llama_res.backend == "cuda"
+            and vocoder_cfg is not None
+            and vocoder_cfg.backend in {"cuda", "tensorrt"}
+            and llama_dev_id == vocoder_cfg.device_id
+        )
         self.pipeline = UnifiedStreamingPipeline(
             self.vocoder,
-            max_inflight_chunks=1 if apple else 2,
+            max_inflight_chunks=1 if apple or shared_cuda else 2,
             thread_name_prefix="streamvox-qwen3-vocoder",
             frame_executor=self._frame_worker,
             prefetch_first_chunk=False,
