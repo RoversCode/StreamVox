@@ -134,6 +134,9 @@ class BackendStatus:
     onnx_sessions: dict[str, tuple[str, ...]] = field(default_factory=dict)
 
     mlx_stages: tuple[str, ...] = ()
+    numpy_stages: tuple[str, ...] = ()
+    cuda_stages: tuple[str, ...] = ()
+    cuda_device_id: int | None = None
 
     def to_public_dict(self) -> dict[str, object]:
         """转换为对外公开的后端状态字典。
@@ -148,6 +151,11 @@ class BackendStatus:
             result["onnx"] = "directml" if self.onnx_backend == "dml" else str(self.onnx_backend)
         if self.mlx_stages:
             result["mlx"] = list(self.mlx_stages)
+        if self.cuda_stages:
+            result["cuda"] = list(self.cuda_stages)
+            result["cuda_device_id"] = self.cuda_device_id
+        if self.numpy_stages:
+            result["numpy"] = list(self.numpy_stages)
         result["onnx_sessions"] = {name: list(providers) for name, providers in self.onnx_sessions.items()}
         return result
 

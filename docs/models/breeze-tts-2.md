@@ -2,14 +2,37 @@
 
 [返回 README](../../README.md) · [使用指南](../usage.md) · [离线权重优化](../asset-optimization.md) · [模型许可](../model-licenses.md)
 
-Breeze TTS 2 专注中英文流式语音合成，输出 24 kHz 单声道 `float32` 波形，注册名为 `breeze-tts-2-gguf`。它支持四种常用玩法：
-
-- **直接朗读**：只传 `text`，使用默认说话人生成。
-- **声音设计**：搭配 `instruction` 和 `cfg_scale`，用自然语言控制音色、语气与语速，支持 `[笑]`、`[叹气]`、`(laugh)` 等事件标记。
-- **参考音色克隆**：用一条参考音频和完整转写创建音色，并可在克隆时继续叠加 `instruction` 和 `cfg_scale`。
-- **自定义 LoRA + `[S0]..[S9]` 槽位**：兼容的通用包支持热切换 `backbone` / `depth` LoRA 或软嵌入，并可与说话人槽位和 CFG 同时使用。
+Breeze TTS 2 可以从文字设计中英文声音，也可以让同一个参考说话人用不同的情绪、语速和语气说新台词。StreamVox 的注册名为 `breeze-tts-2-gguf`，输出 24 kHz 单声道 `float32` 波形。这里的流式合成指提交文字后逐块返回音频，参考录音用于指定说话人。当前接口不提供麦克风实时变声。
 
 > **许可提醒**：SDK 与上游源码采用 Apache-2.0，但 **Breeze TTS 2 模型权重、衍生模型及自托管输出仅供研究与非商业用途**。完整条款见 [模型许可与来源](../model-licenses.md#breeze-tts-2)。
+
+## 如何控制音色和表演
+
+除了直接朗读，[官方模型卡](https://huggingface.co/BreezeBlue/Breeze-TTS-2)还介绍了三种控声方式。在 `engine.stream()` 中组合使用 `voice` 和 `instruction` 即可选择，无需传 `mode`。
+
+| 目的 | 参考音色 `voice` | 表演指令 `instruction` | 适用场景 |
+| --- | --- | --- | --- |
+| 直接朗读 | 无 | 无 | 先听文字的读音和断句。 |
+| 声音设计（Voice Design） | 无 | 描述说话人和说话方式 | 尝试不同的年龄感、音高、声音质感和节奏。 |
+| 参考克隆（Voice Clone） | 单条录音和完整转写创建的音色 | 无 | 尽量保留参考音的音色、节奏、情绪和说话风格。 |
+| 表演指导（Voice Direction） | 同上 | 描述这次怎么说 | 尽量保持同一人的声音，改变情绪、力度、语速或停顿。 |
+
+设计声音时，建议让指令和目标台词使用同一种语言。想反复使用选中的声音，可先核对样音读出的内容，再用样音和实际转写创建参考音色。单靠同一段描述或固定 `seed` 无法保证换句后听起来还是同一个人。
+
+### 语气与副语言事件
+
+**整句语气写进 `instruction`，局部动作写进 `text`。** 例如，希望对方听出笑意，可以写“轻快一点，忍着笑说”。希望听到一声笑，再接下半句，可以写 `"原来是你。[笑]我就知道。"`。两种方式可以一起用。
+
+| 事件 | 中文台词用方括号 | 英文台词用圆括号 |
+| --- | --- | --- |
+| 笑 | `[笑]` | `(laugh)` |
+| 咳嗽 | `[咳嗽]` | `(cough)` |
+| 清嗓 | `[清嗓子]` | `(clears throat)` |
+| 叹气 | `[叹气]` | `(sigh)` |
+
+这是上游列出的示例。SDK 保留标记，由模型生成相应声音。实际动作的强弱、时长和位置可能变化，甚至听不出动作。平静、兴奋、难过、耳语等可以用自然语言描述，参见[同句情绪对照](../apple-evaluation.md#跨句与情绪对照)。Breeze 接口没有独立的 `emotion`、`speed` 或 `language` 参数。
+
+**试听时先固定参考音和台词。** 先听无指令的版本，再改变指令或只加一个事件。用 `cfg_scale=1.0` 就能启用指令，想加强引导可试上游示例的 `4.0`，会增加计算量。最后更换台词和种子，分别检查音色、读音和动作是否稳定。[查看对照示例](#参考音色克隆与表演指导)
 
 ## 1. 按平台选择检查点
 
@@ -89,11 +112,14 @@ with TTSEngine(
     sf.write("breeze-design.wav", np.concatenate(chunks), engine.sample_rate)
 ```
 
-### 参考音色克隆
+### 参考音色克隆与表演指导
 
-Breeze 克隆要求提供一条参考音频和完整对应的 `prompt_text`：
+准备一段干净的单人录音 `reference.wav`。将 `prompt_text` 换成整段录音的实际内容，重复的词也保留。下面固定参考音和随机种子，生成四段 WAV 供对照。
 
 ```python
+import numpy as np
+import soundfile as sf
+
 from streamvox import TTSEngine
 
 with TTSEngine(model="breeze-tts-2-gguf") as engine:
@@ -103,12 +129,18 @@ with TTSEngine(model="breeze-tts-2-gguf") as engine:
         prompt_text="这里必须是整段参考音频的准确转录。",
         persist=False,
     )
-    chunks = list(engine.stream(
-        text="很高兴再次听到你的声音。",
-        voice=voice,
-        instruction="语速放慢，语气克制而认真。",
-        cfg_scale=4.0,
-    ))
+    line = "我还以为，今天见不到你了呢。"
+    cases = [
+        ("clone", line, "", 1.0),
+        ("smile", line, "带着笑意，轻快一点，像见到了很久没见的朋友。", 4.0),
+        ("laugh", "[笑]" + line, "", 1.0),
+        ("sigh", "[叹气]" + line, "", 1.0),
+    ]
+    for name, text, instruction, scale in cases:
+        chunks = list(engine.stream(
+            text, voice=voice, instruction=instruction, cfg_scale=scale, seed=42,
+        ))
+        sf.write(f"breeze-{name}.wav", np.concatenate(chunks), engine.sample_rate)
 ```
 
 若需跨进程复用，把 `persist` 设为 `True`。加载已保存的音色时，可在发起请求前调用 `engine.preload_voice("breeze_voice")` 预热参考前缀。
@@ -144,7 +176,7 @@ with TTSEngine(model="breeze-tts-2-gguf", device="gpu:0", registry=registry) as 
 | `seed` | `None` | 随机种子（非负整数）。 |
 | `max_new_tokens` | `750`（`1..750`） | 单次最大生成帧数（750 帧约 60 秒音频）。 |
 | `chunk_frames` / `first_chunk_frames` | 通用路径 `2` / `None`，Apple 原生路径 `1` / `1` | 稳态每块帧数与首块帧数，取值 `1..25`。首块为 `None` 时沿用稳态帧数。 |
-| `speaker_slot` | `None`（默认 `[S0]`） | 指定内置说话人槽位 `[S0]` 至 `[S9]`。 |
+| `speaker_slot` | `None`（沿用音色槽位，默认 `[S0]`） | 可用 `[S0]` 至 `[S9]` 覆盖本次调用的说话人槽位。 |
 | `stream` | `True` | 设为 `False` 时合并为单块完整波形返回。 |
 
 ### `PrecisionPolicy` 档位差异
@@ -156,7 +188,9 @@ with TTSEngine(model="breeze-tts-2-gguf", device="gpu:0", registry=registry) as 
 
 ## 4. 自定义 LoRA 与说话人槽位
 
-通用包支持为 **`backbone`** 和 **`depth`** 挂载 `gguf_lora` 或 `soft_embedding`，并允许与内置 `[S0]..[S9]` 槽位（打包时用 `streamvox-voice pack --trigger-slot "[S1]"` 绑定，或请求时用 `speaker_slot` 覆盖）以及 `cfg_scale != 1.0` 同时启用，跨音色前缀缓存自动隔离。两套 Apple 检查点均不支持通用 GGUF LoRA。打包与加载方式见 [使用指南 — 自定义 LoRA](../usage.md#2-使用自定义-lora-音色包)。
+StreamVox 负责加载已训练好的适配器。通用包可在 `backbone` 和 `depth` 挂载 `gguf_lora`，在 `backbone` 挂载 `soft_embedding` 软前缀。两套 Apple 原生检查点均不支持挂载这两种适配器，仍可使用参考克隆和表演指导。
+
+`[S0]` 至 `[S9]` 是说话人槽位。一次调用的参考与目标台词共用一个槽位，不能靠切换槽位调用十套固定音色或在同一请求中分配多人对白。适配器训练时若使用了特定槽位，打包时可用 `streamvox-voice pack --trigger-slot "[S1]"` 绑定，合成时可用 `speaker_slot` 覆盖。槽位、适配器和指令引导可同时使用。详见[音色包打包与加载](../usage.md#2-使用自定义-lora-音色包)。
 
 ## 5. Windows Q8 基准
 

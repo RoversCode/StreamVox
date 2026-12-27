@@ -5,6 +5,17 @@ from __future__ import annotations
 from typing import Any
 
 
+def canonical_model_id(name: str) -> str:
+    """Accept the two upstream names without changing paths or custom model IDs."""
+    return {
+        "zonos3": "zonos3-mini-gguf",
+        "zonos3-mini": "zonos3-mini-gguf",
+        "zonos3-mini-gguf": "zonos3-mini-gguf",
+        "ming-3.0-tts": "ming-3.0-tts-0.5b",
+        "ming-3.0-tts-0.5b": "ming-3.0-tts-0.5b",
+    }.get(name.lower(), name)
+
+
 def family_id(model_id: str) -> str:
     from .breeze_realtime import FAMILY, VARIANT
 
@@ -16,7 +27,7 @@ def list_model_variants(model: str) -> dict[str, str]:
     from .breeze_realtime import FAMILY, VARIANT
     from .families import default_registry
 
-    base = family_id(model)
+    base = family_id(canonical_model_id(model))
     if base not in default_registry:
         raise ValueError(f"unsupported model: {model}")
     result = {"original": base}

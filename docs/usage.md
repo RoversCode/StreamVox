@@ -53,6 +53,42 @@ with TTSEngine(model="qwen3-tts-clone-0.6b-gguf", device="auto") as engine:
 
 完整命令行调用示例见 [example/synthesize.py](../example/synthesize.py)。
 
+## 用同一个音色换情绪
+
+[ZONOS3-Mini](models/zonos3-mini.md) 和 [Ming 3.0 TTS](models/ming-3.0-tts.md) 都支持一条录音建音色。下面每个模型只提取一次声纹，随后在这个模型内复用。固定同一个种子便于对照。同一个整数在不同模型中对应的噪声不同。
+
+```python
+from contextlib import closing
+import soundfile as sf
+from streamvox import TTSEngine
+
+for model in ("ZONOS3", "Ming-3.0-TTS"):
+    with TTSEngine(model) as engine:
+        voice = engine.create_voice("demo", audio_path="reference.wav", persist=False)
+        for emotion in ("中性", "高兴", "悲伤", "愤怒"):
+            stream = engine.stream("原来你还留着那张照片。", voice=voice, emotion=emotion, seed=42)
+            with closing(stream), sf.SoundFile(f"{model}-{emotion}.wav", "w", engine.sample_rate, 1) as out:
+                for chunk in stream:
+                    out.write(chunk)
+```
+
+两者都使用 `mode="embedding"`。Ming 还支持 `mode="continuation"`，这时创建音色必须提供准确的 `prompt_text`。遇到角色音色漂移，先换种子或减弱控制强度，再比较续读。两款模型的音色包不可混用，也不接受动态 LoRA。
+
+两个平台直接读取同一套模型文件。Apple Silicon 默认使用 MLX / Metal。Windows NVIDIA 环境安装 `[onnx-cuda]` 后，`device="auto"` 会探测 CUDA 设备，缺少运行库或设备时走 NumPy CPU。指定 `device="gpu:0"` 可以让设备不可用时直接报错。指定 `device="cpu"` 可以在同一台机器对照。
+
+```python
+from streamvox import TTSEngine
+
+with TTSEngine("Ming-3.0-TTS", device="gpu") as engine:
+    print(engine.actual_backends)
+    # Windows NVIDIA 上应有 cuda 字段，包含 backbone、flow、audio_vae。
+    # speaker_encoder 单独使用 CPUExecutionProvider。
+```
+
+ZONOS3 的声纹、主干和 ZAC 都能使用 CUDA。两款模型均不走 llama.cpp，不能指定 `llama_backend`。Ming 的 `onnx_provider` 只用于声纹提取，可省略或选 `"cpu"`。在 `actual_backends` 里看到 `onnx: cpu` 时，仍要看 `cuda` 或 `mlx` 字段确认生成后端。没有 `cuda` 和 `mlx` 时，生成后端显示在 `numpy`。
+
+Windows 使用默认的 `lossless`。Ming 按原始 BF16 位模式读取主干与流匹配的矩阵，乘加使用 FP32。设为 `strict_fp32` 会先把这些矩阵展开成 FP32，再交给 cuBLAS。ZONOS3 保留 GGUF 原有的专家量化。两款模型都不接受 `native_bf16`。控制方式、首包延迟和音色稳定性见[实测](voice-results.md)。
+
 ## 测量首包与连续性
 
 [Mac 实测](../README.md#mac-首包与统一内存)和 [Windows 实测](../README.md#windows-首包与显存)均从调用 `stream()` 开始计时。下载、引擎初始化、创建和预加载音色单独计时。第一个非空 PCM 块就是首包，里面可能有静音。如果播放器还要预缓冲，用户听见声音会更晚。
@@ -259,7 +295,7 @@ engine.evict_voice_adapters("alice")
 | --- | --- | --- |
 | Qwen3-TTS (`0.6B` / `1.7B`) | `talker`, `predictor` | `gguf_lora`, `soft_embedding` |
 | S2-Pro (`4B`) | `slow`, `fast` | `gguf_lora` |
-| Breeze TTS 2 | `backbone`, `depth` | `gguf_lora`, `soft_embedding`（可与 `[S0]..[S9]` 槽位、CFG 共存） |
+| [Breeze TTS 2](models/breeze-tts-2.md#4-自定义-lora-与说话人槽位) | `backbone`, `depth` | `gguf_lora`（两个阶段）、`soft_embedding`（仅 `backbone`），可与槽位、CFG 共用 |
 | VoxCPM2 | `base_lm`, `residual_lm`, `locdit` | `gguf_lora`（双 LM）；`onnx_adapter` / `onnx_fixed_slot`（`locdit`） |
 | MOSS-TTS-Nano（GGUF 路径） | `global_lm`, `local_lm` | `gguf_lora` |
 
@@ -390,7 +426,7 @@ MOSS 通用包内置 F16 GGUF。VoxCPM2 通用包附带 CUDA BF16 图，需选�
 | 常见问题 | 排查与解决 |
 | --- | --- |
 | 安装报错或导入冲突 | 确认环境为 CPython 3.12（Windows x64 或 macOS arm64）。`cpu`、`directml`、`onnx-cuda` 只能选装其一。Linux 源码运行需带 `--no-install-project`。 |
-| 提示不认识 `variant` 或无法导入 `list_model_variants` | 检查当前解释器中的 `streamvox.__version__` 和 `streamvox.__file__`。公开的 3.1.2 安装包没有这些入口。请在独立环境使用 3.2.1，避免混装旧的独立扩展。 |
+| 提示不认识 `variant` 或无法导入 `list_model_variants` | 检查当前解释器中的 `streamvox.__version__` 和 `streamvox.__file__`。公开的 3.1.2 安装包没有这些入口。请在独立环境使用 3.3.0，避免混装旧的独立扩展。 |
 | 找不到 DLL 或 `.so` 共享库 | Windows 源码环境运行 `python -m streamvox.native_assets --project-root .`；Linux 确认 `b8683` 共享库已复制到 `streamvox/bin/` 且配置了 `LD_LIBRARY_PATH`。 |
 | 模型校验报错 | 确认下载完整无中断；如果手动替换过模型文件，先关闭 `fast_verify` 或删除目录里的 `.streamvox_verified.json` 重新校验。 |
 | 音色找不到或指纹不匹配 | 跨进程复用的音色需在 `create_voice()` 时传 `persist=True`，或先调用 `register_voice()`；LoRA 音色包的 `base_compat_fingerprint` 必须与当前底座一致。 |

@@ -2,7 +2,7 @@
 
 [返回 README](../README.md) · [使用文档](usage.md) · [模型适配](model-adapter-guide.md)
 
-StreamVox 3.2.1 提供 Windows x64 和 macOS 15+ arm64 的 CPython 3.12 wheel。Windows 归档携带 DLL，Mac 归档携带支持 Metal 的 llama.cpp 动态库。自有 Python 模块以可读源码分发。源码发行包（sdist）含 Windows 运行库，Linux x86_64 请从 Git 仓库配合 Linux 共享库运行。
+StreamVox 3.3.0 提供 Windows x64 和 macOS 15+ arm64 的 CPython 3.12 wheel。Windows 归档携带 DLL，Mac 归档携带支持 Metal 的 llama.cpp 动态库。自有 Python 模块以可读源码分发。源码发行包（sdist）含 Windows 运行库，Linux x86_64 请从 Git 仓库配合 Linux 共享库运行。
 
 [开发环境](#macos-开发环境) · [测试命令](#测试矩阵与验证命令) · [模型资源测试](#模型资源测试) · [发行构建](#发行构建) · [模型仓库维护](modelscope-hub-cheatsheet.md)
 
@@ -22,7 +22,7 @@ streamvox/
   backends/                  # Layer 1：device/cuda/core_native.py/llama(runtime,lora)/ort(session,graph_runner,lora)
   stages/                    # Layer 2：autoregressive/depth_predictor/flow_dit/prefix_cache/sampler/gpu_ops/vocoder
   pipeline/                  # Layer 3：chunking/scheduler(UnifiedStreamingPipeline)/telemetry
-  families/                  # Layer 4：base/registry/builtin/text_processing + 5 大模型家族与 config/*.yaml
+  families/                  # Layer 4：base/registry/builtin/text_processing + 7 个模型家族与 config/*.yaml
   assets/                    # Layer 5：model_bundle/voice_bundle/voice_store/download/pinned_download/safetensors_io
   utils/                     # 日志、Mel 与计时工具
   bin/                       # 平台原生运行库，未收入 Git，由对应平台的准备工具恢复
@@ -141,8 +141,9 @@ uv run --no-sync python -m pytest tests/test_release_contract.py tests/test_open
 # 分层架构、可选原生核心桥接与引擎集成单测
 uv run --no-sync python -m pytest tests/test_backends_layer.py tests/test_core_native.py tests/test_stages_pipeline.py tests/test_assets_layer.py tests/test_engine_integration.py -q
 
-# 五大模型家族与离线资产转换工具单测
+# 七个模型家族与离线资产转换工具单测
 uv run --no-sync python -m pytest tests/test_family_qwen3.py tests/test_qwen_cuda_capture.py tests/test_family_s2_pro.py tests/test_family_breeze.py tests/test_family_voxcpm2.py tests/test_family_moss.py tests/test_convert_assets.py -q
+uv run --no-sync python -m pytest tests/test_embedding_families.py tests/test_ming_stages.py tests/test_zonos3_stages.py tests/test_voice_cuda.py tests/test_upstream_checkpoints.py -q
 ```
 
 各测试分组的覆盖范围：
@@ -162,6 +163,20 @@ uv run --no-sync python -m tools.convert_assets.cli --help
 uv run --no-sync python -m streamvox.assets.voice_bundle --help
 uv run --no-sync python tools/benchmark_streamvox_models.py --help
 ```
+
+### 声纹模型的真机测试
+
+先下载 [ZONOS3](models/zonos3-mini.md) 和 [Ming](models/ming-3.0-tts.md) 的固定权重。两个平台都可用环境变量 `STREAMVOX_TEST_VOICE_WAV` 指向本地参考录音，`STREAMVOX_TEST_VOICE_TEXT` 提供准确转写，再运行 `python -m pytest tests/test_embedding_real.py -q`。测试会禁止网络连接，覆盖音色重载、中途取消、切换情绪、整句和流式结果一致性、Ming 续读。
+
+在 Windows NVIDIA 隔离环境中启用 CUDA 数值对照。下面的变量仅供当前测试进程使用，限制 BLAS 线程是为了让 NumPy 对照耗时可控。
+
+```powershell
+$env:STREAMVOX_TEST_CUDA = "1"
+$env:OPENBLAS_NUM_THREADS = "4"
+python -m pytest tests/test_voice_cuda.py tests/test_embedding_real.py -q -rs
+```
+
+未安装权重时，依赖权重的测试会跳过。检查跳过原因，再运行[首包和总实时率复测](voice-results.md)。路由检查和纯 Python 单测不能代替 GPU 上的真实合成。
 
 ## 离线资产转换与验证门禁
 

@@ -1,5 +1,7 @@
 # Windows 11 上的首包和资源实测
 
+3.3.0 新增的两款声纹模型在 Windows NVIDIA 上的速度、控制效果与复测方法见 [ZONOS3 和 Ming 双平台实测](voice-results.md)。
+
 [首页选型](../README.md#windows-首包与显存) · [逐句数据](performance-windows-3.2.0.json) · [同一批输入的 Mac 结果](apple-results.md#320-正式包) · [Qwen 中断排查](#qwen-在-cuda-上中断的原因) · [本机复测](#本机复测)
 
 ## 测试条件

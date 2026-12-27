@@ -2,19 +2,21 @@
 
 StreamVox 是一个本地运行的 Python 流式语音合成（TTS）库。传入文本和可选的参考音频、音色描述或 LoRA 音色包，引擎会逐块输出单声道 `float32` PCM 波形，可交给播放器、推流或保存为 WAV 文件。
 
-通用模型使用 llama.cpp 和 ONNX Runtime，Apple Silicon 原生模型使用 MLX 和 Metal。**推理无需 PyTorch**。首次按名称加载且本地没有对应模型时，SDK 从 ModelScope 下载并校验权重。模型就绪后可离线运行。
+按模型选择 llama.cpp、ONNX Runtime、专用 CUDA 算子或 NumPy，Apple Silicon 支持 MLX 和 Metal。**推理无需 PyTorch**。首次按名称加载且本地没有对应模型时，SDK 从 ModelScope 下载并校验权重。模型就绪后可离线运行。
 
-**StreamVox 3.2.1** 修复了 Qwen3-TTS 使用 CUDA 时可能导致进程退出的图捕获冲突，并缩短同卡流式合成等待第二包的时间。[查看修复与实测](docs/windows-results.md#qwen-在-cuda-上中断的原因)。从 3.2.0 升级可以复用已有模型和音色，Mac 上的 Breeze 原版与实时版选择方式不变。
+**StreamVox 3.3.0** 新增 [ZONOS3-Mini](docs/models/zonos3-mini.md) 和 [Ming 3.0 TTS 0.5B](docs/models/ming-3.0-tts.md)。同一条参考录音可以配不同情绪，默认无需转写。两个模型都支持 Apple Silicon 上的 Metal 和 Windows 上的 NVIDIA CUDA，输出 44.1 kHz 音频。[查看两平台实测与音色对照](docs/voice-results.md)
 
-支持 CPython 3.12，适用于 Windows x64 和 [macOS 15+ Apple Silicon](docs/macos.md)。Linux x86_64 可从源码运行。两个平台的安装包和校验文件见 [v3.2.1 Releases](https://github.com/RoversCode/StreamVox/releases/tag/v3.2.1)。[从 2.x 或 3.x 升级](docs/migration-3.md) · [SDK 许可证](LICENSE) · [模型许可](docs/model-licenses.md)
+支持 CPython 3.12，适用于 Windows x64 和 [macOS 15+ Apple Silicon](docs/macos.md)。Linux x86_64 可从源码运行。两个平台的安装包和校验文件见 [v3.3.0 Releases](https://github.com/RoversCode/StreamVox/releases/tag/v3.3.0)。[从 2.x 或 3.x 升级](docs/migration-3.md) · [SDK 许可证](LICENSE) · [模型许可](docs/model-licenses.md)
 
 ## 文档导航
 
 - **快速上手**　[模型怎么选](#模型怎么选) · [Mac 上的原版与实时版](#mac-上的原版与实时版) · [Mac 首包与内存](#mac-首包与统一内存) · [Windows 首包与显存](#windows-首包与显存) · [安装](#安装) · [快速开始](#快速开始) · [完整使用指南](docs/usage.md)
-- **模型指南**　[Qwen3-TTS](docs/models/qwen3-tts-clone.md) · [S2-Pro](docs/models/s2-pro.md) · [Breeze TTS 2](docs/models/breeze-tts-2.md) · [VoxCPM2](docs/models/voxcpm2.md) · [MOSS-TTS-Nano](docs/models/moss-tts-nano.md)
+- **模型指南**　[Qwen3-TTS](docs/models/qwen3-tts-clone.md) · [S2-Pro](docs/models/s2-pro.md) · [Breeze TTS 2](docs/models/breeze-tts-2.md) · [VoxCPM2](docs/models/voxcpm2.md) · [MOSS-TTS-Nano](docs/models/moss-tts-nano.md) · [ZONOS3-Mini](docs/models/zonos3-mini.md) · [Ming 3.0 TTS](docs/models/ming-3.0-tts.md)
 - **进阶与开发**　[离线权重优化（进阶）](docs/asset-optimization.md) · [接入新模型](docs/model-adapter-guide.md) · [构建与测试](docs/development.md) · [模型许可](docs/model-licenses.md) · [参与贡献](CONTRIBUTING.md)
 
 ## 模型怎么选
+
+**同一个音色换情绪**可以试试 `TTSEngine("ZONOS3")` 和 `TTSEngine("Ming-3.0-TTS")`。两者默认只用参考声纹，无需转写。ZONOS3 可以调耳语、语速和声音质感，Ming 支持自由指令、笑声、叹气和带转写的续读。[同一段录音的调用示例](docs/usage.md#用同一个音色换情绪)
 
 **对话先看首包，再看后续音频能否跟上播放。** 优先试 MOSS-TTS-Nano。需要多语言克隆时先试 Qwen3-TTS 0.6B，想用文字设计音色可用 VoxCPM2。在 Mac 上用 Breeze TTS 2 做对话时，建议对比原版和实时版。
 
@@ -24,10 +26,12 @@ StreamVox 是一个本地运行的 Python 流式语音合成（TTS）库。传�
 | [`qwen3-tts-clone-0.6b-gguf`](docs/models/qwen3-tts-clone.md) | 24 kHz | 多语言克隆，优先低延迟 | 8 GiB | 3 GB 显存，5 GB 内存 | Apache-2.0 |
 | [`qwen3-tts-clone-1.7b-gguf`](docs/models/qwen3-tts-clone.md) | 24 kHz | 多语言克隆，侧重音色还原 | 12 GiB | 4 GB 显存，6 GB 内存 | Apache-2.0 |
 | [`voxcpm2-gguf`](docs/models/voxcpm2.md) | 48 kHz | 文字设计音色、参考克隆、续写 | 8 GiB | 8 GB 显存，12 GB 内存 | Apache-2.0 |
-| [`breeze-tts-2-gguf`](docs/models/breeze-tts-2.md) | 24 kHz | 中英文克隆、声音设计、语气引导 | 原版 12 GiB，实时版 8 GiB | 12 GB 显存，16 GB 内存 | 限研究与非商用 |
+| [`breeze-tts-2-gguf`](docs/models/breeze-tts-2.md) | 24 kHz | 中英文克隆、声音设计、[表演指导与副语言事件](docs/models/breeze-tts-2.md#如何控制音色和表演) | 原版 12 GiB，实时版 8 GiB | 12 GB 显存，16 GB 内存 | 限研究与非商用 |
+| [`zonos3-mini-gguf`](docs/models/zonos3-mini.md) | 44.1 kHz | 声纹克隆、情绪、耳语、音色质感 | 16 GiB 实测 | RTX 4090 实测，支持 CPU | Apache-2.0 |
+| [`ming-3.0-tts-0.5b`](docs/models/ming-3.0-tts.md) | 44.1 kHz | 声纹克隆、续读、指令、副语言事件 | 16 GiB 实测 | RTX 4090 实测，支持 CPU | MIT |
 | [`s2-pro-4b-gguf`](docs/models/s2-pro.md) | 44.1 kHz | 多人对白、多参考音色、情绪标签 | 16 GiB | 12 GB 显存，8 GB 内存（默认上下文） | 限研究与非商用 |
 
-Mac 列是 [SDK 推荐原生权重](streamvox/assets/apple-models.json)时要求的设备总内存，还需满足 Metal 工作集和特性要求。Windows 列为配置建议。**实际占用**见[分平台实测](#实测速度与资源占用)，模型用途与再分发限制见[模型许可](docs/model-licenses.md)。
+ZONOS3 和 Ming 直接使用上游固定版本的权重，表中列出两端的实测设备，尚未测定最低内存。其余模型的 Mac 列是 [SDK 推荐原生权重](streamvox/assets/apple-models.json)时要求的设备总内存，还需满足 Metal 工作集和特性要求。其余 Windows 配置供选型参考。**实际占用**见[分平台实测](#实测速度与资源占用)，模型用途与再分发限制见[模型许可](docs/model-licenses.md)。
 
 `TTSEngine` 可复用已保存的参考音色。在支持的模型和后端上，还能[切换或叠加 LoRA 音色](docs/usage.md#2-使用自定义-lora-音色包)，无需重新加载底座。
 
@@ -49,6 +53,23 @@ with TTSEngine(model="breeze-tts-2-gguf", variant="realtime") as engine:
 目前仅 Breeze TTS 2 提供 `realtime` 选项，需要支持 BF16 SIMD 的 Apple Silicon 和 Metal。两版均限研究与非商业用途。[查看设备要求、切换与音色复用](docs/macos.md#用同一接口选择原版或实时版)
 
 ## 实测速度与资源占用
+
+### ZONOS3 和 Ming 的首包与流式速度
+
+在 Apple M5 和 Windows RTX 4090 上，每个模型各跑 40 条。输入包含两种参考音色、情绪切换、短句和长句。首包是第一块可播放 PCM 到达的时间，开口估计还计入了录音开头的静音。总 RTF 等于总合成耗时除以总音频时长，越低越快。
+
+| 平台 | 模型 | 首包中位数 | 开口估计中位数 | 总 RTF |
+| --- | --- | ---: | ---: | ---: |
+| Windows RTX 4090 | ZONOS3 | 27 ms | 120 ms | 0.039 |
+| Windows RTX 4090 | Ming | 23 ms | 193 ms | 0.099 |
+| Mac M5，两轮 | ZONOS3 | 97–300 ms | 198–407 ms | 0.146–0.365 |
+| Mac M5，两轮 | Ming | 94–191 ms | 274–438 ms | 0.448–0.849 |
+
+Windows 两组都没有累计供音缺口超过 80 ms 的请求。Mac 上 Ming 在系统负载较高的一轮有 18 条超过该阈值，另一轮为 0 条。Mac 两轮的波形逐样本一致。接入实时对话时请连同其他常驻模型一起测试。
+
+[逐条数据、计时口径与音质检查](docs/voice-results.md) · [复测脚本](tools/benchmark_voices.py)
+
+### 3.2.0 已有模型的实测口径
 
 以下跨平台表格保留 [StreamVox 3.2.0 正式包](https://github.com/RoversCode/StreamVox/releases/tag/v3.2.0) 的实测结果。两台机器使用同一份 7.52 秒的合成参考音、转写、中文语料和[计时代码](tools/apple_eval/generate.py)。每种配置统计两轮完整测量，每轮启动独立进程，随机种子依次为 42 和 2026，第二轮倒序测模型。两边的权重、声码器和分包策略不同，结果反映整套配置的表现。
 
@@ -156,11 +177,11 @@ with TTSEngine(model="breeze-tts-2-gguf", variant="realtime") as engine:
 
 ### macOS（Apple Silicon）
 
-从 [v3.2.1 Releases](https://github.com/RoversCode/StreamVox/releases/tag/v3.2.1) 下载 arm64 安装包，在文件所在目录用原生 CPython 3.12 执行以下命令。也可[直接运行源码](docs/macos.md#安装)。
+从 [v3.3.0 Releases](https://github.com/RoversCode/StreamVox/releases/tag/v3.3.0) 下载 arm64 安装包，在文件所在目录用原生 CPython 3.12 执行以下命令。也可[直接运行源码](docs/macos.md#安装)。
 
 ```sh
 uv venv --python 3.12
-uv pip install ./streamvox-3.2.1-cp312-none-macosx_15_0_arm64.whl
+uv pip install ./streamvox-3.3.0-cp312-none-macosx_15_0_arm64.whl
 source .venv/bin/activate
 ```
 
@@ -177,14 +198,16 @@ uv venv --python 3.12 --managed-python
 .\.venv\Scripts\Activate.ps1
 ```
 
-从 [v3.2.1 Releases](https://github.com/RoversCode/StreamVox/releases/tag/v3.2.1) 下载 `streamvox-3.2.1-cp312-none-win_amd64.whl`，按你的硬件选一条命令安装。
+从 [v3.3.0 Releases](https://github.com/RoversCode/StreamVox/releases/tag/v3.3.0) 下载 `streamvox-3.3.0-cp312-none-win_amd64.whl`，按你的硬件选一条命令安装。
 
 | 硬件环境 | 安装命令 |
 | --- | --- |
-| 纯 CPU | `uv pip install "./streamvox-3.2.1-cp312-none-win_amd64.whl[cpu]"` |
-| AMD / Intel 显卡或核显（DirectML） | `uv pip install "./streamvox-3.2.1-cp312-none-win_amd64.whl[directml]"` |
-| NVIDIA 显卡（全 CUDA，推荐） | `uv pip install "./streamvox-3.2.1-cp312-none-win_amd64.whl[onnx-cuda,llama-cuda]"` |
-| NVIDIA 显卡（ONNX 走 DirectML，语言模型走 CUDA） | `uv pip install "./streamvox-3.2.1-cp312-none-win_amd64.whl[directml,llama-cuda]"` |
+| 纯 CPU | `uv pip install "./streamvox-3.3.0-cp312-none-win_amd64.whl[cpu]"` |
+| AMD / Intel 显卡或核显（DirectML） | `uv pip install "./streamvox-3.3.0-cp312-none-win_amd64.whl[directml]"` |
+| NVIDIA 显卡（全 CUDA，推荐） | `uv pip install "./streamvox-3.3.0-cp312-none-win_amd64.whl[onnx-cuda,llama-cuda]"` |
+| NVIDIA 显卡（ONNX 走 DirectML，语言模型走 CUDA） | `uv pip install "./streamvox-3.3.0-cp312-none-win_amd64.whl[directml,llama-cuda]"` |
+
+只使用 **ZONOS3 或 Ming** 时，在 NVIDIA 机器上安装 `uv pip install "./streamvox-3.3.0-cp312-none-win_amd64.whl[onnx-cuda]"` 即可。两者直接调用 CUDA、cuBLAS 和 NVRTC。无需安装 PyTorch、llama.cpp 或单独的 CUDA Toolkit。没有可用的 CUDA 运行库时，`device="auto"` 使用 CPU。用 `device="gpu"` 可要求必须使用 GPU。
 
 > `cpu`、`directml`、`onnx-cuda` 对应不同的 ONNX Runtime 安装包，同一环境只能三选一；`llama-cuda` 可与任意一组搭配。
 

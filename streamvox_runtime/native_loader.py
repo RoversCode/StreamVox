@@ -21,13 +21,20 @@ _dll_handles: list[object] = []
 _loaded: set[str] = set()
 _onnxruntime_checked_version_fn: object | None = None
 
-NvidiaConsumer = Literal["llama", "onnx_cuda"]
+NvidiaConsumer = Literal["llama", "onnx_cuda", "voice_cuda", "voice_fft"]
 
 _NVIDIA_PACKAGES = {
+    "voice_fft": ("cufft",),
+    "voice_cuda": ("cuda_runtime", "cublas", "cuda_nvrtc"),
     "llama": ("cuda_runtime", "cublas"),
     "onnx_cuda": ("cuda_runtime", "cublas", "cudnn", "cuda_nvrtc", "cufft", "curand"),
 }
 _WINDOWS_LIBRARIES = {
+    "voice_fft": ("cufft64_11.dll",),
+    "voice_cuda": (
+        "cudart64_12.dll", "cublasLt64_12.dll", "cublas64_12.dll",
+        "nvrtc-builtins64_124.dll", "nvrtc64_120_0.dll",
+    ),
     "llama": ("cudart64_12.dll", "cublasLt64_12.dll", "cublas64_12.dll"),
     "onnx_cuda": (
         "cudart64_12.dll", "cublasLt64_12.dll", "cublas64_12.dll",
@@ -38,6 +45,8 @@ _WINDOWS_LIBRARIES = {
     ),
 }
 _LINUX_LIBRARIES = {
+    "voice_fft": ("libcufft.so.11",),
+    "voice_cuda": ("libcudart.so.12", "libcublasLt.so.12", "libcublas.so.12", "libnvrtc.so.12"),
     "llama": ("libcudart.so.12", "libcublasLt.so.12", "libcublas.so.12"),
     "onnx_cuda": (
         "libcudart.so.12", "libcublasLt.so.12", "libcublas.so.12",

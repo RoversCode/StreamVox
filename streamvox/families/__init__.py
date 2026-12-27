@@ -20,7 +20,7 @@ from .text_processing import (
     segment_text,
 )
 
-# 导入 families 包时立即完成内置 6 模型登记，保证 default_registry 开箱即用。
+# 导入 families 包时立即完成内置 8 模型登记，保证 default_registry 开箱即用。
 register_builtin_families(default_registry)
 
 __all__ = [
