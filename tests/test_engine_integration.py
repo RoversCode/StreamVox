@@ -1,4 +1,4 @@
-"""验证五层统一架构下 TTSEngine 门面、内置 6 模型注册表、多音色/LoRA 热切换与静态后端防回退。"""
+"""验证五层统一架构下 TTSEngine 门面、内置 8 模型注册表、多音色/LoRA 热切换与静态后端防回退。"""
 
 from __future__ import annotations
 
@@ -27,16 +27,18 @@ from streamvox.families import FamilyRegistry, RuntimeInfo, default_registry
 
 EXPECTED_BUILTIN_MODELS = [
     "breeze-tts-2-gguf",
+    "ming-3.0-tts-0.5b",
     "moss-tts-nano-onnx",
     "qwen3-tts-clone-0.6b-gguf",
     "qwen3-tts-clone-1.7b-gguf",
     "s2-pro-4b-gguf",
     "voxcpm2-gguf",
+    "zonos3-mini-gguf",
 ]
 
 
 def test_top_level_exports_and_builtin_registry_complete() -> None:
-    """顶层包与内置注册表必须完整暴露 6 个五层模型家族及公开类型。"""
+    """顶层包与内置注册表必须完整暴露 8 个五层模型家族及公开类型。"""
     for symbol in (
         "TTSEngine",
         "list_model_variants",

@@ -22,7 +22,7 @@ def main() -> int:
     )
     parser.add_argument("--voice-bundle", type=Path, default=None, help="可选本地 VoiceBundle v2 目录（支持 L1/L2 LoRA/混合音色）。")
     parser.add_argument("--reference-audio", type=Path, default=None, help="自行准备且有权使用的参考音频。")
-    parser.add_argument("--reference-text", default="", help="与参考音频内容一致的转写文本。")
+    parser.add_argument("--reference-text", default="", help="参考语音的转写。ZONOS3 和 Ming 声纹模式可省略，Ming 续读需要。")
     parser.add_argument("--text", required=True, help="需要合成的文本。")
     parser.add_argument("--output", type=Path, default=Path("output.wav"), help="输出 WAV 文件路径。")
     parser.add_argument("--device", default="auto", help="auto、cpu、gpu 或 gpu:设备编号。")
@@ -40,12 +40,22 @@ def main() -> int:
     if args.output.suffix.lower() != ".wav":
         parser.error("输出文件必须使用 .wav 扩展名。")
     if args.voice_bundle is None:
-        if args.reference_audio is None or not args.reference_audio.is_file():
-            parser.error("未提供 --voice-bundle 时，请通过 --reference-audio 指定存在的参考音频文件。")
-        if not args.reference_text.strip():
-            parser.error("使用参考音频克隆时，--reference-text 不能为空。")
-        if args.reference_audio.resolve() == args.output.resolve():
+        from streamvox.variants import canonical_model_id
+
+        model = canonical_model_id(args.model)
+        if (Path(args.model) / "manifest.json").is_file():
+            from streamvox.assets.model_bundle import load_local_manifest
+            model = load_local_manifest(args.model).get("model")
+        embedding_model = model in {"zonos3-mini-gguf", "ming-3.0-tts-0.5b"}
+        if args.reference_audio is None:
+            if not embedding_model or args.reference_text.strip():
+                parser.error("请通过 --reference-audio 指定参考音频文件。")
+        elif not args.reference_audio.is_file():
+            parser.error("参考音频文件不存在。")
+        elif args.reference_audio.resolve() == args.output.resolve():
             parser.error("输出路径不能覆盖参考音频。")
+        elif not args.reference_text.strip() and not embedding_model:
+            parser.error("使用该模型克隆时，--reference-text 不能为空。")
     elif not args.voice_bundle.is_dir():
         parser.error("指定的 --voice-bundle 目录不存在。")
 
@@ -73,13 +83,15 @@ def main() -> int:
         if args.voice_bundle is not None:
             voice = engine.register_voice(args.voice_bundle)
             engine.preload_voice(voice)
-        else:
+        elif args.reference_audio is not None:
             voice = engine.create_voice(
                 voice_id="example_voice",
                 audio_path=str(args.reference_audio),
-                prompt_text=args.reference_text,
+                prompt_text=args.reference_text or None,
                 persist=False,
             )
+        else:
+            voice = None
         args.output.parent.mkdir(parents=True, exist_ok=True)
         samples_written = 0
         # 逐块写入，避免为较长文本在内存中保存全部音频。

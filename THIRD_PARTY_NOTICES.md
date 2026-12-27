@@ -20,17 +20,23 @@ Windows 原生资产准备流程采用 conda-forge LLVM 包中的 `libomp.dll` �
 
 Apple Silicon 通过 [MLX](https://github.com/ml-explore/mlx) 与 mlx-metal（[MIT](third_party/licenses/mlx-MIT.txt)）调用 Metal。ONNX Runtime 执行 ONNX 计算图，NumPy 和 SoundFile 等依赖负责数组与音频处理，ModelScope 负责模型仓库访问。安装器分别取得这些 Python 发行包，它们的 LICENSE 和 NOTICE 由各自发行包携带。准确依赖和锁定版本见项目配置。[pyproject.toml](pyproject.toml) · [uv.lock](uv.lock)
 
-SDK 的正常运行使用 llama.cpp 与 ONNX Runtime。需要 Torch、torchaudio、torchvision 的参考导出和数值对照工具使用独立开发环境，并按各自依赖的原始条款使用。
+SDK 根据模型和硬件使用 llama.cpp、ONNX Runtime、NumPy 或 MLX。需要 Torch、torchaudio、torchvision 的参考导出和数值对照工具使用独立开发环境，并按各自依赖的原始条款使用。
 
 ## 模型和适配来源
 
-StreamVox 接入 Qwen3-TTS、Fish Speech / S2-Pro、VoxCPM、MOSS-TTS-Nano 和 Breeze TTS 2。模型权重由模型目录提供，转换为 GGUF、ONNX 或 MLX 的权重仍按原始模型许可使用。注册名、原始权利人、下载来源及商业使用范围集中记录在模型许可表。[模型许可与来源](docs/model-licenses.md)
+StreamVox 接入 Qwen3-TTS、Fish Speech / S2-Pro、VoxCPM、MOSS-TTS-Nano、Breeze TTS 2、ZONOS3-Mini 和 Ming 3.0 TTS。模型权重由模型目录提供，转换为 GGUF、ONNX 或 MLX 的权重仍按原始模型许可使用。注册名、原始权利人、下载来源及商业使用范围集中记录在模型许可表。[模型许可与来源](docs/model-licenses.md)
 
 S2-Pro 的 [Fish Audio Research License](third_party/licenses/s2-pro-model.txt) 要求单独取得商业用途许可，并保留相应模型归属说明。Built with Fish Audio。原许可要求的声明如下。
 
 > This model is licensed under the Fish Audio Research License, Copyright © 39 AI, INC. All Rights Reserved.
 
 维护者纳入上游源码或派生实现时，应记录实际使用的提交，并保存该版本的原始归属与许可。上游后续分支的许可证变化按新版本分别核对。
+
+## ZONOS3-Mini 与 Ming 3.0 TTS
+
+ZONOS3-Mini 的 GGUF 读取、声纹网络、主干与流式声码器适配自 [Zyphra/ZONOS3-Mini](https://github.com/Zyphra/ZONOS3-Mini/tree/9d9dfaae33f8b8303f22966e7b047fb976f261b2)，保留 [Zyphra MIT 声明](third_party/licenses/zonos3-mini-MIT.txt)。Gated DeltaNet 的 Metal 内核另含 [Apple MLX LM 的 MIT 声明](third_party/licenses/mlx-lm-MIT.txt)。
+
+Ming 3.0 TTS 0.5B 的提示格式、流匹配和音频 VAE 参考 [inclusionAI/Ming-3.0-tts](https://github.com/inclusionAI/Ming-3.0-tts/tree/c88c023ea6ccc08fd1e7a1d289cb6246c21deff1) （[inclusionAI MIT 声明](third_party/licenses/ming-3.0-tts-MIT.txt)）和 [mlx-audio 0.6.13](https://pypi.org/project/mlx-audio/0.6.13/)，保留 [mlx-audio MIT 声明](third_party/licenses/mlx-audio-MIT.txt)。SDK 不需要安装这两个上游推理包。
 
 ## Breeze TTS 2 派生运算
 

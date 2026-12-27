@@ -41,7 +41,7 @@ from .hardware import assess_and_log_hardware
 from .paths import get_default_model_root
 from .pipeline.telemetry import StreamTelemetry
 from .utils.log import logger
-from .variants import family_id, manifest_id, select_id
+from .variants import canonical_model_id, family_id, manifest_id, select_id
 
 
 class TTSEngine:
@@ -596,7 +596,7 @@ class TTSEngine:
         if isinstance(model, Path):
             model_str = str(model)
         elif isinstance(model, str):
-            model_str = model
+            model_str = model if model in self.registry else canonical_model_id(model)
         else:
             raise TypeError("model must be a string or Path")
         if not model_str.strip():
@@ -653,6 +653,9 @@ class TTSEngine:
         base = family_id(model_name)
         if base not in self.registry:
             raise ValueError(f"unsupported model: {model_name}")
+        check_backend = getattr(self.registry.get(base), "validate_execution_options", None)
+        if check_backend is not None:
+            check_backend(self.device, self.precision, self.llama_backend, self.onnx_provider)
         if base != model_name and self.precision is not PrecisionPolicy.APPLE_MIXED:
             raise ValueError("实时版需要 Apple Silicon、Metal 和 apple_mixed 精度")
 

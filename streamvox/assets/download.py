@@ -11,7 +11,7 @@ import shutil
 from typing import Any, Sequence
 from uuid import uuid4
 
-from ..variants import family_id, manifest_id
+from ..variants import canonical_model_id, family_id, manifest_id
 from .manifests import DEFAULT_MODELSCOPE_REPOS
 from .model_bundle import (
     OPTIONAL_RUNTIME_ASSET_ROLES,
@@ -85,7 +85,7 @@ def download_model(
         revision: 固定版本下载使用的完整 40 位 Git 提交哈希。
         expected_manifest_sha256: 固定版本下载使用的预期远端清单 64 位 SHA256。
         variant: auto 按设备选择，original 明确使用原版，apple 固定 Mac 检查点，realtime 单独安装特化版，universal 恢复通用包。
-        local_snapshot: 已预下载的 Apple 模型目录，完全离线，仅安装 SDK 固定的文件。
+        local_snapshot: 已预下载的 Apple 模型或原始 ZONOS3 / Ming 模型目录，仅安装 SDK 固定的文件。
 
     Returns:
         返回 `DownloadResult`，包含发布后的目录与运行资产路径列表。
@@ -100,7 +100,17 @@ def download_model(
         raise ValueError("固定版本下载必须同时提供 revision 和 expected_manifest_sha256")
 
     from .apple import choose
-    pin = choose(model, variant, revision, expected_manifest_sha256)
+    from . import upstream
+
+    model = canonical_model_id(model)
+    if model in upstream.FILES:
+        if variant not in {"auto", "original", "universal"}:
+            raise ValueError(f"模型 {model} 不支持版本 {variant}")
+        pin = upstream.checkpoint(model)
+        if revision is not None and (revision, expected_manifest_sha256) != (pin["revision"], pin["manifest_sha256"]):
+            raise ValueError("指定版本与 SDK 固定的上游文件不匹配")
+    else:
+        pin = choose(model, variant, revision, expected_manifest_sha256)
     if variant == "realtime":
         # All cache, lock, repair and publish paths use the variant ID, never the family alias.
         from ..variants import select_id
@@ -126,7 +136,7 @@ def download_model(
 
     target_dir = target_root / model
     if pin and target_dir.is_symlink():
-        raise ValueError("不支持将 Apple 模型安装到符号链接")
+        raise ValueError("不支持将固定版本模型安装到符号链接")
     _check_cancelled(cancel_event)
     download_cache_root = (
         Path(cache_dir).expanduser().resolve()
@@ -167,9 +177,14 @@ def _install(*, model, target_dir, pin, download_cache_dir, repo_id, progress_ca
         DownloadProgress(model=model, phase="download", completed_bytes=0, total_bytes=None),
     )
 
+    sdk_manifest = pin.get("manifest") if pin else None
     if local_snapshot is not None:
         downloaded_root = Path(local_snapshot).expanduser()
-        if downloaded_root.is_symlink() or not _installed(downloaded_root, pin, check_cancelled=check):
+        if downloaded_root.is_symlink() or not downloaded_root.is_dir():
+            raise ValueError("离线模型目录无效")
+        if sdk_manifest is not None and (downloaded_root / "ckpt").is_dir():
+            sdk_manifest = None  # 也允许迁移已安装的 ModelBundle。
+        if sdk_manifest is None and not _installed(downloaded_root, pin, check_cancelled=check):
             raise ValueError("离线模型与 SDK 固定清单不匹配")
     elif revision is not None:
         from .pinned_download import download_pinned_snapshot
@@ -189,15 +204,21 @@ def _install(*, model, target_dir, pin, download_cache_dir, repo_id, progress_ca
             )
 
         assert expected_manifest_sha256 is not None
-        downloaded_root = download_pinned_snapshot(
-            repository=repo_id,
-            revision=revision,
-            expected_manifest_sha256=expected_manifest_sha256,
-            cache_dir=download_cache_dir,
-            report=_report,
-            check_cancelled=lambda: _check_cancelled(cancel_event),
-            **({"previous_dir": target_dir, "pinned_files": pin["files"]} if pin else {}),
-        )
+        if sdk_manifest is not None:
+            from .upstream import download_snapshot
+            downloaded_root = download_snapshot(
+                pin, download_cache_dir, target_dir, lambda: _check_cancelled(cancel_event), _report,
+            )
+        else:
+            downloaded_root = download_pinned_snapshot(
+                repository=repo_id,
+                revision=revision,
+                expected_manifest_sha256=expected_manifest_sha256,
+                cache_dir=download_cache_dir,
+                report=_report,
+                check_cancelled=lambda: _check_cancelled(cancel_event),
+                **({"previous_dir": target_dir, "pinned_files": pin["files"]} if pin else {}),
+            )
     else:
         snapshot_download = _resolve_modelscope_snapshot_download()
         downloaded_root = Path(snapshot_download(repo_id=repo_id, cache_dir=str(download_cache_dir))).resolve()
@@ -208,6 +229,7 @@ def _install(*, model, target_dir, pin, download_cache_dir, repo_id, progress_ca
     try:
         _copy_downloaded_repo(
             downloaded_root=downloaded_root,
+            sdk_manifest=sdk_manifest,
             link_files=bool(pin) and local_snapshot is None,
             pinned_files=pin["files"] if pin else None,
             target_dir=publish_dir,
@@ -258,7 +280,7 @@ def _install(*, model, target_dir, pin, download_cache_dir, repo_id, progress_ca
             DownloadProgress(model=model, phase="publish", completed_bytes=1, total_bytes=1),
         )
         if pin and not _installed(publish_dir, pin, recheck=False, check_cancelled=check):
-            raise ValueError("Mac 模型包含缺失或未匹配的固定文件")
+            raise ValueError("模型包含缺失或未匹配的固定文件")
         swapped = False
         if pin:
             from .apple_install import preserve_local_files, swap_directories
@@ -372,6 +394,7 @@ def _resolve_modelscope_snapshot_download() -> Any:
 def _copy_downloaded_repo(
     *,
     downloaded_root: Path,
+    sdk_manifest: bytes | None = None,
     link_files: bool = False,
     pinned_files: list[dict] | None = None,
     target_dir: Path,
@@ -382,8 +405,16 @@ def _copy_downloaded_repo(
     """将已下载快照完整复制到隐藏暂存目录并上报复制进度。"""
     target_dir.mkdir(parents=True, exist_ok=True)
     if pinned_files is not None:
-        paths = [normalize_safe_relative_path(row["path"]) for row in pinned_files] + ["manifest.json"]
+        paths = [normalize_safe_relative_path(row["path"]) for row in pinned_files]
+        if sdk_manifest is not None:
+            (target_dir / "manifest.json").write_bytes(sdk_manifest)
+            paths = [path.removeprefix("ckpt/") for path in paths]
+        else:
+            paths.append("manifest.json")
         source_files = [downloaded_root / path for path in sorted(paths)]
+        for path in source_files:
+            if path.is_symlink() or not path.is_file() or not path.resolve().is_relative_to(downloaded_root.resolve()):
+                raise ValueError(f"缺失模型文件或路径越界：{path.name}")
     else:
         source_files = [path for path in sorted(downloaded_root.rglob("*")) if path.is_file()]
     total_bytes = sum(path.stat().st_size for path in source_files)
@@ -391,6 +422,8 @@ def _copy_downloaded_repo(
     for index, source_path in enumerate(source_files, start=1):
         _check_cancelled(cancel_event)
         relative_path = source_path.relative_to(downloaded_root)
+        if sdk_manifest is not None and relative_path.name != "LICENSE":
+            relative_path = Path("ckpt") / relative_path
         destination = target_dir / relative_path
         destination.parent.mkdir(parents=True, exist_ok=True)
         if pinned_files is not None:
@@ -524,6 +557,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--source", default="modelscope")
     parser.add_argument("--target", default="./ckpts")
     parser.add_argument("--revision")
+    parser.add_argument("--local-snapshot", type=Path, help="从本地的固定版本原始仓库或模型目录离线安装。")
     parser.add_argument(
         "--variant", choices=("auto", "original", "apple", "realtime", "universal"), default="auto",
         help="auto 按设备选择，original 选择原版，realtime 单独安装 Breeze 的 Apple Silicon 实时版。"
@@ -540,6 +574,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         model=args.model,
         source=args.source,
         target=args.target,
+        local_snapshot=args.local_snapshot,
         revision=args.revision,
         variant=args.variant,
         expected_manifest_sha256=args.expected_manifest_sha256,
