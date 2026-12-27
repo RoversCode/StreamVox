@@ -8,7 +8,16 @@ on:
   pull_request:
     paths:
       - "streamvox/assets/**"
+      - "streamvox/backends/cuda.py"
+      - "streamvox/backends/llama/runtime.py"
+      - "streamvox/backends/ort/session.py"
+      - "streamvox/breeze_realtime/__main__.py"
+      - "streamvox/families/qwen3/**"
+      - "streamvox/stages/depth_predictor.py"
+      - "tests/test_breeze_realtime.py"
       - "tests/test_download.py"
+      - "tests/test_macos_runtime.py"
+      - "tests/test_qwen_cuda_capture.py"
       - "native/streamvox_core/**"
       - ".github/workflows/build-streamvox-core.yml"
   release:
@@ -86,7 +95,11 @@ jobs:
           tests/test_platform_routing.py tests/test_download.py tests/test_pinned_download.py
           tests/test_assets_layer.py tests/test_execution_plan_llama_backend.py
           tests/test_llama_backend_selection.py tests/test_explicit_backend.py
-          tests/test_no_torch_runtime.py tests/test_release_contract.py
+          tests/test_no_torch_runtime.py tests/test_release_contract.py tests/test_qwen_cuda_capture.py
+          tests/test_breeze_realtime.py::test_wav_cleanup_on_failed_generation
+          tests/test_breeze_realtime.py::test_wav_cleanup_closes_file_before_unlink
+          tests/test_breeze_realtime.py::test_wav_exclusive_creation_preserves_existing_output
+          tests/test_macos_runtime.py::test_darwin_memory_does_not_call_linux_sysconf
 
   windows_sdk:
     if: github.event_name == 'workflow_dispatch' && inputs.windows_sdk && inputs.windows_run == '' && inputs.release_tag == ''

@@ -6,13 +6,13 @@
 
 ## 安装
 
-从 [v3.2.0 Releases](https://github.com/RoversCode/StreamVox/releases/tag/v3.2.0) 下载 Apple Silicon wheel 和 `SHA256SUMS.txt`。在 wheel 所在目录执行以下命令，也可以按下方步骤直接运行源码。
+从 [v3.2.1 Releases](https://github.com/RoversCode/StreamVox/releases/tag/v3.2.1) 下载 Apple Silicon wheel 和 `SHA256SUMS.txt`。在 wheel 所在目录执行以下命令，也可以按下方步骤直接运行源码。
 
 ```sh
-grep -F '  streamvox-3.2.0-cp312-none-macosx_15_0_arm64.whl' SHA256SUMS.txt | shasum -a 256 -c -
+grep -F '  streamvox-3.2.1-cp312-none-macosx_15_0_arm64.whl' SHA256SUMS.txt | shasum -a 256 -c -
 uv venv --python 3.12
 .venv/bin/python -c 'import platform; assert platform.machine() == "arm64"'
-uv pip install "./streamvox-3.2.0-cp312-none-macosx_15_0_arm64.whl"
+uv pip install "./streamvox-3.2.1-cp312-none-macosx_15_0_arm64.whl"
 .venv/bin/python -c 'import streamvox; print(streamvox.__version__, streamvox.__file__)'
 ```
 
@@ -202,4 +202,4 @@ done
 .venv/bin/python -m tools.build_macos_wheel
 ```
 
-3.2.0 的 Mac wheel 使用本机签名的动态库。单独构建结果可用于本地验证。向 GitHub 发布两个平台的安装包时，按[双平台发行流程](development.md#组合-windows-与-macos-发行包)核对同一个源码提交和校验文件。
+3.2.1 的 Mac wheel 使用本机签名的动态库。单独构建结果可用于本地验证。向 GitHub 发布两个平台的安装包时，按[双平台发行流程](development.md#组合-windows-与-macos-发行包)核对同一个源码提交和校验文件。

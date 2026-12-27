@@ -4,9 +4,9 @@ StreamVox 是一个本地运行的 Python 流式语音合成（TTS）库。传�
 
 通用模型使用 llama.cpp 和 ONNX Runtime，Apple Silicon 原生模型使用 MLX 和 Metal。**推理无需 PyTorch**。首次按名称加载且本地没有对应模型时，SDK 从 ModelScope 下载并校验权重。模型就绪后可离线运行。
 
-**StreamVox 3.2.0** 新增模型版本选择。在 Apple Silicon 上用 Breeze TTS 2 做对话时，可以显式选择 [StreamVox 24k Realtime Apple](docs/models/breeze-tts-2-realtime.md)。原有调用继续使用原版，无须重新下载或迁移音色。
+**StreamVox 3.2.1** 修复了 Qwen3-TTS 使用 CUDA 时可能导致进程退出的图捕获冲突，并缩短同卡流式合成等待第二包的时间。[查看修复与实测](docs/windows-results.md#qwen-在-cuda-上中断的原因)。从 3.2.0 升级可以复用已有模型和音色，Mac 上的 Breeze 原版与实时版选择方式不变。
 
-支持 CPython 3.12，适用于 Windows x64 和 [macOS 15+ Apple Silicon](docs/macos.md)。Linux x86_64 可从源码运行。两个平台的安装包和校验文件见 [v3.2.0 Releases](https://github.com/RoversCode/StreamVox/releases/tag/v3.2.0)。[从 2.x 或 3.x 升级](docs/migration-3.md) · [SDK 许可证](LICENSE) · [模型许可](docs/model-licenses.md)
+支持 CPython 3.12，适用于 Windows x64 和 [macOS 15+ Apple Silicon](docs/macos.md)。Linux x86_64 可从源码运行。两个平台的安装包和校验文件见 [v3.2.1 Releases](https://github.com/RoversCode/StreamVox/releases/tag/v3.2.1)。[从 2.x 或 3.x 升级](docs/migration-3.md) · [SDK 许可证](LICENSE) · [模型许可](docs/model-licenses.md)
 
 ## 文档导航
 
@@ -35,7 +35,7 @@ Mac 列是 [SDK 推荐原生权重](streamvox/assets/apple-models.json)时要求
 
 `breeze-tts-2-gguf` 默认使用[原版](https://www.modelscope.cn/models/ChengHee/StreamVox-24k-Dual-Apple)（BF16 生成网络，文件 5.86 GiB）。做跨语种克隆或复现已有结果时先用原版。需要边说边播时，可选[实时版](https://www.modelscope.cn/models/ChengHee/StreamVox-24k-Realtime-Apple)（8/6/4 位混合量化，文件 3.99 GiB）。两版都保留 24 kHz 和 16 个声学码本，按需分别下载。
 
-实时版使用[专用 Metal 算子](docs/models/breeze-tts-2-realtime.md#为什么同时做量化和算子融合)。量化可能改变发音、停顿和音色，跨语种场景请先[对照试听](docs/models/breeze-tts-2-realtime-results.md#发音和音色)。在 3.2.0 中，下面的调用会显式启用实时版。
+实时版使用[专用 Metal 算子](docs/models/breeze-tts-2-realtime.md#为什么同时做量化和算子融合)。量化可能改变发音、停顿和音色，跨语种场景请先[对照试听](docs/models/breeze-tts-2-realtime-results.md#发音和音色)。下面的调用会显式启用实时版。
 
 ```python
 from streamvox import TTSEngine
@@ -50,7 +50,7 @@ with TTSEngine(model="breeze-tts-2-gguf", variant="realtime") as engine:
 
 ## 实测速度与资源占用
 
-两台机器都安装 [StreamVox 3.2.0 正式包](https://github.com/RoversCode/StreamVox/releases/tag/v3.2.0)，使用同一份 7.52 秒的合成参考音、转写、中文语料和[计时代码](tools/apple_eval/generate.py)。每种配置统计两轮完整测量，每轮启动独立进程，随机种子依次为 42 和 2026，第二轮倒序测模型。两边的权重、声码器和分包策略不同，结果反映整套配置的表现。
+以下跨平台表格保留 [StreamVox 3.2.0 正式包](https://github.com/RoversCode/StreamVox/releases/tag/v3.2.0) 的实测结果。两台机器使用同一份 7.52 秒的合成参考音、转写、中文语料和[计时代码](tools/apple_eval/generate.py)。每种配置统计两轮完整测量，每轮启动独立进程，随机种子依次为 42 和 2026，第二轮倒序测模型。两边的权重、声码器和分包策略不同，结果反映整套配置的表现。
 
 - **首包延迟**从调用 `stream()` 到收到第一块非空 PCM。每轮在模型和音色就绪后测同一句，表中按顺序列出两次首句延迟。再各测 20 句，合并 40 次热请求，报告中位数（P50）和第 95 百分位（P95）。下载、初始化和音色准备另计。
 - **首包可播**是第一块 PCM 自身的音频时长，取热请求中位数。首包可能包含静音，播放器也可能预先缓冲，实际听到声音会更晚。
@@ -144,9 +144,9 @@ with TTSEngine(model="breeze-tts-2-gguf", variant="realtime") as engine:
 | Breeze · 优化包 1/1 帧 | 80 | 42.4 / 47.7 | 0.326 | 0 / 40 | 3.69 | 5.05 |
 | S2-Pro 4B · 子集头 | 278.6 | 115.0 / 123.2 | 0.346 | 40 / 40 | 6.10 | 8.99 |
 
-† Qwen 1.7B 的 8 帧配置有一轮在第 12 句发生 CUDA 错误，进程退出。表中采用整轮重跑结果。另做 3 轮复测未再遇到该错误，[中断记录和统计处理](docs/windows-results.md#中断与复测)已单独列出。
+† v3.2.0 的 Qwen 1.7B 在 8 帧测试中有一轮因 CUDA 错误退出，表中采用整轮重跑结果。**3.2.1 已修复这个冲突**。发布前的修复测试包在同一台 4090 上完成 652 次 1.7B、8 帧合成，未再出现此错误。详见[原始记录](docs/windows-results.md#中断与复测)和[原因与修复验证](docs/windows-results.md#qwen-在-cuda-上中断的原因)。
 
-- **Qwen** 建议先用默认 12 帧。0.6B 需要更快响应时可试 `first_chunk_frames=8`。通用解码器预留 4 帧，设为 6 帧时首包可播 160 ms，与 Mac 一致，但 Windows 后续通常每包 960 ms，两款模型分别有 38 和 36 句出现超阈值缺口。[不同帧数的对照](docs/models/qwen3-tts-clone.md#5-实测速度与规格选型)
+- **Qwen** 建议先用默认 12 帧。在 3.2.1 上，两种规格需要更快响应时可试 `first_chunk_frames=8`。通用解码器预留 4 帧，设为 6 帧时首包可播 160 ms，与 Mac 一致，但 Windows 后续通常每包 960 ms，两款模型分别有 38 和 36 句出现超阈值缺口。[不同帧数的对照](docs/models/qwen3-tts-clone.md#5-实测速度与规格选型)
 - **Breeze** 在 `engine.stream(...)` 传入 `first_chunk_frames=1, chunk_frames=1`，即可让首包与后续包都输出 80 ms，与 Apple 默认分包一致。优化包此时热首包中位数为 42.4 ms。
 - **VoxCPM2** 可用 `precision="native_bf16"` 启用 CUDA BF16 图。**MOSS** 的 Q8_0 和 **S2-Pro** 的子集头需要[额外转换权重](docs/asset-optimization.md)。
 
@@ -156,11 +156,11 @@ with TTSEngine(model="breeze-tts-2-gguf", variant="realtime") as engine:
 
 ### macOS（Apple Silicon）
 
-从 [v3.2.0 Releases](https://github.com/RoversCode/StreamVox/releases/tag/v3.2.0) 下载 arm64 安装包，在文件所在目录用原生 CPython 3.12 执行以下命令。也可[直接运行源码](docs/macos.md#安装)。
+从 [v3.2.1 Releases](https://github.com/RoversCode/StreamVox/releases/tag/v3.2.1) 下载 arm64 安装包，在文件所在目录用原生 CPython 3.12 执行以下命令。也可[直接运行源码](docs/macos.md#安装)。
 
 ```sh
 uv venv --python 3.12
-uv pip install ./streamvox-3.2.0-cp312-none-macosx_15_0_arm64.whl
+uv pip install ./streamvox-3.2.1-cp312-none-macosx_15_0_arm64.whl
 source .venv/bin/activate
 ```
 
@@ -177,14 +177,14 @@ uv venv --python 3.12 --managed-python
 .\.venv\Scripts\Activate.ps1
 ```
 
-从 [v3.2.0 Releases](https://github.com/RoversCode/StreamVox/releases/tag/v3.2.0) 下载 `streamvox-3.2.0-cp312-none-win_amd64.whl`，按你的硬件选一条命令安装。
+从 [v3.2.1 Releases](https://github.com/RoversCode/StreamVox/releases/tag/v3.2.1) 下载 `streamvox-3.2.1-cp312-none-win_amd64.whl`，按你的硬件选一条命令安装。
 
 | 硬件环境 | 安装命令 |
 | --- | --- |
-| 纯 CPU | `uv pip install "./streamvox-3.2.0-cp312-none-win_amd64.whl[cpu]"` |
-| AMD / Intel 显卡或核显（DirectML） | `uv pip install "./streamvox-3.2.0-cp312-none-win_amd64.whl[directml]"` |
-| NVIDIA 显卡（全 CUDA，推荐） | `uv pip install "./streamvox-3.2.0-cp312-none-win_amd64.whl[onnx-cuda,llama-cuda]"` |
-| NVIDIA 显卡（ONNX 走 DirectML，语言模型走 CUDA） | `uv pip install "./streamvox-3.2.0-cp312-none-win_amd64.whl[directml,llama-cuda]"` |
+| 纯 CPU | `uv pip install "./streamvox-3.2.1-cp312-none-win_amd64.whl[cpu]"` |
+| AMD / Intel 显卡或核显（DirectML） | `uv pip install "./streamvox-3.2.1-cp312-none-win_amd64.whl[directml]"` |
+| NVIDIA 显卡（全 CUDA，推荐） | `uv pip install "./streamvox-3.2.1-cp312-none-win_amd64.whl[onnx-cuda,llama-cuda]"` |
+| NVIDIA 显卡（ONNX 走 DirectML，语言模型走 CUDA） | `uv pip install "./streamvox-3.2.1-cp312-none-win_amd64.whl[directml,llama-cuda]"` |
 
 > `cpu`、`directml`、`onnx-cuda` 对应不同的 ONNX Runtime 安装包，同一环境只能三选一；`llama-cuda` 可与任意一组搭配。
 

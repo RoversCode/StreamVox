@@ -1,6 +1,6 @@
 # Windows 11 上的首包和资源实测
 
-[首页选型](../README.md#windows-首包与显存) · [逐句数据](performance-windows-3.2.0.json) · [同一批输入的 Mac 结果](apple-results.md#320-正式包) · [本机复测](#本机复测)
+[首页选型](../README.md#windows-首包与显存) · [逐句数据](performance-windows-3.2.0.json) · [同一批输入的 Mac 结果](apple-results.md#320-正式包) · [Qwen 中断排查](#qwen-在-cuda-上中断的原因) · [本机复测](#本机复测)
 
 ## 测试条件
 
@@ -57,7 +57,7 @@ Breeze 一对帧数依次是首包与稳态的解码帧数。Qwen 行中帧数�
 
 该轮已完成的 11 句全部排除。保持参数和输入不变，在新进程中从首句重跑，21 句均完成。本文各表采用该次重跑结果和种子 2026 的完整一轮。随后又用种子 42 在 3 个新进程中各测 21 句，未再出现该错误。复测的 63 句均不计入表格。相同种子的输出时长一致，WAV 文件摘要有差异。详见[逐句记录](performance-windows-3.2.0.json)的 `excluded_attempts`。
 
-现有数据不足以确定中断原因或估计发生概率。建议先保留默认 12 帧，部署短首包前在目标机器上测试稳定性。
+此后已在同一台 4090 上复现，见[原因、修复与压测](#qwen-在-cuda-上中断的原因)。
 
 ### 进程启动与资源
 
@@ -130,7 +130,66 @@ Windows 工作集取 `GetProcessMemoryInfo` 的 `PeakWorkingSetSize`，包含导
 
 正常完成的 Qwen 轮次也记录了 cuDNN 提示 `No execution plans support the graph`。在计时之外，对两个规格各取语料第 0 和第 2 条，单独开启 ONNX Runtime profiling。解码器中的卷积、转置卷积、矩阵乘法和融合矩阵乘法事件由 CUDA 执行。参考语音编码、声纹提取和部分索引、切片计算由 CPU 执行。追踪结果见数据文件的 `qwen_diagnostic`，事件次数不代表耗时占比。
 
-[ONNX Runtime 1.21.1 的 CUDA 卷积实现](https://github.com/microsoft/onnxruntime/blob/v1.21.1/onnxruntime/core/providers/cuda/nn/conv.cc#L208-L221)在部分执行计划不受支持时会尝试其他设置。排查时应结合实际会话和算子追踪，单看这条提示不足以判断整条生成链是否切到了 CPU。
+[ONNX Runtime 1.21.1 的 CUDA 卷积实现](https://github.com/microsoft/onnxruntime/blob/v1.21.1/onnxruntime/core/providers/cuda/nn/conv.cc#L230-L248)在部分执行计划不受支持时会尝试其他设置。排查时应结合实际会话和算子追踪，单看这条提示不足以判断整条生成链是否切到了 CPU。
+
+## Qwen 在 CUDA 上中断的原因
+
+**3.2.1 已修复下述冲突**。原始性能表保留了 GitHub v3.2.0 的实测结果。仍使用 3.2.0 时建议先保留默认 12 帧。调整帧数能改变触发时机，无法消除线程冲突。
+
+在同一台 4090 上，使用 v3.2.0 Windows wheel、同一模型、参考音和语料，设置 `icl=False` 和 `first_chunk_frames=8`。使用离线缓存解析依赖的第一批 12 轮中，2 轮在第 3 句中断。把上次记录的 14 个软件包版本逐一对齐后重测，12 轮中又有 1 轮在第 21 句中断。三次均记录到 `cudaErrorStreamCaptureUnsupported`，进程以 `0xC0000409` 退出。两批分开统计，不能据此推算其他环境的崩溃率。
+
+### 线程和调用顺序
+
+用 NVIDIA CUPTI 记录原包处理前三句时的 CUDA 驱动调用。一次未注入延时的复现中，两个线程发生了以下调用。时间为主机回调记录的相对值。
+
+| 相对时间 | 线程 | 驱动调用与结果 |
+| ---: | --- | --- |
+| 0 µs | GGML 生成 | `cuStreamBeginCapture_v2` 开始第 96 次图捕获 |
+| 约 131 µs | ONNX 声码器 | `cuCtxSynchronize` 返回 900，捕获期间不允许同步整个上下文 |
+| 约 144 µs | GGML 生成 | `cuStreamEndCapture` 返回 901，捕获已经失效 |
+
+两条流分别执行生成和音频解码。动态卷积未选到执行计划时，[ONNX Runtime 1.21.1 的错误处理](https://github.com/microsoft/onnxruntime/blob/v1.21.1/onnxruntime/core/providers/cuda/cudnn_fe_call.cc#L29-L34)会调用 `cudaDeviceSynchronize()`。即使[后续可重新选择卷积计划](https://github.com/microsoft/onnxruntime/blob/v1.21.1/onnxruntime/core/providers/cuda/nn/conv.cc#L230-L248)，这次同步仍可能遇到 [llama.cpp b8683 的图捕获](https://github.com/ggml-org/llama.cpp/blob/b8683/ggml/src/ggml-cuda/ggml-cuda.cu#L4148-L4159)。[CUDA 对流捕获的限制](https://docs.nvidia.com/cuda/archive/12.4.1/cuda-c-programming-guide/index.html#prohibited-and-unhandled-operations)同样适用于整个上下文。已有的独立流和 `disable_synchronize_execution_providers` 不能阻止错误处理内部执行同步。
+
+### 修复方式
+
+- Qwen 的 CUDA 解码器采用 [ONNX Runtime 的一维卷积布局选项](https://onnxruntime.ai/docs/execution-providers/CUDA-ExecutionProvider.html#convolution-input-padding) `cudnn_conv1d_pad_to_nc1d=1`。保留原模型、精度策略、TF32 设置和 CUDA 图。
+- 同一进程内按 GPU 协调可能捕获图的 GGML 调用和可能同步设备的 Qwen 解码调用。保护范围包括原生深度循环、CUDA 会话创建、预热与创建音色时的状态回传，以及无独立流时的同步回传。不同显卡无需互等。外部程序直接发出的 CUDA 调用不在该保护范围内。
+- 生成器和声码器共用同一张 NVIDIA 显卡时，解码完成后立即交付。8 帧首包之后，第二包在第 20 帧交付，原先会等到第 32 帧。默认首包仍为 12 帧。
+
+把捕获窗口人为延长 6 ms 时，原包在首句就能复现。该实验只用于定位和回归，不计入测速。修复包在 8 帧前三句的跟踪中保留 133 次图捕获，解码内部的上下文同步为 0 次。仅为验证并发保护，切回旧卷积布局后重新观察到 15 次同步，均未与捕获重叠。
+
+### 同机对照
+
+以下数据来自发布前的 Windows 修复测试包 `3.2.0+qwenfix.3`。测试包沿用 3.2.0 正式包的 22 个 DLL，单独安装验证。3.2.1 在此基础上补充了创建音色时的状态回传保护和线程中断清理。以下只统计未加 CUPTI 跟踪的 1.7B、8 帧、单引擎测试。每轮使用新进程，按 `42、42、42、2026` 的顺序设置种子，重复三遍。每轮计划合成 1 条首句和 20 条热请求。中断轮次整轮排除在速度统计之外，保留中断次数。
+
+| 安装包 | 中断 / 总轮数 | 热请求 | 首包 P50 / P95 ms | 首包到第二包 P50 ms | 总 RTF | 工作集峰值 GiB | 显存增量 MiB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| v3.2.0 正式包 | 1 / 12 | 220 | 136.7 / 155.6 | 302.3 | 0.1815 | 3.67 | 2,278 |
+| 本地修复测试包 | 0 / 12 | 240 | 138.1 / 156.2 | 190.9 | 0.1945 | 3.63 | 2,352 |
+
+两组均未出现超过 80 ms 的供音缺口。修复组第二包等待中位数缩短约 111 ms，总 RTF 增加约 7%，显存增量多约 74 MiB。两次测试分时进行，后台负载会影响数值。将同种子、同轮次的 231 条完整输出逐一配对，采样点数量全部一致，PCM 波形相关系数最低约 0.99999919。波形仍有细微差异，此检查无法评价听感。
+
+### 连续合成与并发
+
+修复包在 **1.7B、8 帧** 下完成 652 次合成，均未发生 CUDA 异常。其中包含上表的 252 次。另用单个引擎加载原版音色，交替正序、倒序读同一组句子，12 轮共 252 次，穿插 72 次在第一包或第二包后主动中断并重试。连续运行的首包 P50 为 136.2 ms，P95 为 158.2 ms，RTF 为 0.1959，未出现超过 80 ms 的供音缺口。
+
+两个引擎共用一张卡时，仍需留意播放缓冲。并发合成短句的 42 次请求中有 1 次缺口为 85 ms。边合成边初始化第二个引擎的 42 次请求中有 1 次缺口为 215 ms。对播放连续性要求高时，建议先初始化所需引擎。另测 20 次双引擎长文本，交替使用 `icl=True` 和 `icl=False`，共生成 59 个分段，均未出现超阈值缺口。
+
+计入 0.6B、6 至 12 帧切换、原生深度解码及用于复现同步的旧卷积布局对照，修复包总共完成 830 次合成，另有 108 次计划内中断。启用追踪的轮次共记录到 24,095 次图捕获。旧布局对照在解码内部触发了 166 次上下文同步，均未与图捕获重叠。数据仅覆盖上述硬件和依赖版本。
+
+### 本机回归
+
+在准备好 Windows CUDA 源码环境和 1.7B 通用模型的机器上，从仓库根目录运行[回归测试](../tests/test_qwen_cuda_capture.py)。将录音文件和转写换成配套的一组。未设置模型目录时只运行不需要显卡的测试。
+
+```powershell
+$homeDir = if ($env:STREAMVOX_HOME) { $env:STREAMVOX_HOME } else { Join-Path $env:APPDATA "StreamVox" }
+$env:STREAMVOX_TEST_QWEN_CUDA = Join-Path $homeDir "ckpts\qwen3-tts-clone-1.7b-gguf"
+$env:STREAMVOX_TEST_AUDIO = (Resolve-Path ".\reference.wav").Path
+$env:STREAMVOX_TEST_TRANSCRIPT = "请填写录音的准确转写。"
+python -m pytest -q tests/test_qwen_cuda_capture.py
+```
+
+复测多轮时，将[下文示例](#本机复测)中的模型目录换成 1.7B，在 `options` 中加入 `"first_chunk_frames": 8`。每轮使用独立进程和新的输出目录。保留失败轮次的退出码与日志，单独统计完整轮次的速度。
 
 ## 本机复测
 

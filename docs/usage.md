@@ -390,7 +390,7 @@ MOSS 通用包内置 F16 GGUF。VoxCPM2 通用包附带 CUDA BF16 图，需选�
 | 常见问题 | 排查与解决 |
 | --- | --- |
 | 安装报错或导入冲突 | 确认环境为 CPython 3.12（Windows x64 或 macOS arm64）。`cpu`、`directml`、`onnx-cuda` 只能选装其一。Linux 源码运行需带 `--no-install-project`。 |
-| 提示不认识 `variant` 或无法导入 `list_model_variants` | 检查当前解释器中的 `streamvox.__version__` 和 `streamvox.__file__`。公开的 3.1.2 安装包没有这些入口。请在独立环境使用 3.2.0，避免混装旧的独立扩展。 |
+| 提示不认识 `variant` 或无法导入 `list_model_variants` | 检查当前解释器中的 `streamvox.__version__` 和 `streamvox.__file__`。公开的 3.1.2 安装包没有这些入口。请在独立环境使用 3.2.1，避免混装旧的独立扩展。 |
 | 找不到 DLL 或 `.so` 共享库 | Windows 源码环境运行 `python -m streamvox.native_assets --project-root .`；Linux 确认 `b8683` 共享库已复制到 `streamvox/bin/` 且配置了 `LD_LIBRARY_PATH`。 |
 | 模型校验报错 | 确认下载完整无中断；如果手动替换过模型文件，先关闭 `fast_verify` 或删除目录里的 `.streamvox_verified.json` 重新校验。 |
 | 音色找不到或指纹不匹配 | 跨进程复用的音色需在 `create_voice()` 时传 `persist=True`，或先调用 `register_voice()`；LoRA 音色包的 `base_compat_fingerprint` 必须与当前底座一致。 |
