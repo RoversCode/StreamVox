@@ -39,14 +39,15 @@ def write_stream(chunks, sink):
 
 def _write_wav(chunks, path, rate):
     # Exclusive creation also protects against a destination appearing during warmup.
-    with path.open("xb") as out:
-        try:
-            with wave.open(out, "wb") as writer:
-                writer.setparams((1, 2, rate, 0, "NONE", "not compressed"))
-                return write_stream(chunks, writer)
-        except BaseException:
-            path.unlink(missing_ok=True)
-            raise
+    out = path.open("xb")
+    try:
+        with out, wave.open(out, "wb") as writer:
+            writer.setparams((1, 2, rate, 0, "NONE", "not compressed"))
+            return write_stream(chunks, writer)
+    except BaseException:
+        # Windows requires the underlying file handle to close before removal.
+        path.unlink(missing_ok=True)
+        raise
 
 
 def messages(read=input):

@@ -16,10 +16,10 @@ from streamvox.backends.device import build_execution_plan
 
 
 def test_darwin_memory_does_not_call_linux_sysconf(monkeypatch):
-    monkeypatch.setattr(hardware.platform, "system", lambda: "Darwin")
+    monkeypatch.setattr(hardware, "platform", SimpleNamespace(system=lambda: "Darwin"))
+    monkeypatch.setattr(hardware, "os", SimpleNamespace(name="posix", sysconf=pytest.fail))
     memory = SimpleNamespace(total=16 << 30, available=7 << 30)
     monkeypatch.setitem(sys.modules, "psutil", SimpleNamespace(virtual_memory=lambda: memory))
-    monkeypatch.setattr(hardware.os, "sysconf", lambda name: pytest.fail(name), raising=False)
     assert hardware._probe_ram_bytes() == (memory.total, memory.available)
 
 
